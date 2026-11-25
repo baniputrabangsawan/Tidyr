@@ -4,6 +4,7 @@
 ui/node_modules/
 ui/.svelte-kit/
 src-tauri/target/
+src-tauri/gen/
 *.log
 *.key
 *.pem
