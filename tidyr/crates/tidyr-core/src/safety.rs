@@ -197,7 +197,8 @@ pub fn check_action_path(path: &Path, app_data_dir: &Path) -> Result<PathBuf> {
     check_scan_root(path, app_data_dir)
 }
 
-fn dirs_home() -> Option<PathBuf> {
+/// The user's home directory. Single source of truth for the whole crate.
+pub fn dirs_home() -> Option<PathBuf> {
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
         return Some(home);
     }

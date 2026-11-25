@@ -10,14 +10,23 @@ Code, comments, and docs are in English.
 
 ## How it works (plan-first)
 
-1. **Beranda** — pick a folder (picker or drag-and-drop), choose organize mode.
-2. **Memindai** — background scan with progress + cancel. Nothing is modified.
-3. **Rencana** — human-readable summary card, per-category tabs with
-   checkboxes, duplicate groups with keeper badges + reasons, before/after
-   preview. Large batches (>50 quarantines or >1 GB) need explicit confirmation.
-4. **Menerapkan** — journaled apply with progress + cancel.
-5. **Selesai / Riwayat** — one-click **Urungkan** per session; individual
-   quarantined files can be restored too.
+1. **Pilih Folder** — common folders (Unduhan, Desktop, WhatsApp media, Gambar)
+   are auto-detected at startup with a shallow file count/size and shown as
+   one-click cards. The last used folder is preselected. A picker and
+   drag-and-drop remain for custom folders.
+2. **Analisis Mendalam** — background scan + BLAKE3 hashing with a live
+   "X file diperiksa" counter and ETA, and a working cancel. Nothing is modified.
+3. **Tinjau Rencana** — summary card plus duplicate-group cards where the keeper
+   carries a green **Dipertahankan** badge with its reason and the other copies
+   are dimmed as quarantine candidates; click to move the badge. Large batches
+   (>50 quarantines or >1 GB) need explicit confirmation.
+4. **Terapkan & Urungkan** — journaled apply with real progress, then a success
+   banner and one-click **Urungkan**; individual quarantined files can be
+   restored from Riwayat too.
+
+The four steps are shown as a persistent stepper so the current position is
+always visible. Visual tokens (colour, radii, layered shadows, Plus Jakarta
+Sans) mirror the landing-page demo.
 
 Design references (Mobbin, per project workflow): cleaner summary-card +
 category-row patterns as in WhatsApp/Telegram storage screens, and the

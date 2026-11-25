@@ -1,9 +1,8 @@
 <script lang="ts">
-  import { api } from "../api";
-  import type { Category } from "../api";
+  import { api, formatBytes } from "../api";
+  import type { Category, FileEntry, PlanDupGroup } from "../api";
   import { id } from "../i18n/id";
   import { screen, plan } from "../store";
-  import { formatBytes } from "../api";
 
   let tab: Category | "semua" = "semua";
   let confirming = false;
@@ -15,11 +14,18 @@
   const ACTION_BUFFER = 5;
   let actionsScrollTop = 0;
 
-  // Virtual windowing state for duplicate groups
-  const GROUP_ROW_HEIGHT = 140;
+  // Virtual windowing state for duplicate groups.
+  // Cards are variable height (one row per file), so the window is computed
+  // from a measured average instead of a fixed constant. See groupOffsets.
   const GROUP_VIEWPORT_HEIGHT = 450;
   const GROUP_BUFFER = 3;
   let groupsScrollTop = 0;
+  // Height of the card header, measured against the CSS below.
+  const GROUP_HEAD_HEIGHT = 74;
+  const GROUP_FILE_ROW_HEIGHT = 40;
+  // Cards never show more than this many file rows; the rest are summarised,
+  // which also keeps the virtual maths bounded for a 10k-file group.
+  const MAX_ROWS_PER_GROUP = 6;
 
   const tabDefs: Array<{ id: Category | "semua"; label: string }> = [
     { id: "semua", label: id.plan.all },
@@ -41,14 +47,47 @@
   $: actionBottomSpacer = Math.max(0, (visibleActions.length - actionEndIndex) * ACTION_ROW_HEIGHT);
   $: renderedActions = visibleActions.slice(actionStartIndex, actionEndIndex);
 
-  // Duplicate groups virtual window calculation
+  // Duplicate groups: variable-height cards. Build a prefix-sum of each card's
+  // height so the virtual window can bisect instead of dividing by a constant.
   $: dupGroups = $plan?.dup_groups ?? [];
-  $: groupVisibleCount = Math.ceil(GROUP_VIEWPORT_HEIGHT / GROUP_ROW_HEIGHT) + GROUP_BUFFER * 2;
-  $: groupStartIndex = Math.max(0, Math.floor(groupsScrollTop / GROUP_ROW_HEIGHT) - GROUP_BUFFER);
-  $: groupEndIndex = Math.min(dupGroups.length, groupStartIndex + groupVisibleCount);
-  $: groupTopSpacer = groupStartIndex * GROUP_ROW_HEIGHT;
-  $: groupBottomSpacer = Math.max(0, (dupGroups.length - groupEndIndex) * GROUP_ROW_HEIGHT);
+
+  function groupHeight(fileCount: number): number {
+    const rows = Math.min(fileCount, MAX_ROWS_PER_GROUP);
+    // + 1 row when files are truncated (the "and N more" summary line).
+    const extra = fileCount > MAX_ROWS_PER_GROUP ? 1 : 0;
+    return GROUP_HEAD_HEIGHT + (rows + extra) * GROUP_FILE_ROW_HEIGHT;
+  }
+
+  // offsets[i] = top position of card i; offsets[n] = total content height.
+  $: groupOffsets = (() => {
+    const out: number[] = [0];
+    for (const g of dupGroups) out.push(out[out.length - 1] + groupHeight(g.files.length));
+    return out;
+  })();
+
+  $: groupStartIndex = Math.max(0, firstVisibleIndex(groupOffsets, groupsScrollTop) - GROUP_BUFFER);
+  $: groupEndIndex = Math.min(
+    dupGroups.length,
+    firstVisibleIndex(groupOffsets, groupsScrollTop + GROUP_VIEWPORT_HEIGHT) + GROUP_BUFFER,
+  );
+  $: groupTopSpacer = groupOffsets[groupStartIndex] ?? 0;
+  $: groupBottomSpacer = Math.max(
+    0,
+    (groupOffsets[groupOffsets.length - 1] ?? 0) - (groupOffsets[groupEndIndex] ?? 0),
+  );
   $: renderedGroups = dupGroups.slice(groupStartIndex, groupEndIndex);
+
+  /** Index of the card containing scroll offset `y` (binary search). */
+  function firstVisibleIndex(offsets: number[], y: number): number {
+    let lo = 0;
+    let hi = offsets.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (offsets[mid] <= y) lo = mid + 1;
+      else hi = mid;
+    }
+    return Math.max(0, lo - 1);
+  }
 
   function describeTarget(a: (typeof visibleActions)[number]): string {
     const act = a.action;
@@ -60,6 +99,18 @@
       case "delete_empty_dir":
         return act.path;
     }
+  }
+
+  /**
+   * The file rows a card renders. When a group is larger than the row cap the
+   * keeper must still be visible (it carries the badge the whole screen is
+   * about), so the keeper is forced into the window and the rest is truncated.
+   */
+  function visibleFilesOf(g: PlanDupGroup): FileEntry[] {
+    if (g.files.length <= MAX_ROWS_PER_GROUP) return g.files;
+    const head = g.files.slice(0, MAX_ROWS_PER_GROUP - 1);
+    if (g.keeper < MAX_ROWS_PER_GROUP - 1) return head;
+    return [...head, g.files[g.keeper]];
   }
 
   function isGroupEnabled(groupId: string): boolean {
@@ -165,40 +216,46 @@
       >
         <div style="height: {groupTopSpacer}px;"></div>
 
-        {#each renderedGroups as g}
-          <div style="margin-bottom: 16px; padding-bottom: 8px; border-bottom: 1px solid var(--border, #eee);">
-            <div class="row" style="align-items: center; gap: 8px;">
-              <input
-                type="checkbox"
-                checked={isGroupEnabled(g.id)}
-                aria-label="{id.plan.toggleGroup}: {g.id}"
-                on:change={(e) => toggleGroup(g.id, e.currentTarget.checked)}
-              />
-              <strong>{g.reason}</strong>
-              <span class="muted">(hemat {formatBytes(g.reclaimable_bytes)})</span>
+        {#each renderedGroups as g (g.id)}
+          <div class="dup-card">
+            <div class="dup-head">
+              <span class="dup-reason">
+                <input
+                  type="checkbox"
+                  checked={isGroupEnabled(g.id)}
+                  aria-label="{id.plan.toggleGroup}: {g.id}"
+                  on:change={(e) => toggleGroup(g.id, e.currentTarget.checked)}
+                  style="margin-right: 8px;"
+                />
+                {g.reason}
+              </span>
+              <span class="dup-savings">{id.plan.saves} {formatBytes(g.reclaimable_bytes)}</span>
             </div>
 
-            <table class="list">
-              <tbody>
-                {#each g.files as f, i}
-                  <tr>
-                    <td>
-                      {f.path}
-                      <span class="muted"> · {formatBytes(f.size)}</span>
-                    </td>
-                    <td>
-                      {#if i === g.keeper}
-                        <span class="badge">{id.plan.keeper}</span>
-                      {:else}
-                        <button class="ghost" on:click={() => chooseKeeper(g.id, i)}>
-                          {id.plan.setKeeper}
-                        </button>
-                      {/if}
-                    </td>
-                  </tr>
-                {/each}
-              </tbody>
-            </table>
+            <div class="dup-files">
+              {#each visibleFilesOf(g) as f, i (f.path)}
+                <div class="dup-file" class:kept={i === g.keeper} class:candidate={i !== g.keeper}>
+                  <span class="fpath">{f.path}</span>
+                  <span class="fsize">{formatBytes(f.size)}</span>
+                  {#if i === g.keeper}
+                    <span class="badge">{id.plan.keeper}</span>
+                  {:else}
+                    <button
+                      class="ghost"
+                      style="min-height: 32px; padding: 4px 12px; font-size: 0.82rem;"
+                      on:click={() => chooseKeeper(g.id, i)}
+                    >
+                      {id.plan.setKeeper}
+                    </button>
+                  {/if}
+                </div>
+              {/each}
+              {#if g.files.length > MAX_ROWS_PER_GROUP}
+                <p class="muted" style="margin: 2px 0 0; font-size: 0.84rem;">
+                  +{g.files.length - MAX_ROWS_PER_GROUP} {id.plan.moreFiles}
+                </p>
+              {/if}
+            </div>
           </div>
         {/each}
 

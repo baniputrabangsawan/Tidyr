@@ -55,6 +55,18 @@ pub fn find_duplicates_cancellable(
     cache_conn: Option<&Connection>,
     cancel: &crate::scan::CancelFlag,
 ) -> Vec<DuplicateGroup> {
+    find_duplicates_with_progress(files, cache_conn, cancel, &|_done, _total| {})
+}
+
+/// Like [`find_duplicates_cancellable`], but reports `(hashed, total)` as the
+/// expensive hash phase advances. The UI turns this into "X file diperiksa"
+/// plus an ETA, which is why it reports bytes-of-work rather than a spinner.
+pub fn find_duplicates_with_progress(
+    files: &[FileEntry],
+    cache_conn: Option<&Connection>,
+    cancel: &crate::scan::CancelFlag,
+    on_progress: &(dyn Fn(u64, u64) + Send + Sync),
+) -> Vec<DuplicateGroup> {
     if cancel.is_cancelled() {
         return Vec::new();
     }
@@ -91,8 +103,13 @@ pub fn find_duplicates_cancellable(
     // Stage 3: full hash in parallel. The SQLite cache handle is not Sync,
     // so the parallel pass hashes without cache; results are merged into
     // the cache serially afterwards (write-ahead of stage 4).
+    let jobs: Vec<&Vec<&FileEntry>> = by_partial.values().filter(|g| g.len() > 1).collect();
+    let total_to_hash: u64 = jobs.iter().map(|m| m.len() as u64).sum();
+    let mut hashed_done: u64 = 0;
+    on_progress(0, total_to_hash);
+
     let mut groups = Vec::new();
-    for members in by_partial.values().filter(|g| g.len() > 1) {
+    for members in jobs {
         if cancel.is_cancelled() {
             return Vec::new();
         }
@@ -111,6 +128,8 @@ pub fn find_duplicates_cancellable(
         if cancel.is_cancelled() {
             return Vec::new();
         }
+        hashed_done += members.len() as u64;
+        on_progress(hashed_done, total_to_hash);
 
         if let Some(conn) = cache_conn {
             for (f, h) in &hashed {
@@ -389,6 +408,40 @@ mod tests {
         let cancel = crate::scan::CancelFlag::new();
         cancel.cancel();
         assert!(find_duplicates_cancellable(&files, None, &cancel).is_empty());
+    }
+
+    #[test]
+    fn hash_progress_reports_monotonic_counts() {
+        // The scan screen shows "X file diperiksa" + ETA from these numbers, so
+        // they must start at zero, end at the total, and never go backwards.
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = Vec::new();
+        for i in 0..4 {
+            let a = dir.path().join(format!("p{i}_a.bin"));
+            let b = dir.path().join(format!("p{i}_b.bin"));
+            let body = format!("progress-payload-{i}-xyz");
+            fs::write(&a, &body).unwrap();
+            fs::write(&b, &body).unwrap();
+            files.push(fixture_entry(a, body.len() as u64));
+            files.push(fixture_entry(b, body.len() as u64));
+        }
+
+        let seen: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+        let cancel = crate::scan::CancelFlag::new();
+        let groups = find_duplicates_with_progress(&files, None, &cancel, &|done, total| {
+            seen.lock().unwrap().push((done, total));
+        });
+        assert_eq!(groups.len(), 4);
+
+        let seen = seen.into_inner().unwrap();
+        assert!(!seen.is_empty(), "progress must be reported");
+        assert_eq!(seen.first().unwrap().0, 0, "starts at zero");
+        let total = seen.last().unwrap().1;
+        assert_eq!(total, 8, "total counts every candidate hashed");
+        assert_eq!(seen.last().unwrap().0, total, "ends at the total");
+        for pair in seen.windows(2) {
+            assert!(pair[1].0 >= pair[0].0, "counts never decrease");
+        }
     }
 
     #[test]

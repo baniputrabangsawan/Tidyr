@@ -8,15 +8,18 @@ Seluruh teks antarmuka Tidyr disajikan dalam **Bahasa Indonesia**.
 
 ## 1. Alur Penggunaan Langkah demi Langkah
 
-### Langkah 1: Beranda (Pilih Folder)
+### Langkah 1: Pilih Folder (Otomatis)
 1. Buka aplikasi **Tidyr**.
-2. Klik tombol **"Pilih folder"** untuk memilih folder yang ingin dirapikan lewat dialog bawaan sistem, atau **seret dan lepas (drag-and-drop)** folder langsung ke jendela aplikasi.
-3. Pilih **Mode merapikan**:
-   * **Berdasarkan jenis file** (`ByType`): Mengelompokkan berkas ke folder kategori (`Dokumen`, `Gambar`, `Video`, `Audio`, `Arsip`, `Installer`). Tangkapan layar otomatis ditempatkan ke `Gambar/Screenshot`.
-   * **Berdasarkan tanggal** (`ByDate`): Khusus foto dan video, berkas diurutkan rapi ke dalam folder berdasarkan bulan pengambilan foto (`Gambar/YYYY/MM - NamaBulan`), sedangkan berkas lainnya dirapikan menurut jenisnya.
-4. Klik tombol **"Analisis"**.
+2. Saat aplikasi terbuka, Tidyr otomatis mendeteksi folder umum di komputer Anda — **Unduhan**, **Desktop**, **Gambar**, dan media **WhatsApp** jika aplikasinya terpasang. Setiap kartu menampilkan perkiraan jumlah berkas dan ukurannya. Folder yang tidak ada (misalnya WhatsApp tidak terpasang) cukup tidak ditampilkan, bukan error.
+3. **Klik salah satu kartu folder** untuk menjadikannya target. Folder yang terakhir Anda pakai otomatis terpilih saat aplikasi dibuka lagi.
+4. Pilih **Mode merapikan**:
+   * **Berdasarkan jenis** (`ByType`): Mengelompokkan berkas ke folder kategori (`Dokumen`, `Gambar`, `Video`, `Audio`, `Arsip`, `Installer`). Tangkapan layar otomatis ditempatkan ke `Gambar/Screenshot`.
+   * **Berdasarkan tanggal (EXIF)** (`ByDate`): Khusus foto dan video, berkas diurutkan rapi ke dalam folder berdasarkan bulan pengambilan foto (`Gambar/YYYY/MM - NamaBulan`), sedangkan berkas lainnya dirapikan menurut jenisnya.
+5. Klik tombol **"Analisis"**.
 
-> **Keamanan**: Tidyr menolak pemindaian pada folder sistem kritis seperti `C:\Windows`, `Program Files`, `/`, `/etc`, maupun folder home utama demi menjaga kestabilan perangkat Anda.
+Untuk folder di luar daftar tersebut, gunakan bagian **"Folder lain"**: tombol **"Pilih folder lain"** atau seret folder ke jendela aplikasi.
+
+> **Keamanan**: Tidyr menolak pemindaian pada folder sistem kritis seperti `C:\Windows`, `Program Files`, `/`, `/etc`, maupun folder home utama demi menjaga kestabilan perangkat Anda. Jika folder ditolak, Tidyr menjelaskan alasannya, bukan gagal diam-diam.
 
 ---
 

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { api } from "../api";
+  import { api, formatBytes } from "../api";
   import { id } from "../i18n/id";
   import { screen, applyResult } from "../store";
 
@@ -23,19 +23,38 @@
 </script>
 
 {#if $applyResult}
+  <!-- Success banner with the inline Undo shortcut -->
+  <div class="banner-success" role="status">
+    <span class="tick" aria-hidden="true">✓</span>
+    <strong>{id.done.title}</strong>
+    <span class="muted">
+      {$applyResult.files_moved} {id.done.moved} ·
+      {$applyResult.files_quarantined} {id.done.quarantined}
+    </span>
+    {#if !undone}
+      <button
+        class="ghost"
+        style="margin-left: auto; min-height: 38px; padding: 6px 16px;"
+        on:click={undo}
+      >
+        {id.done.undo}
+      </button>
+    {:else}
+      <span class="badge" style="margin-left: auto;">{id.history.undone}</span>
+    {/if}
+  </div>
+
   <div class="card">
-    <h2>{id.done.title}</h2>
-    <p>
-      {$applyResult.files_moved} {id.done.moved}, {$applyResult.files_quarantined}
-      {id.done.quarantined}.
-    </p>
+    <h2>{id.done.summaryTitle}</h2>
+    <p class="muted" style="margin-top: -4px;">{id.done.summaryHint}</p>
+
     {#if notApplied.length > 0}
-      <div class="card" role="alert" style="margin-top: 12px;">
+      <div class="card" role="alert" style="margin-top: 14px; background: var(--bg-sunk);">
         <h3>{notApplied.length} {id.done.notAppliedTitle}</h3>
         <p class="muted">{id.done.notAppliedBody}</p>
         <ul style="margin-top: 8px; padding-left: 20px;">
           {#each notApplied.slice(0, 50) as o}
-            <li>
+            <li style="margin-bottom: 4px;">
               <span class="badge">{o.status === "failed" ? id.done.failed : id.done.skipped}</span>
               <code>{o.path}</code>
               {#if o.note}· <span class="muted">{o.note}</span>{/if}
@@ -47,19 +66,22 @@
         {/if}
       </div>
     {/if}
+
     {#if $applyResult.cancelled}
       <p class="muted">{id.applying.cancelled}</p>
     {/if}
     {#if error}
       <p class="error" role="alert">{error}</p>
     {/if}
-    <div class="row">
+
+    <!-- Hierarchy: finishing is primary; undo stays a clear outline action. -->
+    <div class="row" style="margin-top: 18px;">
+      <button class="primary" on:click={() => screen.set("home")}>{id.done.backHome}</button>
       {#if !undone}
-        <button class="primary" on:click={undo}>{id.done.undo}</button>
+        <button class="ghost" on:click={undo}>{id.done.undo}</button>
       {:else}
         <span class="badge">{id.history.undone}</span>
       {/if}
-      <button class="ghost" on:click={() => screen.set("home")}>{id.done.backHome}</button>
     </div>
   </div>
 {:else}

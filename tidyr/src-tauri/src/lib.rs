@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tidyr_core::scan::{scan_folder, CancelFlag, ScanProgress};
-use tidyr_core::{apply, cache, dedupe, journal, keeper, plan, quarantine, rules, safety};
+use tidyr_core::{apply, cache, dedupe, detect, journal, keeper, plan, quarantine, rules, safety};
 
 /// Shared handles for cooperative cancellation of background tasks.
 #[derive(Default)]
@@ -75,13 +75,39 @@ async fn pick_folder(app: AppHandle) -> Result<Option<String>, String> {
 }
 
 /// Validate a folder dropped onto the window / typed by the user.
+///
+/// On refusal the error text explains *why* (not found / not a folder /
+/// protected) so the UI never fails silently on a system path.
 #[tauri::command]
 async fn validate_folder(app: AppHandle, path: String) -> Result<String, String> {
     let dir = app_data_dir(&app)?;
-    safety::check_scan_root(std::path::Path::new(&path), &dir)
-        .map(|p| p.to_string_lossy().to_string())
-        // Never leak raw OS paths in the message; keep it friendly.
-        .map_err(|_| "Folder ini dilindungi sistem dan tidak bisa dirapikan. Pilih folder seperti Unduhan atau Dokumen.".to_string())
+    let p = std::path::Path::new(&path);
+    match detect::refusal_reason(p, &dir) {
+        None => safety::check_scan_root(p, &dir)
+            .map(|c| c.to_string_lossy().to_string())
+            .map_err(|_| "Folder ini tidak bisa dirapikan.".to_string()),
+        Some(reason) => Err(reason),
+    }
+}
+
+/// Detect the common folders (Unduhan, Desktop, WhatsApp, Gambar) for this OS.
+///
+/// Runs on a blocking thread because the shallow stat pass touches the disk,
+/// but it is hard-bounded by `detect::STAT_BUDGET` so startup never waits on a
+/// huge or unresponsive folder.
+#[tauri::command]
+async fn detect_folders(app: AppHandle) -> Result<Vec<detect::DetectedFolder>, String> {
+    let dir = app_data_dir(&app)?;
+    let last: Option<PathBuf> = std::fs::read_to_string(dir.join("settings.json"))
+        .ok()
+        .and_then(|d| serde_json::from_str::<Settings>(&d).ok())
+        .and_then(|s| s.last_folder.map(PathBuf::from));
+    tokio::task::spawn_blocking(move || {
+        let home = safety::dirs_home().ok_or_else(|| "Folder home tidak ditemukan.".to_string())?;
+        Ok(detect::detect_common_folders(&home, &dir, last.as_deref()))
+    })
+    .await
+    .map_err(|e| format!("Deteksi folder gagal: {e}"))?
 }
 
 /// Run scan + dedupe + plan in a background thread, emitting progress.
@@ -145,8 +171,22 @@ async fn scan_folder_cmd(
                 phase: "mencari-duplikat".to_string(),
             },
         );
-        let groups =
-            dedupe::find_duplicates_cancellable(&scanned.files, Some(&cache_conn), &cancel);
+        let app_for_hash = app_for_events.clone();
+        let groups = dedupe::find_duplicates_with_progress(
+            &scanned.files,
+            Some(&cache_conn),
+            &cancel,
+            &move |done: u64, total: u64| {
+                let _ = app_for_hash.emit(
+                    "tidyr://hash-progress",
+                    ProgressPayload {
+                        files: done,
+                        bytes: total,
+                        phase: "mencari-duplikat".to_string(),
+                    },
+                );
+            },
+        );
         // A cancelled run must not build (or persist) a plan from partial data:
         // the user asked to stop, and a half-scanned plan would look complete.
         if cancel.is_cancelled() {
@@ -450,6 +490,10 @@ pub struct Settings {
     pub theme: String,
     pub last_update_check_secs: i64,
     pub skipped_version: Option<String>,
+    /// Folder used in the previous session, so the app can preselect it and
+    /// offer "Analisis ulang". `serde(default)` keeps old settings files valid.
+    #[serde(default)]
+    pub last_folder: Option<String>,
 }
 
 impl Default for Settings {
@@ -462,6 +506,7 @@ impl Default for Settings {
             theme: "system".to_string(),
             last_update_check_secs: 0,
             skipped_version: None,
+            last_folder: None,
         }
     }
 }
@@ -496,6 +541,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             pick_folder,
             validate_folder,
+            detect_folders,
             scan_folder_cmd,
             cancel_scan,
             cancel_apply,

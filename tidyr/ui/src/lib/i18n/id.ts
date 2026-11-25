@@ -5,6 +5,10 @@ export const id = {
   appName: "Tidyr",
   tagline: "Rapikan folder tanpa takut kehilangan file",
 
+  previewNoticeTitle: "Mode Pratinjau Web.",
+  previewNoticeBody:
+    "Berjalan di browser biasa, jadi semua aksi dan data disimulasikan untuk mencoba antarmukanya. Versi desktop memproses berkas Anda sungguhan dan 100% lokal.",
+
   nav: {
     home: "Beranda",
     plan: "Rencana",
@@ -31,22 +35,47 @@ export const id = {
   onboardingNext: "Lanjut",
   onboardingStart: "Mulai",
 
+  stepper: {
+    label: "Langkah",
+    steps: {
+      pick: "Pilih Folder",
+      scan: "Analisis Mendalam",
+      plan: "Tinjau Rencana",
+      apply: "Terapkan & Urungkan",
+    },
+  },
+
   home: {
-    chooseFolder: "Pilih folder",
-    dropHint: "atau seret folder ke jendela ini",
-    recent: "Terakhir dibuka",
+    chooseFolder: "Pilih folder lain",
+    dropHint: "Seret folder ke sini, atau klik untuk memilih",
     analyze: "Analisis",
     mode: "Mode merapikan",
-    modeByType: "Berdasarkan jenis file",
-    modeByDate: "Berdasarkan tanggal (foto & video)",
+    modeByType: "Berdasarkan jenis",
+    modeByDate: "Berdasarkan tanggal (EXIF)",
     empty: "Belum ada folder. Pilih folder untuk mulai.",
     protectedError:
       "Folder ini dilindungi sistem dan tidak bisa dirapikan. Pilih folder seperti Unduhan atau Dokumen.",
+    detectedTitle: "Folder terdeteksi",
+    detectedHint: "Klik salah satu folder, lalu tekan Analisis. Tidak ada berkas yang diubah.",
+    detectedLoading: "Mendeteksi folder…",
+    detectedNone:
+      "Tidak ada folder umum yang terdeteksi. Pilih folder lain di bawah untuk mulai.",
+    selectedTitle: "Folder terpilih",
+    selectedHint: "Hasil analisis hanya berupa rencana. Tidak ada yang dipindah sampai Anda menekan Terapkan.",
+    files: "berkas",
+    customTitle: "Folder lain",
+    lastUsedBadge: "Terakhir dipakai",
+    scanningNow: "Menyiapkan…",
   },
 
   scan: {
     title: "Memindai…",
     files: "file dipindai",
+    hashed: "file diperiksa",
+    remaining: "sisa",
+    seconds: "detik",
+    minutes: "menit",
+    starting: "Menyiapkan pemindaian…",
     phase_scan: "Memindai file",
     phase_hash: "Mencari file kembar",
     cancel: "Batal",
@@ -86,6 +115,8 @@ export const id = {
     actionsTotal: "aksi",
     groupsTotal: "grup duplikat",
     toggleGroup: "Pilih / batal grup ini",
+    saves: "hemat",
+    moreFiles: "berkas lainnya",
   },
 
   applying: {
@@ -110,6 +141,9 @@ export const id = {
     notAppliedBody:
       "Berkas berikut dilewati dengan sengaja agar tidak ada kehilangan data (misalnya berubah sejak dipindai, sedang terbuka di aplikasi lain, atau namanya bentrok). Tidak ada yang dihapus.",
     andMore: "aksi lainnya",
+    summaryTitle: "Ringkasan sesi",
+    summaryHint:
+      "Semua aksi tercatat di jurnal lokal. Anda bisa mengurungkan seluruh sesi ini kapan saja dari sini atau dari tab Riwayat.",
   },
 
   history: {

@@ -57,6 +57,16 @@ export interface Plan {
   summary: PlanSummary;
 }
 
+export interface DetectedFolder {
+  key: string;
+  label: string;
+  description: string;
+  path: string;
+  file_count: number | null;
+  bytes: number | null;
+  last_used: boolean;
+}
+
 export interface ScanOutcome {
   plan: Plan;
   unreadable_count: number;
@@ -115,6 +125,8 @@ export interface Settings {
   theme: string;
   last_update_check_secs: number;
   skipped_version: string | null;
+  /** Folder from the previous session; drives preselect + "Analisis ulang". */
+  last_folder: string | null;
 }
 
 export interface QuarantineInfo {
@@ -159,6 +171,7 @@ let mockSettings: Settings = {
   skipped_version: null,
   language: "id",
   theme: "system",
+  last_folder: null,
 };
 
 try {
@@ -313,6 +326,41 @@ function createSamplePlan(root: string): Plan {
 }
 
 export const api = {
+  detectFolders: async (): Promise<DetectedFolder[]> => {
+    if (isTauri()) return invoke<DetectedFolder[]>("detect_folders");
+    // Web preview: mirror what a typical machine detects, so the flow and the
+    // empty-WhatsApp case can both be exercised without a desktop shell.
+    await delay(120);
+    return [
+      {
+        key: "downloads",
+        label: "Unduhan",
+        description: "Berkas yang Anda unduh dari internet",
+        path: "/home/user/Downloads",
+        file_count: 1284,
+        bytes: 3_820_000_000,
+        last_used: true,
+      },
+      {
+        key: "desktop",
+        label: "Desktop",
+        description: "Berkas yang berserakan di layar utama",
+        path: "/home/user/Desktop",
+        file_count: 96,
+        bytes: 214_000_000,
+        last_used: false,
+      },
+      {
+        key: "pictures",
+        label: "Gambar",
+        description: "Foto dan tangkapan layar",
+        path: "/home/user/Pictures",
+        file_count: 3120,
+        bytes: 12_400_000_000,
+        last_used: false,
+      },
+    ];
+  },
   pickFolder: async (): Promise<string | null> => {
     if (isTauri()) return invoke<string | null>("pick_folder");
     return "/home/user/Downloads";

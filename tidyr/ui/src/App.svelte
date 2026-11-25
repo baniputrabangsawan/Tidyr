@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { fade, fly } from "svelte/transition";
   import { api, formatBytes, isTauri } from "./lib/api";
   import type { SessionInfo } from "./lib/api";
   import { id } from "./lib/i18n/id";
@@ -19,7 +20,25 @@
   import Done from "./lib/components/Done.svelte";
   import History from "./lib/components/History.svelte";
   import SettingsView from "./lib/components/SettingsView.svelte";
+  import Stepper from "./lib/components/Stepper.svelte";
+  import type { StepId } from "./lib/steps";
   import Logo from "./lib/components/Logo.svelte";
+
+  // Which stepper step each screen belongs to. History/Settings are outside the
+  // flow, so the stepper is hidden there rather than showing a lie.
+  const STEP_FOR_SCREEN: Record<string, StepId | null> = {
+    home: "pick",
+    scan: "scan",
+    plan: "plan",
+    applying: "apply",
+    done: "apply",
+    history: null,
+    settings: null,
+  };
+
+  $: currentStep = STEP_FOR_SCREEN[$screen]
+    ? (STEP_FOR_SCREEN[$screen] as StepId)
+    : null;
 
   let onboardStep = 0;
   let purgeNotice = "";
@@ -136,8 +155,14 @@
 </header>
 
 {#if !isTauri()}
-  <div class="card" role="note" style="margin: 0 0 16px 0; padding: 10px 16px; font-size: 0.9rem; background: var(--surface); border-left: 4px solid var(--accent, #3182ce);">
-    <span>🌐 <strong>Mode Pratinjau Web:</strong> Berjalan di browser biasa. Semua aksi dan data disimulasikan agar Anda dapat menguji seluruh antarmuka (Pilih folder, Rencana, Riwayat, dll).</span>
+  <div
+    class="card"
+    role="note"
+    style="margin: 0 0 16px 0; padding: 12px 16px; font-size: 0.9rem; background: var(--accent-soft); border-color: var(--accent-line); box-shadow: none;"
+  >
+    <span>
+      <strong>{id.previewNoticeTitle}</strong> {id.previewNoticeBody}
+    </span>
   </div>
 {/if}
 
@@ -212,20 +237,40 @@
       </div>
     {/if}
 
-    {#if $screen === "home"}
-      <Home />
-    {:else if $screen === "scan"}
-      <Scan />
-    {:else if $screen === "plan"}
-      <PlanView />
-    {:else if $screen === "applying"}
-      <Applying />
-    {:else if $screen === "done"}
-      <Done />
-    {:else if $screen === "history"}
-      <History />
-    {:else if $screen === "settings"}
-      <SettingsView />
+    {#if currentStep}
+      <Stepper current={currentStep} />
     {/if}
+
+    {#key $screen}
+      {#if $screen === "home"}
+        <div in:fly={{ y: 8, duration: 260 }} out:fade={{ duration: 110 }}>
+          <Home />
+        </div>
+      {:else if $screen === "scan"}
+        <div in:fly={{ y: 8, duration: 260 }} out:fade={{ duration: 110 }}>
+          <Scan />
+        </div>
+      {:else if $screen === "plan"}
+        <div in:fly={{ y: 8, duration: 260 }} out:fade={{ duration: 110 }}>
+          <PlanView />
+        </div>
+      {:else if $screen === "applying"}
+        <div in:fly={{ y: 8, duration: 260 }} out:fade={{ duration: 110 }}>
+          <Applying />
+        </div>
+      {:else if $screen === "done"}
+        <div in:fly={{ y: 8, duration: 260 }} out:fade={{ duration: 110 }}>
+          <Done />
+        </div>
+      {:else if $screen === "history"}
+        <div in:fly={{ y: 8, duration: 260 }} out:fade={{ duration: 110 }}>
+          <History />
+        </div>
+      {:else if $screen === "settings"}
+        <div in:fly={{ y: 8, duration: 260 }} out:fade={{ duration: 110 }}>
+          <SettingsView />
+        </div>
+      {/if}
+    {/key}
   </main>
 {/if}

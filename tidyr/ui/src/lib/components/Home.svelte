@@ -1,44 +1,42 @@
 <script lang="ts">
   import { onMount, onDestroy } from "svelte";
-  import { api, isTauri, SCAN_CANCELLED } from "../api";
+  import { api, formatBytes, isTauri, SCAN_CANCELLED } from "../api";
+  import type { DetectedFolder } from "../api";
   import { id } from "../i18n/id";
-  import { screen, scanOutcome, plan } from "../store";
+  import { screen, scanOutcome, plan, settings } from "../store";
 
   let folder = "";
   let mode: "by-type" | "by-date" = "by-type";
   let error = "";
   let busy = false;
   let dragOver = false;
-  let recent: string[] = [];
   let unlisten: (() => void) | null = null;
 
-  try {
-    recent = JSON.parse(localStorage.getItem("tidyr-recent") ?? "[]");
-  } catch {
-    recent = [];
-  }
-
-  function remember(p: string) {
-    recent = [p, ...recent.filter((r) => r !== p)].slice(0, 5);
-    try {
-      localStorage.setItem("tidyr-recent", JSON.stringify(recent));
-    } catch {
-      /* ignore */
-    }
-  }
-
-  // A dropped path may be a file; the scan root must be a directory, so let
-  // validateFolder report a non-folder clearly instead of guessing here.
-  function acceptDropped(paths: string[]) {
-    if (paths.length > 0) {
-      folder = paths[0];
-      error = "";
-    }
-  }
+  let detected: DetectedFolder[] = [];
+  let detecting = true;
+  let detectError = "";
 
   onMount(async () => {
-    // In the desktop shell, HTML5 drop events never carry file paths (Tauri v2
-    // intercepts OS drags), so the real drop channel is the webview event.
+    // Detection is a bounded exists-check plus a shallow stat, never a scan.
+    try {
+      detected = await api.detectFolders();
+    } catch (e) {
+      detectError = String(e);
+    } finally {
+      detecting = false;
+    }
+
+    // Preselect: last-used folder from the previous session, else the
+    // last-used detected chip, else the first detected one.
+    const remembered = $settings?.last_folder ?? "";
+    if (remembered) folder = remembered;
+    else {
+      const last = detected.find((d) => d.last_used) ?? detected[0];
+      if (last) folder = last.path;
+    }
+
+    // In the desktop shell HTML5 drop never carries paths (Tauri v2 intercepts
+    // OS drags); the webview event is the real drop channel.
     if (!isTauri()) return;
     try {
       const { getCurrentWebview } = await import("@tauri-apps/api/webview");
@@ -49,17 +47,26 @@
           dragOver = false;
         } else if (event.payload.type === "drop") {
           dragOver = false;
-          acceptDropped(event.payload.paths);
+          if (event.payload.paths.length > 0) {
+            folder = event.payload.paths[0];
+            error = "";
+          }
         }
       });
     } catch {
-      /* older shell: fall back to the picker button */
+      /* older shell: the picker button still works */
     }
   });
 
   onDestroy(() => {
     unlisten?.();
   });
+
+  // Selecting a detected chip is the fast path: one click, then Analisis.
+  function selectDetected(d: DetectedFolder) {
+    folder = d.path;
+    error = "";
+  }
 
   async function choose() {
     error = "";
@@ -71,12 +78,24 @@
     }
   }
 
+  async function rememberFolder(path: string) {
+    if (!$settings) return;
+    settings.update((s) => (s ? { ...s, last_folder: path } : s));
+    try {
+      await api.saveSettings($settings);
+    } catch {
+      /* remembering is best-effort; never block the flow */
+    }
+  }
+
   async function analyze() {
     error = "";
     if (!folder) return;
     busy = true;
     try {
+      // validate_folder explains *why* a system path is refused.
       const valid = await api.validateFolder(folder);
+      await rememberFolder(valid);
       screen.set("scan");
       const outcome = await api.scanFolder(valid, mode);
       let currentScreen: string = "";
@@ -85,24 +104,19 @@
       if (currentScreen === "scan") {
         scanOutcome.set(outcome);
         plan.set(outcome.plan);
-        remember(valid);
         screen.set("plan");
       }
     } catch (e) {
       screen.set("home");
       const msg = String(e);
-      // Cancelling is a normal outcome, not a failure: stay quiet.
-      if (msg.includes(SCAN_CANCELLED)) {
-        return;
-      }
-      error = msg.includes("dilindungi") ? id.home.protectedError : msg;
+      if (msg.includes(SCAN_CANCELLED)) return; // user pressed Batal
+      error = msg;
     } finally {
       busy = false;
     }
   }
 
-  // Web-preview fallback: a plain browser has no webview drop channel, so keep
-  // the HTML5 path there. It stays inert in the desktop shell.
+  // Web-preview fallback only: a browser has no webview drop channel.
   function onDrop(e: DragEvent) {
     e.preventDefault();
     dragOver = false;
@@ -113,23 +127,100 @@
       if (path) folder = path;
     }
   }
+
+  function chipMeta(d: DetectedFolder): string {
+    if (d.file_count === null || d.bytes === null) return id.home.files;
+    return `${d.file_count.toLocaleString("id-ID")} ${id.home.files} · ${formatBytes(d.bytes)}`;
+  }
+
+  function shortPath(p: string): string {
+    const parts = p.split(/[\\/]/).filter(Boolean);
+    return parts.length <= 2 ? p : "…/" + parts.slice(-2).join("/");
+  }
 </script>
 
-<div class="card">
-  <div class="row">
-    <button class="ghost" on:click={choose} aria-label={id.home.chooseFolder}>
-      {id.home.chooseFolder}
+<!-- Step 1: auto-detected quick targets -->
+<section class="card">
+  <h2>{id.home.detectedTitle}</h2>
+  <p class="muted" style="margin-top: -4px;">{id.home.detectedHint}</p>
+
+  {#if detecting}
+    <p class="muted" aria-live="polite">{id.home.detectedLoading}</p>
+  {:else if detected.length === 0}
+    <p class="muted">{id.home.detectedNone}</p>
+  {:else}
+    <div class="folder-grid">
+      {#each detected as d (d.key)}
+        <button
+          class="folder-chip"
+          aria-pressed={folder === d.path}
+          on:click={() => selectDetected(d)}
+        >
+          <span class="chip-name">
+            {d.label}
+            {#if d.last_used}
+              <span class="chip-tag">{id.home.lastUsedBadge}</span>
+            {/if}
+          </span>
+          <span class="chip-meta">{chipMeta(d)}</span>
+          <span class="chip-desc">{d.description}</span>
+        </button>
+      {/each}
+    </div>
+  {/if}
+  {#if detectError}
+    <p class="muted" style="margin-top: 10px;">{detectError}</p>
+  {/if}
+</section>
+
+<!-- Selected target + mode + the single primary action -->
+<section class="card">
+  <h2>{id.home.selectedTitle}</h2>
+  {#if folder}
+    <p style="margin: 0 0 4px; font-weight: 600;">{shortPath(folder)}</p>
+    <p class="muted" style="margin-top: 0;">{id.home.selectedHint}</p>
+  {:else}
+    <p class="muted">{id.home.empty}</p>
+  {/if}
+
+  <div class="row" style="margin-top: 16px; gap: 16px;">
+    <div class="segmented" role="group" aria-label={id.home.mode}>
+      <button
+        aria-pressed={mode === "by-type"}
+        on:click={() => (mode = "by-type")}
+      >
+        {id.home.modeByType}
+      </button>
+      <button
+        aria-pressed={mode === "by-date"}
+        on:click={() => (mode = "by-date")}
+      >
+        {id.home.modeByDate}
+      </button>
+    </div>
+    <button class="primary" disabled={!folder || busy} on:click={analyze}>
+      {busy ? id.home.scanningNow : id.home.analyze}
     </button>
-    {#if folder}
-      <code>{folder}</code>
-    {/if}
   </div>
+
+  {#if error}
+    <p class="error" role="alert" style="margin-top: 14px;">{error}</p>
+  {/if}
+</section>
+
+<!-- Secondary: custom folder, de-emphasised but always available -->
+<section class="card">
+  <h3>{id.home.customTitle}</h3>
   <div
     class="dropzone"
     class:over={dragOver}
     role="button"
     tabindex="0"
     aria-label={id.home.dropHint}
+    on:keydown={(e) => {
+      if (e.key === "Enter" || e.key === " ") choose();
+    }}
+    on:click={choose}
     on:dragover={(e) => {
       e.preventDefault();
       dragOver = true;
@@ -137,39 +228,7 @@
     on:dragleave={() => (dragOver = false)}
     on:drop={onDrop}
   >
-    {id.home.dropHint}
+    <span class="dropzone-title">{id.home.chooseFolder}</span>
+    <span class="dropzone-hint">{id.home.dropHint}</span>
   </div>
-  <div class="row" style="margin-top: 12px">
-    <label>
-      {id.home.mode}:
-      <select bind:value={mode} aria-label={id.home.mode}>
-        <option value="by-type">{id.home.modeByType}</option>
-        <option value="by-date">{id.home.modeByDate}</option>
-      </select>
-    </label>
-    <button class="primary" disabled={!folder || busy} on:click={analyze}>
-      {id.home.analyze}
-    </button>
-  </div>
-  {#if error}
-    <p class="error" role="alert">{error}</p>
-  {/if}
-</div>
-
-{#if recent.length > 0}
-  <div class="card">
-    <h2>{id.home.recent}</h2>
-    {#each recent as r}
-      <div class="row">
-        <button
-          class="ghost"
-          on:click={() => {
-            folder = r;
-          }}
-        >
-          {r}
-        </button>
-      </div>
-    {/each}
-  </div>
-{/if}
+</section>

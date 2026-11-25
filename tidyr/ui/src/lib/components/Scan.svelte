@@ -8,40 +8,102 @@
   let files = 0;
   let bytes = 0;
   let phase: string = id.scan.phase_scan;
-  let unlisten: UnlistenFn | null = null;
+  let hashing = false;
+  let hashedDone = 0;
+  let hashedTotal = 0;
+  let startedAt = performance.now();
+  let now = startedAt;
+  let unlistenScan: UnlistenFn | null = null;
+  let unlistenHash: UnlistenFn | null = null;
+  let ticker: ReturnType<typeof setInterval> | null = null;
+
+  // Percent only when we can honestly compute it; otherwise the bar stays
+  // indeterminate rather than pretending to know.
+  $: percent = hashing
+    ? hashedTotal > 0
+      ? Math.min(100, (hashedDone / hashedTotal) * 100)
+      : 0
+    : 0;
+
+  // ETA from observed hashing rate. Only shown once there is enough signal.
+  $: elapsedSecs = Math.max(0.05, (now - startedAt) / 1000);
+  $: rate = hashedDone > 0 ? hashedDone / elapsedSecs : 0;
+  $: etaSecs = rate > 0 && hashedTotal > hashedDone ? (hashedTotal - hashedDone) / rate : 0;
+  $: showEta = hashing && hashedDone > 0 && etaSecs > 0.5;
 
   onMount(async () => {
+    startedAt = performance.now();
+    // Repaint the elapsed clock so the ETA refines even between hash events.
+    ticker = setInterval(() => (now = performance.now()), 500);
     if (!isTauri()) return;
-    unlisten = await listen<{ files: number; bytes: number; phase: string }>(
+
+    unlistenScan = await listen<{ files: number; bytes: number; phase: string }>(
       "tidyr://scan-progress",
       (e) => {
         files = e.payload.files;
         bytes = e.payload.bytes;
-        phase =
-          e.payload.phase === "mencari-duplikat"
-            ? id.scan.phase_hash
-            : id.scan.phase_scan;
+        if (e.payload.phase === "mencari-duplikat") {
+          hashing = true;
+          phase = id.scan.phase_hash;
+        } else {
+          phase = id.scan.phase_scan;
+        }
+      },
+    );
+
+    unlistenHash = await listen<{ files: number; bytes: number }>(
+      "tidyr://hash-progress",
+      (e) => {
+        hashing = true;
+        phase = id.scan.phase_hash;
+        hashedDone = e.payload.files;
+        hashedTotal = e.payload.bytes;
+        now = performance.now();
       },
     );
   });
 
   onDestroy(() => {
-    unlisten?.();
+    unlistenScan?.();
+    unlistenHash?.();
+    if (ticker) clearInterval(ticker);
   });
 
   async function cancel() {
     await api.cancelScan();
     screen.set("home");
   }
+
+  function fmtEta(s: number): string {
+    if (s < 60) return `±${Math.max(1, Math.round(s))} ${id.scan.seconds}`;
+    const m = Math.floor(s / 60);
+    return `±${m} ${id.scan.minutes}`;
+  }
 </script>
 
 <div class="card" role="status" aria-live="polite">
   <h2>{id.scan.title}</h2>
   <p>{phase}…</p>
-  <p class="muted">
-    {files} {id.scan.files}
-    {#if bytes > 0}· {formatBytes(bytes)}{/if}
-  </p>
+
+  <!-- Informative counter, not a generic spinner -->
+  {#if hashing && hashedTotal > 0}
+    <div class="progress" style="margin-top: 6px;">
+      <div style="width: {percent}%"></div>
+    </div>
+    <p class="muted" style="margin-top: 8px;">
+      {hashedDone.toLocaleString("id-ID")} / {hashedTotal.toLocaleString("id-ID")}
+      {id.scan.hashed}
+      {#if showEta}· {id.scan.remaining} {fmtEta(etaSecs)}{/if}
+    </p>
+  {:else if files > 0}
+    <p class="muted" style="margin-top: 8px;">
+      {files.toLocaleString("id-ID")} {id.scan.files}
+      {#if bytes > 0}· {formatBytes(bytes)}{/if}
+    </p>
+  {:else}
+    <p class="muted" style="margin-top: 8px;">{id.scan.starting}</p>
+  {/if}
+
   {#if $scanOutcome}
     <p class="muted">
       {$scanOutcome.unreadable_count} {id.scan.unreadable} ·
@@ -49,5 +111,5 @@
       {$scanOutcome.empty_count} {id.scan.emptyFiles}
     </p>
   {/if}
-  <button class="ghost" on:click={cancel}>{id.scan.cancel}</button>
+  <button class="ghost" on:click={cancel} style="margin-top: 6px;">{id.scan.cancel}</button>
 </div>
