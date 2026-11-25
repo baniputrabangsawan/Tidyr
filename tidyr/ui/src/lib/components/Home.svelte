@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, onDestroy } from "svelte";
-  import { api, isTauri } from "../api";
+  import { api, isTauri, SCAN_CANCELLED } from "../api";
   import { id } from "../i18n/id";
   import { screen, scanOutcome, plan } from "../store";
 
@@ -91,6 +91,10 @@
     } catch (e) {
       screen.set("home");
       const msg = String(e);
+      // Cancelling is a normal outcome, not a failure: stay quiet.
+      if (msg.includes(SCAN_CANCELLED)) {
+        return;
+      }
       error = msg.includes("dilindungi") ? id.home.protectedError : msg;
     } finally {
       busy = false;

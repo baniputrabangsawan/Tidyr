@@ -131,6 +131,8 @@ export const id = {
     moved: "dipindah",
     quarantined: "dikarantina",
     failed: "Gagal",
+    showingRows: "Menampilkan",
+    ofRows: "dari",
   },
 
   settings: {

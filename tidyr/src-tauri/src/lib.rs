@@ -55,6 +55,10 @@ pub struct ApplyProgressPayload {
     pub skipped: u64,
 }
 
+/// Error string the UI treats as "user cancelled", not a failure. Keeping it a
+/// plain marker avoids widening every command's error type for one case.
+pub const SCAN_CANCELLED: &str = "__tidyr_scan_cancelled__";
+
 /// Pick a folder with the native dialog. Returns None when cancelled.
 #[tauri::command]
 async fn pick_folder(app: AppHandle) -> Result<Option<String>, String> {
@@ -141,7 +145,13 @@ async fn scan_folder_cmd(
                 phase: "mencari-duplikat".to_string(),
             },
         );
-        let groups = dedupe::find_duplicates(&scanned.files, Some(&cache_conn));
+        let groups =
+            dedupe::find_duplicates_cancellable(&scanned.files, Some(&cache_conn), &cancel);
+        // A cancelled run must not build (or persist) a plan from partial data:
+        // the user asked to stop, and a half-scanned plan would look complete.
+        if cancel.is_cancelled() {
+            return Err(SCAN_CANCELLED.to_string());
+        }
         let now = quarantine::now_secs();
         let built = plan::build_plan(
             &scanned.root,

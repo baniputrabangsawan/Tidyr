@@ -141,6 +141,9 @@ export function isTauri(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
+// Must match `SCAN_CANCELLED` in src-tauri/src/lib.rs.
+export const SCAN_CANCELLED = "__tidyr_scan_cancelled__";
+
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => {
     setTimeout(resolve, ms);
@@ -457,18 +460,19 @@ export const api = {
   },
   listQuarantined: async (): Promise<QuarantineRecord[]> => {
     if (isTauri()) return invoke<QuarantineRecord[]>("list_quarantined");
-    return [
-      {
-        id: 1,
-        original_path: "/home/user/Downloads/laporan (1).pdf",
-        stored_path: "/home/user/.local/share/id.tidyr.app/quarantine/1.pdf",
-        size: 2048500,
-        mtime: 1700005000,
-        hash: "blake3_mock_hash_1",
-        session_id: "demo-session-web-1",
-        quarantined_at: Math.floor(Date.now() / 1000) - 86400 * 3,
-      },
-    ];
+    // 250 rows on purpose: the preview exists to prove the list is no longer
+    // capped at 100, so scrolling past 100 must be demonstrable here.
+    const base = Math.floor(Date.now() / 1000);
+    return Array.from({ length: 250 }, (_, i) => ({
+      id: i + 1,
+      original_path: `/home/user/Downloads/berkas_lama_${String(i + 1).padStart(3, "0")}.pdf`,
+      stored_path: `/home/user/.local/share/id.tidyr.app/quarantine/${i + 1}.pdf`,
+      size: 2048500,
+      mtime: 1700005000,
+      hash: `blake3_mock_hash_${i + 1}`,
+      session_id: "demo-session-web-1",
+      quarantined_at: base - 86400 * 3,
+    }));
   },
   purgeQuarantine: async (retentionDays: number): Promise<PurgeReport> => {
     if (isTauri()) return invoke<PurgeReport>("purge_quarantine", { retentionDays });

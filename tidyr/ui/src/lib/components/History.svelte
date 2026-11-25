@@ -10,6 +10,21 @@
   let error = "";
   let notice = "";
 
+  // Same fixed-row virtual window as PlanView: makes the whole quarantine list
+  // reachable at constant DOM cost. The old code hard-capped rendering at 100,
+  // so entry 101+ could not even be seen, let alone restored.
+  const ROW_HEIGHT = 40;
+  const VIEWPORT_HEIGHT = 420;
+  const BUFFER = 5;
+  let scrollTop = 0;
+
+  $: visibleCount = Math.ceil(VIEWPORT_HEIGHT / ROW_HEIGHT) + BUFFER * 2;
+  $: startIndex = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - BUFFER);
+  $: endIndex = Math.min(quarantined.length, startIndex + visibleCount);
+  $: topSpacer = startIndex * ROW_HEIGHT;
+  $: bottomSpacer = Math.max(0, (quarantined.length - endIndex) * ROW_HEIGHT);
+  $: renderedQuarantine = quarantined.slice(startIndex, endIndex);
+
   onMount(async () => {
     try {
       sessions = await api.listSessions();
@@ -94,18 +109,35 @@
   {#if quarantined.length === 0}
     <p class="muted">{id.history.empty}</p>
   {:else}
-    <table class="list">
-      <tbody>
-        {#each quarantined.slice(0, 100) as q}
-          <tr>
-            <td>{q.original_path}</td>
-            <td>
-              <button class="ghost" on:click={() => restore(q.id)}>{id.history.restore}</button>
-            </td>
-          </tr>
-        {/each}
-      </tbody>
-    </table>
+    <div
+      class="virtual-quarantine-viewport"
+      style="max-height: {VIEWPORT_HEIGHT}px; overflow-y: auto;"
+      on:scroll={(e) => (scrollTop = e.currentTarget.scrollTop)}
+    >
+      <table class="list">
+        <tbody>
+          {#if topSpacer > 0}
+            <tr style="height: {topSpacer}px;"><td style="padding:0; border:none;"></td></tr>
+          {/if}
+          {#each renderedQuarantine as q (q.id)}
+            <tr style="height: {ROW_HEIGHT}px;">
+              <td>{q.original_path}</td>
+              <td>
+                <button class="ghost" on:click={() => restore(q.id)}>{id.history.restore}</button>
+              </td>
+            </tr>
+          {/each}
+          {#if bottomSpacer > 0}
+            <tr style="height: {bottomSpacer}px;"><td style="padding:0; border:none;"></td></tr>
+          {/if}
+        </tbody>
+      </table>
+    </div>
+    {#if quarantined.length > visibleCount}
+      <p class="muted" style="margin-top: 6px;">
+        {id.history.showingRows} {renderedQuarantine.length} {id.history.ofRows} {quarantined.length}
+      </p>
+    {/if}
   {/if}
 </div>
 

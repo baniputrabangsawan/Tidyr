@@ -34,10 +34,30 @@ pub struct DuplicateGroup {
 }
 
 /// Staged duplicate detection over `files`. Uses `cache_conn` when given.
+///
+/// Uncancellable convenience wrapper; long-running shells should call
+/// [`find_duplicates_cancellable`] so the user's cancel actually stops hashing.
 pub fn find_duplicates(
     files: &[FileEntry],
     cache_conn: Option<&Connection>,
 ) -> Vec<DuplicateGroup> {
+    find_duplicates_cancellable(files, cache_conn, &crate::scan::CancelFlag::new())
+}
+
+/// Staged duplicate detection that stops cooperatively.
+///
+/// Hashing is the most expensive phase of a scan, so cancellation is checked
+/// before starting, between partial-hash batches, and inside the full-hash
+/// parallel pass. On cancel the groups found so far are discarded and an empty
+/// vec is returned: a half-hashed plan would be wrong, not merely incomplete.
+pub fn find_duplicates_cancellable(
+    files: &[FileEntry],
+    cache_conn: Option<&Connection>,
+    cancel: &crate::scan::CancelFlag,
+) -> Vec<DuplicateGroup> {
+    if cancel.is_cancelled() {
+        return Vec::new();
+    }
     // Stage 1: group by size.
     let mut by_size: HashMap<u64, Vec<&FileEntry>> = HashMap::new();
     for f in files {
@@ -55,6 +75,9 @@ pub fn find_duplicates(
     // Stage 2: partial hash.
     let mut by_partial: HashMap<String, Vec<&FileEntry>> = HashMap::new();
     for f in &candidates {
+        if cancel.is_cancelled() {
+            return Vec::new();
+        }
         match partial_hash(&f.path, f.size, f.mtime, cache_conn) {
             Some(h) => {
                 by_partial.entry(h).or_default().push(*f);
@@ -70,10 +93,25 @@ pub fn find_duplicates(
     // the cache serially afterwards (write-ahead of stage 4).
     let mut groups = Vec::new();
     for members in by_partial.values().filter(|g| g.len() > 1) {
+        if cancel.is_cancelled() {
+            return Vec::new();
+        }
         let hashed: Vec<(&FileEntry, Option<String>)> = members
             .par_iter()
-            .map(|f| (*f, full_hash_nocache(&f.path)))
+            .map(|f| {
+                // Parallel workers bail out early too: a group can be thousands
+                // of files, so checking only between groups is too coarse.
+                if cancel.is_cancelled() {
+                    (*f, None)
+                } else {
+                    (*f, full_hash_nocache(&f.path))
+                }
+            })
             .collect();
+        if cancel.is_cancelled() {
+            return Vec::new();
+        }
+
         if let Some(conn) = cache_conn {
             for (f, h) in &hashed {
                 if let Some(h) = h {
@@ -307,6 +345,90 @@ mod tests {
         fs::write(&a, b"abc").unwrap();
         let files = vec![fixture_entry(a, 3)];
         assert!(find_duplicates(&files, None).is_empty());
+    }
+
+    #[test]
+    fn pre_cancelled_flag_skips_all_hashing() {
+        // Duplicates exist, so an uncancelled run would find a group. A flag
+        // that is already set must short-circuit before touching any file.
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.bin");
+        let b = dir.path().join("b.bin");
+        fs::write(&a, b"same-content-here").unwrap();
+        fs::write(&b, b"same-content-here").unwrap();
+        let files = vec![fixture_entry(a, 16), fixture_entry(b, 16)];
+
+        let cancel = crate::scan::CancelFlag::new();
+        cancel.cancel();
+        assert!(
+            find_duplicates_cancellable(&files, None, &cancel).is_empty(),
+            "a cancelled scan must not report groups"
+        );
+
+        // Control: same input without cancellation does find the group.
+        assert_eq!(find_duplicates(&files, None).len(), 1);
+    }
+
+    #[test]
+    fn cancelled_run_returns_no_partial_groups() {
+        // Several groups, cancel set: the contract is all-or-nothing, because a
+        // partial plan would silently miss duplicates the user expected.
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = Vec::new();
+        for i in 0..5 {
+            let a = dir.path().join(format!("g{i}_a.bin"));
+            let b = dir.path().join(format!("g{i}_b.bin"));
+            let body = format!("group-{i}-payload-1234");
+            fs::write(&a, &body).unwrap();
+            fs::write(&b, &body).unwrap();
+            files.push(fixture_entry(a, body.len() as u64));
+            files.push(fixture_entry(b, body.len() as u64));
+        }
+        assert_eq!(find_duplicates(&files, None).len(), 5);
+
+        let cancel = crate::scan::CancelFlag::new();
+        cancel.cancel();
+        assert!(find_duplicates_cancellable(&files, None, &cancel).is_empty());
+    }
+
+    #[test]
+    fn cancellation_mid_run_stops_before_completion() {
+        // Cancel from another thread while hashing is in flight. This is the
+        // case the user actually hits: they press Batal during "Mencari file
+        // kembar". We assert the run ends and reports nothing, not that it
+        // finished first.
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let body = vec![7u8; 512 * 1024];
+        let mut files = Vec::new();
+        for i in 0..40 {
+            let a = dir.path().join(format!("m{i}_a.bin"));
+            let b = dir.path().join(format!("m{i}_b.bin"));
+            fs::write(&a, &body).unwrap();
+            fs::write(&b, &body).unwrap();
+            files.push(fixture_entry(a, body.len() as u64));
+            files.push(fixture_entry(b, body.len() as u64));
+        }
+
+        let cancel = crate::scan::CancelFlag::new();
+        let flipper = cancel.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            flipper.cancel();
+        });
+
+        let started = Instant::now();
+        let groups = find_duplicates_cancellable(&files, None, &cancel);
+        handle.join().unwrap();
+
+        assert!(cancel.is_cancelled(), "helper thread must have cancelled");
+        assert!(groups.is_empty(), "cancelled run reports no groups");
+        // Generous upper bound: proves the work stopped, not that it was fast.
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "run must return promptly after cancellation"
+        );
     }
 
     #[cfg(unix)]

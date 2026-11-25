@@ -25,7 +25,7 @@ Proses pemindaian berjalan di latar belakang:
 * Memeriksa seluruh isi folder secara mendalam.
 * Menghitung hash berkas untuk mendeteksi duplikat persis secara bertahap.
 * Mengidentifikasi installer usang yang berusia lebih dari 60 hari.
-* **Penting**: Pada tahap ini, **tidak ada berkas yang diubah, dipindah, atau dihapus**. Anda dapat membatalkan pemindaian kapan saja dengan menekan tombol **"Batal"**.
+* **Penting**: Pada tahap ini, **tidak ada berkas yang diubah, dipindah, atau dihapus**. Anda dapat membatalkan pemindaian kapan saja dengan menekan tombol **"Batal"** — termasuk saat proses pencarian duplikat (penghitungan hash) sedang berjalan. Setelah dibatalkan, tidak ada rencana yang disimpan, jadi daftar hasil yang setengah jadi tidak akan pernah muncul.
 
 ---
 
