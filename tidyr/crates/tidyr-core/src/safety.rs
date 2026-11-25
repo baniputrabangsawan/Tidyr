@@ -85,8 +85,12 @@ fn protected_prefixes() -> Vec<PathBuf> {
         ] {
             v.push(PathBuf::from(p));
         }
-        v.push(PathBuf::from("/home"));
-        v.push(PathBuf::from("/root"));
+        // NOT "/home": that is the *parent* of every user folder, so treating
+        // it as a protected prefix refused every real folder a Linux user owns
+        // (~/Downloads, ~/Desktop, ...), making the app unusable on Linux while
+        // tempdir-based tests still passed. The user's own home directory is
+        // refused exactly, further down in `check_scan_root`.
+        v.push(PathBuf::from("/root")); // root's home; still off-limits wholesale
         v.push(PathBuf::from("/private/var/root"));
     }
     v
@@ -240,7 +244,10 @@ mod tests {
     #[test]
     fn refuses_system_dirs() {
         let app = PathBuf::from("/tmp/tidyr-test-app-data-xyz");
-        for p in ["/etc", "/usr", "/var", "/", "/home", "/System"] {
+        // NOTE: "/home" is deliberately absent. It is the parent of every user
+        // folder, not a system directory; refusing it refused ~/Downloads too.
+        // The user's own home dir is covered by `refuses_home_root_but_not_its_subfolders`.
+        for p in ["/etc", "/usr", "/var", "/", "/System", "/root"] {
             assert!(
                 check_scan_root(Path::new(p), &app).is_err(),
                 "{p} should be refused"
@@ -255,6 +262,43 @@ mod tests {
         // starts with /tmp/safe.
         let app = PathBuf::from("/tmp/tidyr-test-app-data-xyz");
         assert!(check_scan_root(Path::new("/tmp/safe/../../etc"), &app).is_err());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn refuses_home_root_but_not_its_subfolders() {
+        // Regression: "/home" was in `protected_prefixes`, so this rejected
+        // ~/Downloads on every Linux machine. The app looked broken ("no
+        // folders detected") while all tempdir-based tests still passed,
+        // because tempdirs live under /tmp.
+        let Some(home) = dirs_home() else {
+            return; // no HOME in this environment
+        };
+        let app = home.join(".local/share/id.tidyr.app");
+
+        // The home directory itself stays off-limits.
+        assert!(
+            check_scan_root(&home, &app).is_err(),
+            "the user's home root must still be refused"
+        );
+
+        // But a normal folder inside it must be accepted.
+        let downloads = home.join("Downloads");
+        assert!(
+            check_scan_root(&downloads, &app).is_ok(),
+            "~/Downloads must be scannable (got {:?})",
+            check_scan_root(&downloads, &app).err()
+        );
+
+        // And the app's own data dir stays protected even though it lives there.
+        assert!(
+            check_scan_root(&app, &app).is_err(),
+            "the app data dir must remain protected"
+        );
+        assert!(
+            check_scan_root(&home.join(".local/share/id.tidyr.app/quarantine"), &app).is_err(),
+            "the quarantine dir must remain protected"
+        );
     }
 
     #[cfg(not(windows))]
