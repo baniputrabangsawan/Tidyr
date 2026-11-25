@@ -57,6 +57,18 @@ export interface Plan {
   summary: PlanSummary;
 }
 
+export interface DirPreview {
+  files_before: number;
+  files_after: number;
+  changed: boolean;
+}
+
+export interface PreviewTree {
+  root: string;
+  /** Keyed by absolute directory path (serialized from a Rust BTreeMap). */
+  dirs: Record<string, DirPreview>;
+}
+
 export interface DetectedFolder {
   key: string;
   label: string;
@@ -443,6 +455,63 @@ export const api = {
   planNeedsConfirmation: async (): Promise<boolean> => {
     if (isTauri()) return invoke<boolean>("plan_needs_confirmation");
     return false;
+  },
+
+  previewTree: async (): Promise<PreviewTree> => {
+    if (isTauri()) return invoke<PreviewTree>("preview_tree_cmd");
+    // Web preview: derive the same before/after numbers the Rust engine would
+    // produce from the plan currently on screen, so the demo cannot drift.
+    const p = mockPlan;
+    if (!p) return { root: "", dirs: {} };
+    const counts: Record<string, number> = {};
+    // Inlined per the repo style rules: trivial, single-use helpers.
+    const bump = (dir: string, by: number) => {
+      counts[dir] = Math.max(0, (counts[dir] ?? 0) + by);
+    };
+    const dirOf = (path: string) => path.slice(0, path.lastIndexOf("/")) || "/";
+
+    // "Before" = every file currently sitting in a directory: duplicate-group
+    // members plus the sources of move actions (their files are in the plan
+    // but not necessarily in a group).
+    const seen = new Set<string>();
+    for (const g of p.dup_groups) {
+      for (const f of g.files) {
+        if (seen.has(f.path)) continue;
+        seen.add(f.path);
+        bump(dirOf(f.path), 1);
+      }
+    }
+    for (const a of p.actions) {
+      const act = a.action;
+      if ((act.kind === "move" || act.kind === "rename") && !seen.has(act.from)) {
+        seen.add(act.from);
+        bump(dirOf(act.from), 1);
+      }
+      if (act.kind === "quarantine" && !seen.has(act.path)) {
+        seen.add(act.path);
+        bump(dirOf(act.path), 1);
+      }
+    }
+
+    const before = { ...counts };
+    for (const a of p.actions) {
+      if (!a.enabled) continue;
+      const act = a.action;
+      if (act.kind === "move" || act.kind === "rename") {
+        bump(dirOf(act.from), -1);
+        bump(dirOf(act.to), 1);
+      } else if (act.kind === "quarantine") {
+        bump(dirOf(act.path), -1);
+      }
+    }
+    const dirs: Record<string, DirPreview> = {};
+    for (const dir of new Set([...Object.keys(before), ...Object.keys(counts)])) {
+      const b = before[dir] ?? 0;
+      const a = counts[dir] ?? 0;
+      if (b === 0 && a === 0) continue;
+      dirs[dir] = { files_before: b, files_after: a, changed: b !== a };
+    }
+    return { root: p.root, dirs };
   },
   applyPlan: async (): Promise<ApplyResult> => {
     if (isTauri()) return invoke<ApplyResult>("apply_plan_cmd");

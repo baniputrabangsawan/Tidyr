@@ -16,10 +16,12 @@ Code, comments, and docs are in English.
    drag-and-drop remain for custom folders.
 2. **Analisis Mendalam** — background scan + BLAKE3 hashing with a live
    "X file diperiksa" counter and ETA, and a working cancel. Nothing is modified.
-3. **Tinjau Rencana** — summary card plus duplicate-group cards where the keeper
-   carries a green **Dipertahankan** badge with its reason and the other copies
-   are dimmed as quarantine candidates; click to move the badge. Large batches
-   (>50 quarantines or >1 GB) need explicit confirmation.
+3. **Tinjau Rencana** — summary card, a **before/after preview** showing per-folder
+   file counts (`7 → 2`) that recomputes as you toggle actions, plus
+   duplicate-group cards where the keeper carries a green **Dipertahankan**
+   badge with its reason and the other copies are dimmed as quarantine
+   candidates; click to move the badge. Large batches (>50 quarantines or
+   >1 GB) need explicit confirmation.
 4. **Terapkan & Urungkan** — journaled apply with real progress, then a success
    banner and one-click **Urungkan**; individual quarantined files can be
    restored from Riwayat too.

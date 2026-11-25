@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
-use tidyr_core::scan::{scan_folder, CancelFlag, ScanProgress};
+use tidyr_core::scan::{self, scan_folder, CancelFlag, ScanProgress};
 use tidyr_core::{apply, cache, dedupe, detect, journal, keeper, plan, quarantine, rules, safety};
 
 /// Shared handles for cooperative cancellation of background tasks.
@@ -305,6 +305,29 @@ async fn plan_needs_confirmation(app: AppHandle) -> Result<bool, String> {
     Ok(plan::needs_confirmation(&stored))
 }
 
+/// Before/after preview for the current plan, recomputed from the last scan.
+///
+/// Reads the persisted plan (so per-action toggles and keeper changes are
+/// reflected) and the fingerprint map from the scan, which is all
+/// `preview_tree` needs: it counts files per directory and simulates actions.
+#[tauri::command]
+async fn preview_tree_cmd(app: AppHandle) -> Result<plan::PreviewTree, String> {
+    let dir = app_data_dir(&app)?;
+    let stored: plan::Plan = read_plan(&dir)?;
+    let fps = read_fingerprints(&dir)?;
+    let files: Vec<scan::FileEntry> = fps
+        .into_iter()
+        .map(|(path, (size, mtime))| scan::FileEntry {
+            path,
+            size,
+            mtime,
+            is_readonly: false,
+            file_id: None,
+        })
+        .collect();
+    Ok(plan::preview_tree(&stored.root, &files, &stored))
+}
+
 /// Apply the persisted plan in a background task with progress events.
 #[tauri::command]
 async fn apply_plan_cmd(
@@ -549,6 +572,7 @@ pub fn run() {
             set_all_enabled,
             set_keeper,
             plan_needs_confirmation,
+            preview_tree_cmd,
             apply_plan_cmd,
             list_sessions,
             undo_session_cmd,

@@ -35,6 +35,7 @@ Proses pemindaian berjalan di latar belakang:
 ### Langkah 3: Rencana (Periksa Hasil Sebelum Bertindak)
 Setelah pemindaian selesai, layar **Rencana** akan menampilkan pratinjau lengkap perubahan:
 * **Kartu Ringkasan**: Menampilkan total berkas yang ditemukan, jumlah duplikat, potensi ruang penyimpanan yang dihemat, serta aksi aktif.
+* **Pratinjau Sebelum & Sesudah**: Menampilkan jumlah berkas per folder dalam bentuk `Sekarang → Sesudah` (misalnya `7 → 2`), sehingga Anda tahu persis berapa berkas yang akan tersisa di tiap folder. Angka ini dihitung dari aksi yang sedang aktif dan langsung berubah saat Anda menyalakan atau mematikan aksi — folder yang tidak tersentuh tetap ditandai "tetap".
 * **Grup Duplikat**: Untuk setiap kelompok berkas kembar, Tidyr memberikan lencana **"Dipertahankan"** pada berkas yang paling aman (misalnya berkas yang berada di folder lebih rapi atau memiliki nama asli). Anda bebas memindahkan status yang dipertahankan ke berkas lain dengan menekan tombol **"Jadikan yang dipertahankan"**. Terdapat pula kotak centang grup untuk membatalkan aksi pada kelompok tersebut.
 * **Tab Kategori**: Anda dapat memfilter aksi berdasarkan tab `Semua`, `Duplikat`, `Rapikan`, `Installer lama`, dan `Folder kosong`.
 * **Daftar Aksi Virtual**: Aksi pindah menampilkan arah yang jelas (`dari ... → ke ...`). Anda dapat memilih atau membatalkan pilihan aksi satu per satu maupun secara keseluruhan lewat tombol **"Pilih semua"** atau **"Batal pilih semua"**.

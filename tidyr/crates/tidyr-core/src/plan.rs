@@ -426,63 +426,79 @@ pub struct DirPreview {
     pub changed: bool,
 }
 
-/// Build the preview from the current file list + enabled actions.
+/// Build the before/after preview from the current file list + enabled actions.
+///
+/// `files_before` counts the files that currently sit directly in each
+/// directory (not recursively: this is a per-folder view). `files_after` is
+/// that count after simulating every enabled action, so removing a file
+/// decrements exactly one directory and moving it increments exactly one.
+/// Only directories inside `root` are reported; root's own file count is
+/// included so the user can see the folder as a whole.
 pub fn preview_tree(root: &Path, files: &[FileEntry], plan: &Plan) -> PreviewTree {
     let mut dirs: BTreeMap<PathBuf, DirPreview> = BTreeMap::new();
-    let mut touch = |dir: PathBuf, before: u64, after: u64| {
-        let e = dirs.entry(dir).or_default();
-        e.files_before += before;
-        e.files_after += after;
-    };
+
+    // Every file currently present contributes one to its own directory.
+    let mut counts: BTreeMap<PathBuf, u64> = BTreeMap::new();
     for f in files {
         if let Some(parent) = f.path.parent() {
-            touch(parent.to_path_buf(), 1, 0);
+            *counts.entry(parent.to_path_buf()).or_default() += 1;
         }
     }
-    // Simulate enabled actions.
-    let mut removed: BTreeSet<&Path> = BTreeSet::new();
-    let mut moved_to: Vec<PathBuf> = Vec::new();
+
+    // Simulate enabled actions over a working copy of those counts.
+    let mut after = counts.clone();
     for a in plan.enabled_actions() {
         match &a.action {
-            Action::Move { from, to } => {
-                removed.insert(from.as_path());
-                moved_to.push(to.clone());
+            Action::Move { from, to } | Action::Rename { from, to } => {
+                if let Some(p) = from.parent() {
+                    if let Some(c) = after.get_mut(p) {
+                        *c = c.saturating_sub(1);
+                    }
+                }
+                if let Some(p) = to.parent() {
+                    *after.entry(p.to_path_buf()).or_default() += 1;
+                }
             }
             Action::Quarantine { path, .. } => {
-                removed.insert(path.as_path());
+                if let Some(p) = path.parent() {
+                    if let Some(c) = after.get_mut(p) {
+                        *c = c.saturating_sub(1);
+                    }
+                }
             }
-            Action::DeleteEmptyDir { .. } | Action::Rename { .. } => {}
+            // Removing an empty directory does not change any file count.
+            Action::DeleteEmptyDir { .. } => {}
         }
     }
-    for p in &removed {
-        if let Some(parent) = p.parent() {
-            if let Some(e) = dirs.get_mut(parent) {
-                e.files_after = e.files_before.saturating_sub(
-                    files
-                        .iter()
-                        .filter(|f| {
-                            f.path.parent() == Some(parent) && removed.contains(f.path.as_path())
-                        })
-                        .count() as u64,
-                );
-            }
+
+    // Report every directory that existed before or gains files afterwards.
+    for (dir, before) in &counts {
+        let after_count = after.get(dir).copied().unwrap_or(0);
+        dirs.insert(
+            dir.clone(),
+            DirPreview {
+                files_before: *before,
+                files_after: after_count,
+                changed: *before != after_count,
+            },
+        );
+    }
+    for (dir, after_count) in &after {
+        if !counts.contains_key(dir) && *after_count > 0 {
+            dirs.insert(
+                dir.clone(),
+                DirPreview {
+                    files_before: 0,
+                    files_after: *after_count,
+                    changed: true,
+                },
+            );
         }
     }
-    for to in &moved_to {
-        if let Some(parent) = to.parent() {
-            let e = dirs.entry(parent.to_path_buf()).or_default();
-            e.files_after += 1;
-        }
-    }
-    // Directories that had no files before but gain some.
-    for e in dirs.values_mut() {
-        if e.files_after == 0 && e.files_before > 0 && removed.is_empty() {
-            e.files_after = e.files_before;
-        }
-        e.changed = e.files_before != e.files_after;
-    }
-    // Ensure `to` parents exist in map even if empty before.
-    let _ = root;
+
+    // Keep the map scoped to the plan root (plus the root itself).
+    dirs.retain(|d, _| d == root || d.starts_with(root));
+
     PreviewTree {
         root: root.to_path_buf(),
         dirs,
@@ -686,6 +702,106 @@ mod tests {
             .filter(|a| a.group_id.as_deref() == Some(gid.as_str()))
             .collect();
         assert_eq!(qs.len(), 1);
+    }
+
+    fn mk_action(id: &str, action: Action, category: Category) -> PlanAction {
+        PlanAction {
+            id: id.to_string(),
+            action,
+            category,
+            reason: String::new(),
+            bytes_affected: 0,
+            enabled: true,
+            group_id: None,
+        }
+    }
+
+    #[test]
+    fn preview_tree_counts_before_and_after_per_directory() {
+        // Regression: the previous implementation dropped untouched folders to
+        // zero, so a folder with one unplanned file previewed as "1 -> 0".
+        let root = Path::new("/root");
+        let files = vec![
+            fixture_entry(PathBuf::from("/root/Downloads/a.pdf"), 10),
+            fixture_entry(PathBuf::from("/root/Downloads/b.pdf"), 10),
+            fixture_entry(PathBuf::from("/root/Desktop/c.jpg"), 20),
+        ];
+        let plan = Plan {
+            root: root.to_path_buf(),
+            actions: vec![
+                mk_action(
+                    "m1",
+                    Action::Move {
+                        from: PathBuf::from("/root/Downloads/a.pdf"),
+                        to: PathBuf::from("/root/Dokumen/a.pdf"),
+                    },
+                    Category::Rapikan,
+                ),
+                mk_action(
+                    "m2",
+                    Action::Move {
+                        from: PathBuf::from("/root/Downloads/b.pdf"),
+                        to: PathBuf::from("/root/Dokumen/b.pdf"),
+                    },
+                    Category::Rapikan,
+                ),
+            ],
+            ..Default::default()
+        };
+
+        let tree = preview_tree(root, &files, &plan);
+        let dl = &tree.dirs[Path::new("/root/Downloads")];
+        assert_eq!((dl.files_before, dl.files_after), (2, 0));
+        assert!(dl.changed);
+
+        let dok = &tree.dirs[Path::new("/root/Dokumen")];
+        assert_eq!((dok.files_before, dok.files_after), (0, 2));
+        assert!(dok.changed);
+
+        // Untouched folder must be unchanged, not emptied.
+        let desk = &tree.dirs[Path::new("/root/Desktop")];
+        assert_eq!((desk.files_before, desk.files_after), (1, 1));
+        assert!(
+            !desk.changed,
+            "a folder with no planned action is unchanged"
+        );
+    }
+
+    #[test]
+    fn preview_tree_honours_quarantine_and_disabled_actions() {
+        let root = Path::new("/root");
+        let files = vec![
+            fixture_entry(PathBuf::from("/root/Downloads/keep.pdf"), 10),
+            fixture_entry(PathBuf::from("/root/Downloads/dup.pdf"), 10),
+        ];
+        let mut quarantine = mk_action(
+            "q1",
+            Action::Quarantine {
+                path: PathBuf::from("/root/Downloads/dup.pdf"),
+                reason: String::new(),
+            },
+            Category::Duplikat,
+        );
+        let plan = Plan {
+            root: root.to_path_buf(),
+            actions: vec![quarantine.clone()],
+            ..Default::default()
+        };
+        let tree = preview_tree(root, &files, &plan);
+        let dl = &tree.dirs[Path::new("/root/Downloads")];
+        assert_eq!((dl.files_before, dl.files_after), (2, 1));
+
+        // A disabled action must not change the preview.
+        quarantine.enabled = false;
+        let plan_off = Plan {
+            root: root.to_path_buf(),
+            actions: vec![quarantine],
+            ..Default::default()
+        };
+        let tree_off = preview_tree(root, &files, &plan_off);
+        let dl_off = &tree_off.dirs[Path::new("/root/Downloads")];
+        assert_eq!((dl_off.files_before, dl_off.files_after), (2, 2));
+        assert!(!dl_off.changed);
     }
 
     #[test]

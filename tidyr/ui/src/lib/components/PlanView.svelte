@@ -1,12 +1,53 @@
 <script lang="ts">
+  import { onMount } from "svelte";
   import { api, formatBytes } from "../api";
-  import type { Category, FileEntry, PlanDupGroup } from "../api";
+  import type { Category, FileEntry, PlanDupGroup, PreviewTree } from "../api";
   import { id } from "../i18n/id";
   import { screen, plan } from "../store";
 
   let tab: Category | "semua" = "semua";
   let confirming = false;
   let error = "";
+
+  // Before/after preview. Recomputed after every toggle so the numbers always
+  // match what "Terapkan" would actually do.
+  let preview: PreviewTree | null = null;
+  let previewRows: Array<{ dir: string; before: number; after: number; changed: boolean }> = [];
+
+  async function refreshPreview() {
+    try {
+      const tree = await api.previewTree();
+      preview = tree;
+      // Show changed directories first, then unchanged context, deepest path
+      // last so parents read before children.
+      previewRows = Object.entries(tree.dirs)
+        .map(([dir, d]) => ({
+          dir,
+          before: d.files_before,
+          after: d.files_after,
+          changed: d.changed,
+        }))
+        .sort((a, b) => {
+          if (a.changed !== b.changed) return a.changed ? -1 : 1;
+          return a.dir.split("/").length - b.dir.split("/").length ||
+            a.dir.localeCompare(b.dir);
+        });
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  onMount(refreshPreview);
+
+  /** Show the last two path segments: full paths are too long for one row. */
+  function shortDir(dir: string): string {
+    const parts = dir.split("/").filter(Boolean);
+    return parts.length <= 2 ? dir : "…/" + parts.slice(-2).join("/");
+  }
+
+  // Cap rendered rows: a deep tree can have thousands of folders, and the
+  // preview is a summary, not a browser.
+  const PREVIEW_MAX_ROWS = 12;
 
   // Virtual windowing state for actions table
   const ACTION_ROW_HEIGHT = 56;
@@ -138,6 +179,7 @@
         );
         return { ...p, actions };
       });
+      await refreshPreview();
     } catch (e) {
       error = String(e);
     }
@@ -156,6 +198,7 @@
         );
         return { ...p, actions, summary };
       });
+      await refreshPreview();
     } catch (e) {
       error = String(e);
     }
@@ -165,6 +208,7 @@
     try {
       const updated = await api.setKeeper(groupId, idx);
       plan.set(updated);
+      await refreshPreview();
     } catch (e) {
       error = String(e);
     }
@@ -199,6 +243,41 @@
       {$plan.summary.enabled_actions} / {$plan.summary.total_actions} {id.plan.activeActions}
     </p>
   </div>
+
+  {#if previewRows.length > 0}
+    <div class="card">
+      <div class="row" style="justify-content: space-between; align-items: baseline; margin-bottom: 8px;">
+        <h2>{id.plan.previewTitle}</h2>
+        <span class="muted" style="font-size: 0.85rem;">
+          {id.plan.previewBefore} → {id.plan.previewAfter}
+        </span>
+      </div>
+      <p class="muted" style="margin-top: -4px;">{id.plan.previewHint}</p>
+
+      <div class="preview-list">
+        {#each previewRows.slice(0, PREVIEW_MAX_ROWS) as row (row.dir)}
+          <div class="preview-row" class:changed={row.changed}>
+            <span class="prev-dir" title={row.dir}>{shortDir(row.dir)}</span>
+            <span class="prev-count before">{row.before}</span>
+            <span class="prev-arrow" aria-hidden="true">→</span>
+            <span class="prev-count after" class:zero={row.after === 0}>{row.after}</span>
+            <span class="prev-tag">
+              {#if row.changed}
+                {row.after === 0 ? id.plan.previewEmptied : id.plan.previewChanged}
+              {:else}
+                {id.plan.previewUnchanged}
+              {/if}
+            </span>
+          </div>
+        {/each}
+      </div>
+      {#if previewRows.length > PREVIEW_MAX_ROWS}
+        <p class="muted" style="margin: 6px 0 0; font-size: 0.84rem;">
+          +{previewRows.length - PREVIEW_MAX_ROWS} {id.plan.previewMore}
+        </p>
+      {/if}
+    </div>
+  {/if}
 
   {#if dupGroups.length > 0 && (tab === "semua" || tab === "duplikat")}
     <div class="card">

@@ -165,9 +165,9 @@ $APP_DATA/quarantine/
 ## 6. Desktop UI & Tauri Integration
 
 ### User Interface Screens (`ui/src/lib/components/`)
-* **`Home.svelte` (Beranda)**: Folder picker (or drag-and-drop), organization mode toggle (`ByType` vs `ByDate`), recent folder list.
+* **`Home.svelte` (Beranda)**: Auto-detected folder cards (Unduhan, Desktop, WhatsApp media, Gambar) with shallow file counts for one-click selection; organization mode segmented control (`ByType` vs `ByDate`); remembered last folder; picker + drag-and-drop retained under "Folder lain" for custom paths.
 * **`Scan.svelte` (Memindai)**: Animated background progress bar with live metrics (scanned count, unreadable files, symlinks) and cancel button.
-* **`PlanView.svelte` (Rencana)**: High-level metric summary card, category navigation tabs (`Duplikat`, `Rapikan`, `Installer lama`, `Folder kosong`), keeper selector dropdowns, and before/after previews.
+* **`PlanView.svelte` (Rencana)**: High-level metric summary card; a before/after per-folder file-count preview (`preview_tree`, recomputed on every toggle); duplicate groups rendered as keeper cards with the green **Dipertahankan** badge and dimmed quarantine candidates; category navigation tabs (`Duplikat`, `Rapikan`, `Installer lama`, `Folder kosong`).
 * **`Applying.svelte` (Menerapkan)**: Live progress of journaled execution with real-time counters.
 * **`Done.svelte` (Selesai)**: Execution summary with a prominent **1-click "Urungkan"** button.
 * **`History.svelte` (Riwayat)**: Historical session log with rollback options and quarantine browser with individual file restoration.

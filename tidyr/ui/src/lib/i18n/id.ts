@@ -117,6 +117,15 @@ export const id = {
     toggleGroup: "Pilih / batal grup ini",
     saves: "hemat",
     moreFiles: "berkas lainnya",
+    previewTitle: "Pratinjau sebelum & sesudah",
+    previewBefore: "Sekarang",
+    previewAfter: "Sesudah",
+    previewHint:
+      "Jumlah berkas per folder jika rencana ini diterapkan. Angka berubah saat Anda menyalakan atau mematikan aksi.",
+    previewChanged: "berubah",
+    previewEmptied: "jadi kosong",
+    previewUnchanged: "tetap",
+    previewMore: "folder lainnya",
   },
 
   applying: {
