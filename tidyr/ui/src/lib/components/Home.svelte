@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { api } from "../api";
+  import { onMount, onDestroy } from "svelte";
+  import { api, isTauri } from "../api";
   import { id } from "../i18n/id";
   import { screen, scanOutcome, plan } from "../store";
 
@@ -9,6 +10,7 @@
   let busy = false;
   let dragOver = false;
   let recent: string[] = [];
+  let unlisten: (() => void) | null = null;
 
   try {
     recent = JSON.parse(localStorage.getItem("tidyr-recent") ?? "[]");
@@ -24,6 +26,40 @@
       /* ignore */
     }
   }
+
+  // A dropped path may be a file; the scan root must be a directory, so let
+  // validateFolder report a non-folder clearly instead of guessing here.
+  function acceptDropped(paths: string[]) {
+    if (paths.length > 0) {
+      folder = paths[0];
+      error = "";
+    }
+  }
+
+  onMount(async () => {
+    // In the desktop shell, HTML5 drop events never carry file paths (Tauri v2
+    // intercepts OS drags), so the real drop channel is the webview event.
+    if (!isTauri()) return;
+    try {
+      const { getCurrentWebview } = await import("@tauri-apps/api/webview");
+      unlisten = await getCurrentWebview().onDragDropEvent((event) => {
+        if (event.payload.type === "enter" || event.payload.type === "over") {
+          dragOver = true;
+        } else if (event.payload.type === "leave") {
+          dragOver = false;
+        } else if (event.payload.type === "drop") {
+          dragOver = false;
+          acceptDropped(event.payload.paths);
+        }
+      });
+    } catch {
+      /* older shell: fall back to the picker button */
+    }
+  });
+
+  onDestroy(() => {
+    unlisten?.();
+  });
 
   async function choose() {
     error = "";
@@ -61,12 +97,14 @@
     }
   }
 
+  // Web-preview fallback: a plain browser has no webview drop channel, so keep
+  // the HTML5 path there. It stays inert in the desktop shell.
   function onDrop(e: DragEvent) {
     e.preventDefault();
     dragOver = false;
+    if (isTauri()) return;
     const files = e.dataTransfer?.files;
     if (files && files.length > 0) {
-      // Tauri exposes dropped folder paths via the file API.
       const path = (files[0] as unknown as { path?: string }).path;
       if (path) folder = path;
     }

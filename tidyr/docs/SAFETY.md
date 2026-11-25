@@ -9,12 +9,20 @@ Tauri shell and the CLI inherit them automatically.
 
 - `apply.rs` only ever moves files (into type folders or the quarantine).
   There is no delete-file code path outside `Quarantine::purge_expired`.
-- `DeleteEmptyDir` uses `remove_dir`, which fails on non-empty directories.
+- `DeleteEmptyDir` uses `remove_dir`, which fails on non-empty directories —
+  so a folder the user filled mid-apply is skipped, never emptied.
+- Candidates are every directory the scan traversed, so folders that were
+  already empty are offered too; the scan root itself is never a candidate.
+- Undo recreates removed folders (`create_dir_all`) and prunes folders the
+  apply created that are now empty, restoring the original tree shape as well
+  as its files.
 - Enforced by:
   - `quarantine::tests::purge_by_retention_only_deletes_expired`
   - `quarantine::tests::quarantine_and_restore_roundtrip`
   - `apply::tests::apply_then_undo_restores_tree`
   - acceptance `acceptance_apply_then_undo_restores_tree` (5,000 files)
+  - acceptance `acceptance_undo_restores_directories_not_just_files`
+  - `plan::tests::already_empty_dirs_are_proposed_for_cleanup`
 
 ### 2. Every duplicate group retains at least one file
 

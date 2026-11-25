@@ -66,6 +66,7 @@ export interface ScanOutcome {
 
 export interface ActionOutcome {
   action_id: string;
+  path: string;
   status: "done" | "skipped" | "failed";
   note: string;
 }
@@ -400,10 +401,22 @@ export const api = {
       outcomes: [
         {
           action_id: "dup-0-q1",
+          path: "/home/user/Downloads/laporan (1).pdf",
           status: "done",
           note: "File kembar diamankan ke karantina",
         },
-        { action_id: "move-1", status: "done", note: "Dipindahkan ke Dokumen" },
+        {
+          action_id: "move-1",
+          path: "/home/user/Downloads/laporan.pdf",
+          status: "done",
+          note: "Dipindahkan ke Dokumen",
+        },
+        {
+          action_id: "move-3",
+          path: "/home/user/Downloads/skripsi_bab1.docx",
+          status: "skipped",
+          note: "Dilewati: file berubah sejak dipindai",
+        },
       ],
       files_moved: 3,
       files_quarantined: 2,
@@ -428,6 +441,7 @@ export const api = {
     return [
       {
         action_id: "demo-1",
+        path: "/home/user/Downloads/laporan.pdf",
         status: "done",
         note: "Dipulihkan kembali ke folder semula",
       },

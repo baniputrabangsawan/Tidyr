@@ -188,18 +188,22 @@ impl Plan {
 }
 
 /// Build a plan from a scan: duplicates + organization + empty dirs.
+///
+/// `dirs` is every directory the scan traversed under `root`; it is what lets
+/// the plan propose removing folders that were already empty before the run,
+/// not only the ones left empty by moving files out.
 #[allow(clippy::too_many_arguments)]
 pub fn build_plan(
     root: &Path,
     files: &[FileEntry],
-    empty_files: &[PathBuf],
+    _empty_files: &[PathBuf],
+    dirs: &[PathBuf],
     groups: &[DuplicateGroup],
     mode: OrganizeMode,
     rules: &RulesConfig,
     keeper_config: &KeeperConfig,
     now_secs: i64,
 ) -> Result<Plan> {
-    let _ = empty_files; // Reported separately; no action proposed for them.
     let mut plan = Plan {
         root: root.to_path_buf(),
         ..Default::default()
@@ -341,6 +345,9 @@ pub fn build_plan(
         }
     }
 
+    // Candidate dirs: parents of scanned files (which may become empty once
+    // their files move out) plus every dir the scan actually visited, so
+    // folders that were already empty are offered for cleanup too.
     let mut all_source_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     for f in files {
         let mut p = f.path.as_path();
@@ -350,6 +357,11 @@ pub fn build_plan(
             }
             all_source_dirs.insert(parent.to_path_buf());
             p = parent;
+        }
+    }
+    for d in dirs {
+        if d != root && d.starts_with(root) {
+            all_source_dirs.insert(d.clone());
         }
     }
 
@@ -550,6 +562,7 @@ mod tests {
             &files,
             &[],
             &[],
+            &[],
             OrganizeMode::ByType,
             &RulesConfig::default(),
             &KeeperConfig::default(),
@@ -581,6 +594,7 @@ mod tests {
             &files,
             &[],
             &[],
+            &[],
             OrganizeMode::ByType,
             &RulesConfig::default(),
             &KeeperConfig::default(),
@@ -601,6 +615,44 @@ mod tests {
     }
 
     #[test]
+    fn already_empty_dirs_are_proposed_for_cleanup() {
+        // Regression: a folder that was empty BEFORE the scan must still be
+        // offered for removal. Previously only parents of moved files were
+        // considered, so a purely empty folder was invisible to the plan.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let empty = root.join("a").join("b").join("c");
+        fs::create_dir_all(&empty).unwrap();
+        let dirs = vec![root.join("a"), root.join("a/b"), root.join("a/b/c")];
+        let plan = build_plan(
+            root,
+            &[],
+            &[],
+            &dirs,
+            &[],
+            OrganizeMode::ByType,
+            &RulesConfig::default(),
+            &KeeperConfig::default(),
+            now(),
+        )
+        .unwrap();
+        assert_eq!(plan.summary.empty_dirs, 3);
+        // Deepest first, so removal never fails on a non-empty parent.
+        let proposed: Vec<PathBuf> = plan
+            .actions
+            .iter()
+            .filter_map(|a| match &a.action {
+                Action::DeleteEmptyDir { path } => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            proposed,
+            vec![root.join("a/b/c"), root.join("a/b"), root.join("a")]
+        );
+    }
+
+    #[test]
     fn set_keeper_rebuilds_group_actions() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("x1.txt"), b"12345678901234567890").unwrap();
@@ -614,6 +666,7 @@ mod tests {
         let mut plan = build_plan(
             dir.path(),
             &files,
+            &[],
             &[],
             &groups,
             OrganizeMode::ByType,

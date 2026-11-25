@@ -1,13 +1,31 @@
 <script lang="ts">
-  import { onMount } from "svelte";
-  import { api } from "../api";
+  import { onMount, onDestroy } from "svelte";
+  import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+  import { api, isTauri } from "../api";
   import { id } from "../i18n/id";
   import { screen, applyResult } from "../store";
 
   let error = "";
+  let done = 0;
+  let total = 0;
+  let skipped = 0;
+  let cancelling = false;
+  let unlisten: UnlistenFn | null = null;
+
+  $: percent = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
 
   onMount(async () => {
     error = "";
+    if (isTauri()) {
+      unlisten = await listen<{ done: number; total: number; skipped: number }>(
+        "tidyr://apply-progress",
+        (e) => {
+          done = e.payload.done;
+          total = e.payload.total;
+          skipped = e.payload.skipped;
+        },
+      );
+    }
     try {
       const res = await api.applyPlan();
       applyResult.set(res);
@@ -17,8 +35,17 @@
     }
   });
 
+  onDestroy(() => {
+    unlisten?.();
+  });
+
   async function cancel() {
-    await api.cancelApply();
+    cancelling = true;
+    try {
+      await api.cancelApply();
+    } catch (e) {
+      error = String(e);
+    }
   }
 </script>
 
@@ -42,9 +69,23 @@
     </p>
     <button class="ghost" on:click={() => screen.set("plan")}>{id.common.retry}</button>
   {:else}
-    <div class="progress"><div style="width: 50%"></div></div>
+    <div class="progress" aria-hidden="true">
+      <div style="width: {percent}%"></div>
+    </div>
+    <p class="muted" style="margin-top: 8px;">
+      {#if total > 0}
+        {done} / {total} {id.applying.actionsDone}
+        {#if skipped > 0}
+          · {skipped} {id.applying.skipped}
+        {/if}
+      {:else}
+        {id.applying.starting}
+      {/if}
+    </p>
     <div class="row" style="margin-top: 12px">
-      <button class="ghost" on:click={cancel}>{id.applying.cancel}</button>
+      <button class="ghost" on:click={cancel} disabled={cancelling}>
+        {cancelling ? id.applying.cancelling : id.applying.cancel}
+      </button>
     </div>
   {/if}
 </div>

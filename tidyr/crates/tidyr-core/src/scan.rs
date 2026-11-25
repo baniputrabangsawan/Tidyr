@@ -37,10 +37,36 @@ pub struct UnreadableEntry {
 }
 
 /// Aggregate progress counters updated while scanning.
-#[derive(Debug, Default)]
+///
+/// `on_tick` is optional; the Tauri shell installs one to stream live
+/// `tidyr://scan-progress` updates, while the CLI and tests pay nothing.
+#[derive(Default)]
 pub struct ScanProgress {
     pub files_scanned: AtomicU64,
     pub bytes_scanned: AtomicU64,
+    pub on_tick: Option<Box<dyn Fn(u64, u64) + Send + Sync>>,
+}
+
+impl std::fmt::Debug for ScanProgress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScanProgress")
+            .field("files_scanned", &self.files_scanned)
+            .field("bytes_scanned", &self.bytes_scanned)
+            .field("has_listener", &self.on_tick.is_some())
+            .finish()
+    }
+}
+
+impl ScanProgress {
+    /// Notify the listener with the current totals.
+    fn emit(&self) {
+        if let Some(cb) = &self.on_tick {
+            cb(
+                self.files_scanned.load(Ordering::Relaxed),
+                self.bytes_scanned.load(Ordering::Relaxed),
+            );
+        }
+    }
 }
 
 /// Full result of scanning one folder.
@@ -52,6 +78,10 @@ pub struct ScanResult {
     pub unreadable: Vec<UnreadableEntry>,
     /// Zero-byte files, reported separately as "file kosong".
     pub empty_files: Vec<PathBuf>,
+    /// Every directory under `root` that was traversed (excluding `root`
+    /// itself). Recorded so the plan can also clean folders that were already
+    /// empty before the scan, not just ones Tidyr emptied by moving files out.
+    pub dirs: Vec<PathBuf>,
 }
 
 /// Handle that lets the UI cancel a running scan.
@@ -158,6 +188,12 @@ pub fn scan_folder(
             out.symlinks.push(SymlinkEntry { path });
             continue;
         }
+        if ftype.is_dir() {
+            if path != root {
+                out.dirs.push(path);
+            }
+            continue;
+        }
         if !ftype.is_file() {
             continue;
         }
@@ -185,8 +221,13 @@ pub fn scan_folder(
             .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        progress.files_scanned.fetch_add(1, Ordering::Relaxed);
+        let seen = progress.files_scanned.fetch_add(1, Ordering::Relaxed) + 1;
         progress.bytes_scanned.fetch_add(size, Ordering::Relaxed);
+        // Throttle: every 200 files is plenty for a human-readable counter and
+        // keeps event traffic negligible on 100k-file trees.
+        if seen.is_multiple_of(200) {
+            progress.emit();
+        }
         out.files.push(FileEntry {
             path,
             size,
@@ -238,6 +279,43 @@ mod tests {
         assert_eq!(res.files.len(), 1);
         assert_eq!(res.empty_files.len(), 1);
         assert!(res.unreadable.is_empty());
+    }
+
+    #[test]
+    fn records_directories_it_traverses() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("a/b/c")).unwrap();
+        fs::create_dir_all(dir.path().join("empty")).unwrap();
+        fs::write(dir.path().join("a/b/c/f.txt"), b"x").unwrap();
+        let res = scan_folder(dir.path(), &[], &progress(), &CancelFlag::new());
+        // Root itself is never listed; every level below it is.
+        assert!(!res.dirs.contains(&dir.path().to_path_buf()));
+        assert!(res.dirs.contains(&dir.path().join("a")));
+        assert!(res.dirs.contains(&dir.path().join("a/b/c")));
+        assert!(res.dirs.contains(&dir.path().join("empty")));
+    }
+
+    #[test]
+    fn progress_listener_receives_throttled_ticks() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..450 {
+            fs::write(dir.path().join(format!("f{i}.txt")), b"payload").unwrap();
+        }
+        let ticks = Arc::new(std::sync::Mutex::new(Vec::<(u64, u64)>::new()));
+        let sink = Arc::clone(&ticks);
+        let p = ScanProgress {
+            on_tick: Some(Box::new(move |files, bytes| {
+                sink.lock().unwrap().push((files, bytes))
+            })),
+            ..Default::default()
+        };
+        let res = scan_folder(dir.path(), &[], &p, &CancelFlag::new());
+        assert_eq!(res.files.len(), 450);
+        let seen = ticks.lock().unwrap();
+        // 450 files at one tick per 200: exactly two ticks.
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen.last().unwrap().0, 400);
+        assert!(seen.last().unwrap().1 > 0);
     }
 
     #[cfg(unix)]

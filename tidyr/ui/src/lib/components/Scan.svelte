@@ -1,11 +1,12 @@
 <script lang="ts">
   import { onMount, onDestroy } from "svelte";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-  import { api, isTauri } from "../api";
+  import { api, formatBytes, isTauri } from "../api";
   import { id } from "../i18n/id";
   import { screen, scanOutcome } from "../store";
 
   let files = 0;
+  let bytes = 0;
   let phase: string = id.scan.phase_scan;
   let unlisten: UnlistenFn | null = null;
 
@@ -15,13 +16,11 @@
       "tidyr://scan-progress",
       (e) => {
         files = e.payload.files;
-        const key =
+        bytes = e.payload.bytes;
+        phase =
           e.payload.phase === "mencari-duplikat"
             ? id.scan.phase_hash
-            : e.payload.phase === "menyusun-rencana"
-              ? id.scan.phase_plan
-              : id.scan.phase_scan;
-        phase = key;
+            : id.scan.phase_scan;
       },
     );
   });
@@ -39,7 +38,10 @@
 <div class="card" role="status" aria-live="polite">
   <h2>{id.scan.title}</h2>
   <p>{phase}…</p>
-  <p class="muted">{files} {id.scan.files}</p>
+  <p class="muted">
+    {files} {id.scan.files}
+    {#if bytes > 0}· {formatBytes(bytes)}{/if}
+  </p>
   {#if $scanOutcome}
     <p class="muted">
       {$scanOutcome.unreadable_count} {id.scan.unreadable} ·

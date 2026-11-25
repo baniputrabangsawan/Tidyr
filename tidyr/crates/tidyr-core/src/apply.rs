@@ -23,18 +23,57 @@ use crate::rules::suffixed_destination;
 use crate::safety;
 use crate::{Error, Result};
 
+/// Snapshot handed to the progress listener after each action.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ApplyTick {
+    pub done: u64,
+    pub total: u64,
+    pub skipped: u64,
+}
+
 /// Progress counters for the apply task.
-#[derive(Debug, Default)]
+///
+/// `on_tick` is optional so the CLI and tests can run with zero overhead; the
+/// Tauri shell installs one to stream `tidyr://apply-progress` to the UI.
+#[derive(Default)]
 pub struct ApplyProgress {
     pub done: AtomicU64,
     pub total: AtomicU64,
     pub skipped: AtomicU64,
+    pub on_tick: Option<Box<dyn Fn(ApplyTick) + Send + Sync>>,
+}
+
+impl std::fmt::Debug for ApplyProgress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApplyProgress")
+            .field("done", &self.done)
+            .field("total", &self.total)
+            .field("skipped", &self.skipped)
+            .field("has_listener", &self.on_tick.is_some())
+            .finish()
+    }
+}
+
+impl ApplyProgress {
+    /// Emit the current counters to the listener, if any.
+    fn emit(&self) {
+        if let Some(cb) = &self.on_tick {
+            cb(ApplyTick {
+                done: self.done.load(Ordering::Relaxed),
+                total: self.total.load(Ordering::Relaxed),
+                skipped: self.skipped.load(Ordering::Relaxed),
+            });
+        }
+    }
 }
 
 /// Outcome of applying one action (for the result screen).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActionOutcome {
     pub action_id: String,
+    /// Path the action targeted, so the UI can name the file instead of an
+    /// opaque action id.
+    pub path: String,
     pub status: ActionStatus,
     /// Human-readable Indonesian note (e.g. restored-with-suffix report).
     pub note: String,
@@ -106,6 +145,7 @@ pub fn apply_plan(
                 progress.skipped.fetch_add(1, Ordering::Relaxed);
             }
         }
+        progress.emit();
         result.outcomes.push(outcome);
     }
 
@@ -133,18 +173,22 @@ fn execute_one(
     plan_action: &PlanAction,
     ctx: &ApplyContext<'_>,
 ) -> ActionOutcome {
+    let path = plan_action.action.target_path().display().to_string();
     let done_outcome = |note: &str| ActionOutcome {
         action_id: plan_action.id.clone(),
+        path: path.clone(),
         status: ActionStatus::Done,
         note: note.to_string(),
     };
     let skip = |note: &str| ActionOutcome {
         action_id: plan_action.id.clone(),
+        path: path.clone(),
         status: ActionStatus::Skipped,
         note: note.to_string(),
     };
     let fail = |note: &str| ActionOutcome {
         action_id: plan_action.id.clone(),
+        path: path.clone(),
         status: ActionStatus::Failed,
         note: note.to_string(),
     };
@@ -319,6 +363,7 @@ pub fn undo_session(
         let note = undo_one(quarantine, &entry)?;
         outcomes.push(ActionOutcome {
             action_id: format!("entry-{}", entry.id),
+            path: entry.action.target_path().display().to_string(),
             status: ActionStatus::Done,
             note,
         });
@@ -352,6 +397,10 @@ fn undo_one(quarantine: &Quarantine, entry: &journal::JournalEntry) -> Result<St
                     };
                     let suffixed = dest != *from;
                     move_file(&cur, &dest)?;
+                    // The move created its destination folder (e.g. "Dokumen").
+                    // Once the last file leaves, drop it so undo restores the
+                    // original tree exactly instead of leaving empty shells.
+                    prune_empty_parents(cur.parent(), from.parent());
                     if suffixed {
                         Ok(format!("Dikembalikan dengan nama baru: {}", dest.display()))
                     } else {
@@ -385,6 +434,25 @@ fn undo_one(quarantine: &Quarantine, entry: &journal::JournalEntry) -> Result<St
                     short_err(&e.to_string())
                 )),
             }
+        }
+    }
+}
+
+/// Remove now-empty directories walking up from `start`, stopping at `stop`
+/// (exclusive) so we never touch the user's scan root. Only directories that
+/// are genuinely empty are removed; `remove_dir` refuses otherwise, which is
+/// exactly the guard we want.
+fn prune_empty_parents(start: Option<&Path>, stop: Option<&Path>) {
+    let (Some(mut cur), Some(stop)) = (start, stop) else {
+        return;
+    };
+    while cur != stop && cur.starts_with(stop) {
+        if std::fs::remove_dir(cur).is_err() {
+            break;
+        }
+        match cur.parent() {
+            Some(p) => cur = p,
+            None => break,
         }
     }
 }
@@ -489,7 +557,8 @@ mod tests {
         let plan = crate::plan::build_plan(
             &root,
             &scanned.files,
-            &[],
+            &scanned.empty_files,
+            &scanned.dirs,
             &groups,
             OrganizeMode::ByType,
             &RulesConfig::default(),
@@ -529,6 +598,66 @@ mod tests {
     }
 
     #[test]
+    fn progress_listener_receives_ticks_and_outcomes_carry_paths() {
+        // The UI progress bar and the "not applied" list both depend on these;
+        // before this, ApplyProgress counters were never read and outcomes had
+        // no path, so nothing could be shown.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("target");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("a.pdf"), b"same-payload-123").unwrap();
+        fs::write(root.join("a (1).pdf"), b"same-payload-123").unwrap();
+
+        let app_data = dir.path().join("appdata");
+        let quarantine = Quarantine::open(&app_data).unwrap();
+        let journal_conn = journal::open(&app_data.join("journal.db")).unwrap();
+        let scanned = scan_folder(&root, &[], &ScanProgress::default(), &CancelFlag::new());
+        let groups = crate::dedupe::find_duplicates(&scanned.files, None);
+        let plan = crate::plan::build_plan(
+            &root,
+            &scanned.files,
+            &scanned.empty_files,
+            &scanned.dirs,
+            &groups,
+            OrganizeMode::ByType,
+            &RulesConfig::default(),
+            &KeeperConfig::default(),
+            1_700_000_000,
+        )
+        .unwrap();
+        let fps = collect_fingerprints(&scanned.files);
+        let ctx = ApplyContext {
+            journal_conn: &journal_conn,
+            quarantine: &quarantine,
+            app_data_dir: &app_data,
+            fingerprints: &fps,
+        };
+
+        let ticks: Arc<std::sync::Mutex<Vec<ApplyTick>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&ticks);
+        let progress = ApplyProgress {
+            on_tick: Some(Box::new(move |t| sink.lock().unwrap().push(t))),
+            ..Default::default()
+        };
+
+        let res = apply_plan(&plan, &ctx, &progress, &CancelFlag::new()).unwrap();
+        let total = plan.enabled_actions().count() as u64;
+        assert!(total > 0);
+
+        let seen = ticks.lock().unwrap();
+        assert_eq!(seen.len() as u64, total, "one tick per action");
+        assert_eq!(seen.last().unwrap().total, total);
+        assert_eq!(
+            seen.last().unwrap().done + seen.last().unwrap().skipped,
+            total
+        );
+
+        // Every outcome names the file it targeted.
+        assert!(res.outcomes.iter().all(|o| !o.path.is_empty()));
+    }
+
+    #[test]
     fn changed_file_is_skipped_not_moved() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("t");
@@ -547,6 +676,7 @@ mod tests {
             &root,
             &scanned.files,
             &[],
+            &scanned.dirs,
             &[],
             OrganizeMode::ByType,
             &RulesConfig::default(),
@@ -625,6 +755,7 @@ mod tests {
             &root,
             &scanned.files,
             &[],
+            &scanned.dirs,
             &[],
             OrganizeMode::ByType,
             &RulesConfig::default(),

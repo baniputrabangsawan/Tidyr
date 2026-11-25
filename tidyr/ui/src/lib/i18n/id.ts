@@ -49,7 +49,6 @@ export const id = {
     files: "file dipindai",
     phase_scan: "Memindai file",
     phase_hash: "Mencari file kembar",
-    phase_plan: "Menyusun rencana",
     cancel: "Batal",
     unreadable: "tidak bisa dibaca",
     symlinks: "tautan dilewati",
@@ -92,7 +91,11 @@ export const id = {
   applying: {
     title: "Menerapkan rencana…",
     cancel: "Batal",
+    cancelling: "Membatalkan…",
     cancelled: "Dibatalkan. Semua yang sudah berjalan tetap bisa diurungkan.",
+    actionsDone: "aksi selesai",
+    skipped: "dilewati",
+    starting: "Menyiapkan…",
   },
 
   done: {
@@ -101,7 +104,12 @@ export const id = {
     quarantined: "file dikarantina",
     undo: "Urungkan sesi ini",
     backHome: "Kembali ke Beranda",
-    skipped: "dilewati",
+    skipped: "Dilewati",
+    failed: "Gagal",
+    notAppliedTitle: "aksi tidak dijalankan",
+    notAppliedBody:
+      "Berkas berikut dilewati dengan sengaja agar tidak ada kehilangan data (misalnya berubah sejak dipindai, sedang terbuka di aplikasi lain, atau namanya bentrok). Tidak ada yang dihapus.",
+    andMore: "aksi lainnya",
   },
 
   history: {

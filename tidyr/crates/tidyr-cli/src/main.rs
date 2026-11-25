@@ -107,6 +107,7 @@ fn cmd_scan(args: &[String]) -> anyhow::Result<()> {
         &root,
         &scanned.files,
         &scanned.empty_files,
+        &scanned.dirs,
         &groups,
         mode,
         &rules::RulesConfig::default(),
@@ -168,8 +169,8 @@ fn cmd_apply(args: &[String]) -> anyhow::Result<()> {
         res.files_moved, res.files_quarantined, res.session_id
     );
     for o in &res.outcomes {
-        if !o.note.is_empty() {
-            println!("- {}: {}", o.action_id, o.note);
+        if o.status != apply::ActionStatus::Done {
+            println!("- {} ({}): {}", o.path, o.note, o.action_id);
         }
     }
     Ok(())

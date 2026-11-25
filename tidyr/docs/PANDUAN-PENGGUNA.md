@@ -49,8 +49,10 @@ Setelah pemindaian selesai, layar **Rencana** akan menampilkan pratinjau lengkap
 ---
 
 ### Langkah 5: Selesai & Riwayat
-1. Setelah penerapan tuntas, layar **Selesai** merangkum jumlah berkas yang dipindah dan dikarantina.
-2. Terdapat tombol **"Urungkan sesi ini"** untuk mengembalikan seluruh perubahan seketika ke posisi semula.
+1. Selama penerapan, bilah kemajuan menampilkan jumlah aksi yang sudah selesai dari total, dan tombol **Batal** tetap tersedia.
+2. Setelah penerapan tuntas, layar **Selesai** merangkum jumlah berkas yang dipindah dan dikarantina.
+3. Jika ada aksi yang **tidak dijalankan** (misalnya berkas berubah sejak dipindai, sedang dibuka di aplikasi lain, atau namanya bentrok), daftarnya ditampilkan lengkap dengan lokasi berkas dan alasannya. Tidak ada berkas yang dihapus pada kasus ini.
+4. Terdapat tombol **"Urungkan sesi ini"** untuk mengembalikan seluruh perubahan seketika ke posisi semula.
 
 ---
 

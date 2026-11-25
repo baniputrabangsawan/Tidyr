@@ -47,6 +47,14 @@ pub struct ProgressPayload {
     pub phase: String,
 }
 
+/// Payload for `tidyr://apply-progress`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApplyProgressPayload {
+    pub done: u64,
+    pub total: u64,
+    pub skipped: u64,
+}
+
 /// Pick a folder with the native dialog. Returns None when cancelled.
 #[tauri::command]
 async fn pick_folder(app: AppHandle) -> Result<Option<String>, String> {
@@ -93,7 +101,20 @@ async fn scan_folder_cmd(
         .scan_cancel
         .lock()
         .map_err(|_| "state-race".to_string())? = Some(cancel.clone());
-    let progress = ScanProgress::default();
+    let app_for_scan = app.clone();
+    let progress = ScanProgress {
+        on_tick: Some(Box::new(move |files: u64, bytes: u64| {
+            let _ = app_for_scan.emit(
+                "tidyr://scan-progress",
+                ProgressPayload {
+                    files,
+                    bytes,
+                    phase: "memindai".to_string(),
+                },
+            );
+        })),
+        ..Default::default()
+    };
     let app_for_events = app.clone();
     let settings_path = dir.join("settings.json");
     let excluded: Vec<PathBuf> = std::fs::read_to_string(&settings_path)
@@ -126,6 +147,7 @@ async fn scan_folder_cmd(
             &scanned.root,
             &scanned.files,
             &scanned.empty_files,
+            &scanned.dirs,
             &groups,
             organize_mode,
             &rules::RulesConfig::default(),
@@ -157,14 +179,14 @@ async fn scan_folder_cmd(
         .map_err(|e| e.to_string())?;
         Ok::<_, String>(outcome)
     });
-    let outcome = handle
-        .await
-        .map_err(|e| format!("Pemindaian gagal: {e}"))??;
+    let outcome = handle.await.map_err(|e| format!("Pemindaian gagal: {e}"));
+    // Clear the cancel handle on every exit, including failures: a stale flag
+    // would make the next scan see a cancel that belongs to a dead run.
     *state
         .scan_cancel
         .lock()
         .map_err(|_| "state-race".to_string())? = None;
-    Ok(outcome)
+    Ok(outcome??)
 }
 
 /// Cancel a running scan.
@@ -248,6 +270,7 @@ async fn apply_plan_cmd(
         .lock()
         .map_err(|_| "state-race".to_string())? = Some(cancel.clone());
 
+    let emit_app = app.clone();
     let handle = tokio::task::spawn_blocking(move || {
         let journal_conn = journal::open(&dir.join("journal.db")).map_err(|e| e.to_string())?;
         let q = quarantine::Quarantine::open(&dir).map_err(|e| e.to_string())?;
@@ -257,7 +280,19 @@ async fn apply_plan_cmd(
             app_data_dir: &dir,
             fingerprints: &fps,
         };
-        let progress = apply::ApplyProgress::default();
+        let progress = apply::ApplyProgress {
+            on_tick: Some(Box::new(move |tick: apply::ApplyTick| {
+                let _ = emit_app.emit(
+                    "tidyr://apply-progress",
+                    ApplyProgressPayload {
+                        done: tick.done,
+                        total: tick.total,
+                        skipped: tick.skipped,
+                    },
+                );
+            })),
+            ..Default::default()
+        };
         let res =
             apply::apply_plan(&stored, &ctx, &progress, &cancel).map_err(|e| e.to_string())?;
         Ok::<_, String>(res)

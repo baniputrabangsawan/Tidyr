@@ -100,6 +100,24 @@ fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, String> {
     map
 }
 
+/// Every directory under `root`, relative, sorted: lets a test prove undo
+/// restored the shape of the tree and not just the files in it.
+fn list_dirs(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                out.push(p.strip_prefix(root).unwrap().to_path_buf());
+                stack.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 fn fingerprints_of(files: &[FileEntry]) -> HashMap<PathBuf, (u64, i64)> {
     files
         .iter()
@@ -130,6 +148,7 @@ fn acceptance_plan_matches_ground_truth() {
         &root,
         &scanned.files,
         &scanned.empty_files,
+        &scanned.dirs,
         &groups,
         OrganizeMode::ByType,
         &RulesConfig::default(),
@@ -165,6 +184,7 @@ fn acceptance_apply_then_undo_restores_tree() {
         &root,
         &scanned.files,
         &scanned.empty_files,
+        &scanned.dirs,
         &groups,
         OrganizeMode::ByType,
         &RulesConfig::default(),
@@ -200,6 +220,65 @@ fn acceptance_apply_then_undo_restores_tree() {
     // a suffix when the original path got occupied mid-test, which cannot
     // happen here, so require exact equality).
     assert_eq!(before, after, "tree must be restored exactly");
+}
+
+#[test]
+fn acceptance_undo_restores_directories_not_just_files() {
+    // Regression: undo used to restore every file but leave behind the folder
+    // it created (e.g. "Dokumen"), and applied runs removed folders that had
+    // been empty before the scan. The restored tree must match byte-for-byte
+    // AND directory-for-directory.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("target");
+    fs::create_dir_all(root.join("already/a/b/c")).unwrap();
+    fs::write(root.join("loose.pdf"), b"payload").unwrap();
+    let before_dirs = list_dirs(&root);
+    let before_files = snapshot_tree(&root);
+
+    let app_data = dir.path().join("appdata");
+    let q = Quarantine::open(&app_data).unwrap();
+    let journal_conn = journal::open(&app_data.join("journal.db")).unwrap();
+    let scanned = scan_folder(&root, &[], &ScanProgress::default(), &CancelFlag::new());
+    let groups = tidyr_core::dedupe::find_duplicates(&scanned.files, None);
+    let built = plan::build_plan(
+        &root,
+        &scanned.files,
+        &scanned.empty_files,
+        &scanned.dirs,
+        &groups,
+        OrganizeMode::ByType,
+        &RulesConfig::default(),
+        &KeeperConfig::default(),
+        1_700_000_000,
+    )
+    .unwrap();
+    // The pre-existing empty chain must be proposed for removal: already,
+    // already/a, already/a/b, already/a/b/c.
+    assert_eq!(built.summary.empty_dirs, 4);
+
+    let fps = fingerprints_of(&scanned.files);
+    let ctx = ApplyContext {
+        journal_conn: &journal_conn,
+        quarantine: &q,
+        app_data_dir: &app_data,
+        fingerprints: &fps,
+    };
+    let res = apply::apply_plan(
+        &built,
+        &ctx,
+        &apply::ApplyProgress::default(),
+        &CancelFlag::new(),
+    )
+    .unwrap();
+    assert!(!root.join("already").exists(), "empty chain removed");
+
+    apply::undo_session(&journal_conn, &q, &res.session_id).unwrap();
+    assert_eq!(before_files, snapshot_tree(&root), "files restored");
+    assert_eq!(
+        before_dirs,
+        list_dirs(&root),
+        "directory tree restored exactly"
+    );
 }
 
 #[test]
@@ -254,6 +333,7 @@ fn crash_recovery_mid_apply_and_rollback() {
         &root,
         &scanned.files,
         &scanned.empty_files,
+        &scanned.dirs,
         &groups,
         OrganizeMode::ByType,
         &RulesConfig::default(),
@@ -355,6 +435,7 @@ fn acceptance_cancel_mid_apply_leaves_consistent_and_undo_restores() {
         &root,
         &scanned.files,
         &scanned.empty_files,
+        &scanned.dirs,
         &groups,
         OrganizeMode::ByType,
         &RulesConfig::default(),
@@ -444,7 +525,7 @@ proptest! {
         let scanned = scan_folder(&root, &[], &ScanProgress::default(), &CancelFlag::new());
         let groups = tidyr_core::dedupe::find_duplicates(&scanned.files, None);
         let built = plan::build_plan(
-            &root, &scanned.files, &scanned.empty_files, &groups,
+            &root, &scanned.files, &scanned.empty_files, &scanned.dirs, &groups,
             OrganizeMode::ByType, &RulesConfig::default(), &KeeperConfig::default(), 1_700_000_000,
         ).unwrap();
         let fps = fingerprints_of(&scanned.files);
@@ -528,6 +609,7 @@ fn bench_100k_files() {
         &root,
         &scanned_warm.files,
         &scanned_warm.empty_files,
+        &scanned_warm.dirs,
         &groups_warm,
         OrganizeMode::ByType,
         &RulesConfig::default(),
