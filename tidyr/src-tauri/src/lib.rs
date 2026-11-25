@@ -398,8 +398,18 @@ async fn undo_session_cmd(
     let dir = app_data_dir(&app)?;
     let conn = journal::open(&dir.join("journal.db")).map_err(|e| e.to_string())?;
     let q = quarantine::Quarantine::open(&dir).map_err(|e| e.to_string())?;
+    // Distinguish "no such session" from a storage failure so the UI can say
+    // something true. Per-file restore problems are reported inside the
+    // returned outcomes, not as an error.
+    let entries = match journal::session_entries(&conn, &session_id) {
+        Ok(e) => e,
+        Err(_) => return Err("Sesi tidak ditemukan.".to_string()),
+    };
+    if entries.iter().all(|e| !e.done) {
+        return Err("Sesi ini tidak memiliki aksi yang bisa diurungkan.".to_string());
+    }
     apply::undo_session(&conn, &q, &session_id)
-        .map_err(|_| "Tidak bisa mengurungkan sesi ini.".to_string())
+        .map_err(|_| "Gagal mengurungkan sesi ini.".to_string())
 }
 
 /// Sessions interrupted by a crash/kill (offer rollback-or-finish on startup).

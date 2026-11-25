@@ -5,6 +5,9 @@
 
   let error = "";
   let undone = false;
+  // Entries the restore could not bring back (file deleted by the user, etc.).
+  // The rest are restored regardless, so this is a partial-success report.
+  let undoFailed: Array<{ path: string; note: string }> = [];
 
   // Actions that did not take effect. Surfaced explicitly: a silently skipped
   // file is exactly the kind of surprise this app promises never to produce.
@@ -12,10 +15,15 @@
 
   async function undo() {
     error = "";
+    undoFailed = [];
     if (!$applyResult) return;
     try {
-      await api.undoSession($applyResult.session_id);
-      undone = true;
+      const outcomes = await api.undoSession($applyResult.session_id);
+      undoFailed = outcomes
+        .filter((o) => o.status !== "done")
+        .map((o) => ({ path: o.path, note: o.note }));
+      // Only claim "undone" when nothing was left behind.
+      undone = undoFailed.length === 0;
     } catch (e) {
       error = String(e);
     }
@@ -72,6 +80,21 @@
     {/if}
     {#if error}
       <p class="error" role="alert">{error}</p>
+    {/if}
+
+    {#if undoFailed.length > 0}
+      <div class="card" role="alert" style="margin-top: 14px; background: var(--bg-sunk);">
+        <h3>{undoFailed.length} {id.done.undoPartialTitle}</h3>
+        <p class="muted">{id.done.undoPartialBody}</p>
+        <ul style="margin-top: 8px; padding-left: 20px;">
+          {#each undoFailed.slice(0, 50) as f}
+            <li style="margin-bottom: 4px;">
+              <code>{f.path}</code>
+              {#if f.note}· <span class="muted">{f.note}</span>{/if}
+            </li>
+          {/each}
+        </ul>
+      </div>
     {/if}
 
     <!-- Hierarchy: finishing is primary; undo stays a clear outline action. -->

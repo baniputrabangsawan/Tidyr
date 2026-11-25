@@ -39,11 +39,15 @@
     error = "";
     notice = "";
     try {
-      await api.undoSession(sid);
+      const outcomes = await api.undoSession(sid);
       sessions = await api.listSessions();
       crashed = await api.interruptedSessions();
       quarantined = await api.listQuarantined();
-      notice = id.history.undone;
+      const failed = outcomes.filter((o) => o.status !== "done");
+      notice =
+        failed.length === 0
+          ? id.history.undone
+          : `${id.history.undonePartial}: ${failed.length} ${id.history.undoPartialCount}`;
     } catch (e) {
       error = String(e);
     }

@@ -348,7 +348,16 @@ fn do_rmdir(path: &Path) -> Result<String> {
 }
 
 /// Undo a whole session: reverse the journaled entries.
-/// Returns per-entry notes (including suffixed-restores) for the UI.
+///
+/// Each entry is undone independently: one unrecoverable file (deleted by the
+/// user, quarantine store wiped) must never abort the restore of the others,
+/// which is what used to happen — the first failure returned early, leaving
+/// every remaining file still moved, while the UI reported a bare failure.
+/// Failures are reported per entry so the user can see exactly what came back.
+///
+/// The session becomes `Undone` only when every entry was restored. If some
+/// failed it becomes `Done` again: the session is still not undone, and the
+/// journal keeps pointing at the entries that may yet be recoverable.
 pub fn undo_session(
     journal_conn: &rusqlite::Connection,
     quarantine: &Quarantine,
@@ -359,20 +368,49 @@ pub fn undo_session(
     entries.reverse();
 
     let mut outcomes = Vec::new();
+    let mut all_restored = true;
     for entry in entries {
-        let note = undo_one(quarantine, &entry)?;
+        let (status, note) = match undo_one(quarantine, &entry) {
+            Ok((status, note)) => {
+                if status != ActionStatus::Done {
+                    all_restored = false;
+                }
+                (status, note)
+            }
+            Err(e) => {
+                all_restored = false;
+                (
+                    ActionStatus::Failed,
+                    format!("Gagal dikembalikan: {}", short_err(&e.to_string())),
+                )
+            }
+        };
         outcomes.push(ActionOutcome {
             action_id: format!("entry-{}", entry.id),
             path: entry.action.target_path().display().to_string(),
-            status: ActionStatus::Done,
+            status,
             note,
         });
     }
-    journal::set_session_status(journal_conn, session_id, journal::SessionStatus::Undone)?;
+
+    let final_status = if all_restored {
+        journal::SessionStatus::Undone
+    } else {
+        journal::SessionStatus::Done
+    };
+    journal::set_session_status(journal_conn, session_id, final_status)?;
     Ok(outcomes)
 }
 
-fn undo_one(quarantine: &Quarantine, entry: &journal::JournalEntry) -> Result<String> {
+/// Undo one journaled entry.
+///
+/// Returns an explicit status instead of encoding failure inside the note
+/// string: callers must never have to pattern-match Indonesian prose to learn
+/// whether the file actually came back.
+fn undo_one(
+    quarantine: &Quarantine,
+    entry: &journal::JournalEntry,
+) -> Result<(ActionStatus, String)> {
     match &entry.action {
         Action::Move { from, to } | Action::Rename { from, to } => {
             // Prefer the recorded actual destination (exact file, even when
@@ -402,12 +440,18 @@ fn undo_one(quarantine: &Quarantine, entry: &journal::JournalEntry) -> Result<St
                     // original tree exactly instead of leaving empty shells.
                     prune_empty_parents(cur.parent(), from.parent());
                     if suffixed {
-                        Ok(format!("Dikembalikan dengan nama baru: {}", dest.display()))
+                        Ok((
+                            ActionStatus::Done,
+                            format!("Dikembalikan dengan nama baru: {}", dest.display()),
+                        ))
                     } else {
-                        Ok(String::new())
+                        Ok((ActionStatus::Done, String::new()))
                     }
                 }
-                None => Ok("Dilewati: file sudah tidak ada".to_string()),
+                None => Ok((
+                    ActionStatus::Skipped,
+                    "Dilewati: file sudah tidak ada".to_string(),
+                )),
             }
         }
         Action::Quarantine { path, .. } => {
@@ -418,7 +462,7 @@ fn undo_one(quarantine: &Quarantine, entry: &journal::JournalEntry) -> Result<St
                 .and_then(|v| v.as_i64())
             {
                 match quarantine.restore(qid) {
-                    Ok(o) => Ok(describe_restore(o)),
+                    Ok(o) => Ok((ActionStatus::Done, describe_restore(o))),
                     Err(_) => restore_by_search(quarantine, path),
                 }
             } else {
@@ -428,10 +472,16 @@ fn undo_one(quarantine: &Quarantine, entry: &journal::JournalEntry) -> Result<St
         Action::DeleteEmptyDir { path } => {
             // Recreate the directory (it was empty, so nothing to restore inside).
             match std::fs::create_dir_all(path) {
-                Ok(()) => Ok(String::new()),
-                Err(e) => Ok(format!(
-                    "Tidak bisa membuat ulang folder: {}",
-                    short_err(&e.to_string())
+                Ok(()) => Ok((ActionStatus::Done, String::new())),
+                // Failing to recreate a folder IS a failed restore; it used to
+                // be returned as Ok(...), so the session was still marked
+                // "Undone" while the folder stayed gone.
+                Err(e) => Ok((
+                    ActionStatus::Failed,
+                    format!(
+                        "Tidak bisa membuat ulang folder: {}",
+                        short_err(&e.to_string())
+                    ),
                 )),
             }
         }
@@ -466,15 +516,24 @@ fn describe_restore(o: crate::quarantine::RestoreOutcome) -> String {
     }
 }
 
-fn restore_by_search(quarantine: &Quarantine, original: &Path) -> Result<String> {
+fn restore_by_search(quarantine: &Quarantine, original: &Path) -> Result<(ActionStatus, String)> {
     let records = quarantine.list()?;
     let hit = records.iter().find(|r| r.original_path == original);
     match hit {
         Some(rec) => {
             let rec = rec.clone();
-            Ok(describe_restore(quarantine.restore_record(&rec)?))
+            match quarantine.restore_record(&rec) {
+                Ok(o) => Ok((ActionStatus::Done, describe_restore(o))),
+                Err(e) => Ok((
+                    ActionStatus::Failed,
+                    format!("Gagal dikembalikan: {}", short_err(&e.to_string())),
+                )),
+            }
         }
-        None => Ok("Dilewati: file karantina tidak ditemukan".to_string()),
+        None => Ok((
+            ActionStatus::Skipped,
+            "Dilewati: file karantina tidak ditemukan".to_string(),
+        )),
     }
 }
 

@@ -153,12 +153,17 @@ export const id = {
     summaryTitle: "Ringkasan sesi",
     summaryHint:
       "Semua aksi tercatat di jurnal lokal. Anda bisa mengurungkan seluruh sesi ini kapan saja dari sini atau dari tab Riwayat.",
+    undoPartialTitle: "berkas tidak bisa dikembalikan",
+    undoPartialBody:
+      "Berkas lain sudah dikembalikan ke lokasi semula. Berkas di bawah ini tidak bisa dipulihkan karena sudah tidak ada di karantina maupun di lokasi tujuan — kemungkinan dihapus atau dipindah manual. Sesi tetap tercatat di Riwayat.",
   },
 
   history: {
     title: "Riwayat",
     undo: "Urungkan",
     undone: "Sudah diurungkan",
+    undonePartial: "Sebagian diurungkan",
+    undoPartialCount: "berkas tidak bisa dikembalikan (lihat detail di bawah)",
     empty: "Belum ada sesi. Terapkan sebuah rencana dulu.",
     quarantinedFiles: "File karantina",
     restore: "Pulihkan",

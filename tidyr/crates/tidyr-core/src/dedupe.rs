@@ -304,9 +304,14 @@ fn is_single_inode(files: &[FileEntry]) -> bool {
 }
 
 /// Re-check that a file still matches its scanned (size, mtime).
+///
+/// Uses `symlink_metadata` and refuses anything that is no longer a regular
+/// file: `fs::metadata` follows symlinks, so a file swapped for a symlink to a
+/// same-size/same-mtime target passed this check and was then moved or
+/// quarantined — acting on a link that points outside the scan root.
 pub fn unchanged_since_scan(path: &Path, size: u64, mtime: i64) -> bool {
-    match std::fs::metadata(path) {
-        Ok(m) => {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_file() => {
             if m.len() != size {
                 return false;
             }
@@ -318,7 +323,7 @@ pub fn unchanged_since_scan(path: &Path, size: u64, mtime: i64) -> bool {
                 .unwrap_or(-1);
             mt == mtime
         }
-        Err(_) => false,
+        _ => false,
     }
 }
 

@@ -182,10 +182,20 @@ fn cmd_undo(args: &[String]) -> anyhow::Result<()> {
     let journal_conn = journal::open(&app_data.join("journal.db"))?;
     let q = quarantine::Quarantine::open(&app_data)?;
     let outcomes = apply::undo_session(&journal_conn, &q, session)?;
-    println!(
-        "Urungkan sesi {session}: {} aksi dipulihkan",
-        outcomes.len()
-    );
+    // Count restorations, not attempts: a failed entry used to be reported as
+    // "dipulihkan" too, which is the opposite of what happened.
+    let restored = outcomes
+        .iter()
+        .filter(|o| o.status == apply::ActionStatus::Done)
+        .count();
+    let failed: Vec<_> = outcomes
+        .iter()
+        .filter(|o| o.status != apply::ActionStatus::Done)
+        .collect();
+    println!("Urungkan sesi {session}: {restored} aksi dipulihkan");
+    for o in failed {
+        println!("- {} : {}", o.path, o.note);
+    }
     Ok(())
 }
 
