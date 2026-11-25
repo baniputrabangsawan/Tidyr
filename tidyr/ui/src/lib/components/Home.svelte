@@ -15,6 +15,24 @@
   let detected: DetectedFolder[] = [];
   let detecting = true;
   let detectError = "";
+  // Preselect must wait for BOTH detection and settings: they load
+  // concurrently from different mounts, and settings carry `last_folder`,
+  // which outranks the detected list. A plain "onMount read" raced here and
+  // silently fell back to the first detected folder.
+  let preselected = false;
+
+  $: {
+    if (!preselected && !detecting && $settings !== null) {
+      preselected = true;
+      const remembered = $settings.last_folder ?? "";
+      if (remembered) {
+        folder = remembered;
+      } else {
+        const last = detected.find((d) => d.last_used) ?? detected[0];
+        if (last) folder = last.path;
+      }
+    }
+  }
 
   onMount(async () => {
     // Detection is a bounded exists-check plus a shallow stat, never a scan.
@@ -24,15 +42,6 @@
       detectError = String(e);
     } finally {
       detecting = false;
-    }
-
-    // Preselect: last-used folder from the previous session, else the
-    // last-used detected chip, else the first detected one.
-    const remembered = $settings?.last_folder ?? "";
-    if (remembered) folder = remembered;
-    else {
-      const last = detected.find((d) => d.last_used) ?? detected[0];
-      if (last) folder = last.path;
     }
 
     // In the desktop shell HTML5 drop never carries paths (Tauri v2 intercepts
