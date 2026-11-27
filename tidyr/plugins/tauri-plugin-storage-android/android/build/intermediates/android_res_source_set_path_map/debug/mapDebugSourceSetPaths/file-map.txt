@@ -1,0 +1,9 @@
+id.tidyr.storage.tauri-plugin-storage-android-pngs-0 /home/bani-mint/TidyrApp/tidyr/plugins/tauri-plugin-storage-android/android/build/generated/res/pngs/debug
+id.tidyr.storage.tauri-plugin-storage-android-updated_navigation_xml-1 /home/bani-mint/TidyrApp/tidyr/plugins/tauri-plugin-storage-android/android/build/generated/updated_navigation_xml/debug
+id.tidyr.storage.tauri-plugin-storage-android-mergeDebugResources-2 /home/bani-mint/TidyrApp/tidyr/plugins/tauri-plugin-storage-android/android/build/intermediates/incremental/debug/mergeDebugResources/merged.dir
+id.tidyr.storage.tauri-plugin-storage-android-mergeDebugResources-3 /home/bani-mint/TidyrApp/tidyr/plugins/tauri-plugin-storage-android/android/build/intermediates/incremental/debug/mergeDebugResources/stripped.dir
+id.tidyr.storage.tauri-plugin-storage-android-debug-4 /home/bani-mint/TidyrApp/tidyr/plugins/tauri-plugin-storage-android/android/build/intermediates/merged_res/debug/mergeDebugResources
+id.tidyr.storage.tauri-plugin-storage-android-debug-5 /home/bani-mint/TidyrApp/tidyr/plugins/tauri-plugin-storage-android/android/build/intermediates/packaged_res/debug/packageDebugResources
+id.tidyr.storage.tauri-plugin-storage-android-debug-6 /home/bani-mint/TidyrApp/tidyr/plugins/tauri-plugin-storage-android/android/src/debug/res
+id.tidyr.storage.tauri-plugin-storage-android-main-7 /home/bani-mint/TidyrApp/tidyr/plugins/tauri-plugin-storage-android/android/src/main/res
+gradleHome-0 /home/bani-mint/.gradle

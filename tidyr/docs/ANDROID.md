@@ -42,10 +42,9 @@ lama; algoritme BLAKE3/dedupe/keeper tidak diubah; invariant tidak dilonggar.
 Tidak ada engine keputusan kedua di Kotlin.
 
 ### D4 — Batch dan dialog
-Batas request `createTrashRequest` mengikuti API: target API 36+ membatasi
-2.000 URI per request (API 30–35: 500 per platform test terdokumentasi;
-verifikasi per device). Batch > batas dibagi menjadi beberapa request; jumlah
-dialog ditampilkan sebelum apply.
+Batas request untuk target API 36+ adalah 2.000 URI per request.
+Tidak ada klaim batas universal 500 URI pada API lama tanpa bukti perangkat.
+Batch lebih besar dibagi; jumlah dialog ditampilkan sebelum apply.
 
 Atomicity: tidak dijamin lintas request oleh API. Kesalahan per-item
 direkonsiliasi via query `IS_TRASHED` setelah callback; hasil parsial

@@ -1,10 +1,15 @@
 /target/
 **/target/
 **/dist/
+node_modules/
 ui/node_modules/
 ui/.svelte-kit/
 src-tauri/target/
-src-tauri/gen/
+src-tauri/gen/*
+!src-tauri/gen/android/
+**/.kotlin/
+*.jks
+*.keystore
 *.log
 *.key
 *.pem

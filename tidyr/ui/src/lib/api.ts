@@ -5,11 +5,17 @@ import { invoke } from "@tauri-apps/api/core";
 
 export type Category = "duplikat" | "rapikan" | "installer" | "folder_kosong";
 
+export type SourceId =
+  | { kind: "path"; path: string }
+  | { kind: "media_store"; uri: string; media_id: number }
+  | { kind: "saf"; uri: string; tree_uri: string };
+
 export type Action =
   | { kind: "move"; from: string; to: string }
   | { kind: "quarantine"; path: string; reason: string }
   | { kind: "delete_empty_dir"; path: string }
-  | { kind: "rename"; from: string; to: string };
+  | { kind: "rename"; from: string; to: string }
+  | { kind: "trash_media"; source: SourceId; display: string; reason: string };
 
 export interface FileEntry {
   path: string;
@@ -156,6 +162,8 @@ function actionTarget(a: Action): string {
       return a.path;
     case "delete_empty_dir":
       return a.path;
+    case "trash_media":
+      return a.display;
   }
 }
 

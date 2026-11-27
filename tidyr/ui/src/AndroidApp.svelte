@@ -1,0 +1,206 @@
+<script lang="ts">
+  import { onMount } from "svelte";
+  import { listen } from "@tauri-apps/api/event";
+  import { android } from "./lib/platform/android";
+  import type { Access, CleanupRules, MediaPlan, Operation, Progress } from "./lib/platform/android";
+  import { formatBytes, SCAN_CANCELLED } from "./lib/api";
+  import { id } from "./lib/i18n/id";
+  import Logo from "./lib/components/Logo.svelte";
+  const t = id.android;
+  let view: "home" | "scan" | "plan" | "confirm" | "applying" | "history" = "home";
+  let access: Access = { images: false, videos: false, partial: false };
+  let busy = true;
+  let error = "";
+  let scope = "media";
+  let rules: CleanupRules = {
+    duplicates: true, screenshots: true, screenshot_days: 30,
+    whatsapp_sent: false, old_whatsapp_video: false,
+    large_videos: false, video_days: 90, video_megabytes: 100,
+  };
+  let plan: MediaPlan | null = null;
+  let operations: Operation[] = [];
+  let progress: Progress = { phase: "memindai", done: 0, total: 0 };
+  let category: "duplikat" | "screenshot" | "whatsapp" | "saran" = "duplikat";
+  let limit = 40;
+  let picked: string[] = [];
+  const categories = [
+    { key: "duplikat" as const, label: t.duplicateTab },
+    { key: "screenshot" as const, label: t.screenshotTab },
+    { key: "whatsapp" as const, label: t.whatsappTab },
+    { key: "saran" as const, label: t.suggestionTab },
+  ];
+  $: selected = plan?.actions.filter((a) => a.enabled) ?? [];
+  $: selectedBytes = selected.reduce((sum, a) => sum + (plan?.items[a.index].size ?? 0), 0);
+  $: visible = plan?.actions.filter((a) => a.category === category) ?? [];
+  const states = t.operationStates as Record<string, string>;
+  const stateLabel = (state: string) => states[state] ?? t.operationStates.unknown;
+
+  onMount(() => {
+    let disposed = false;
+    const unlisten = listen<Progress>("tidyr://mobile-progress", (event) => { progress = event.payload; });
+    async function initialize() {
+      try {
+        access = await android.permissions();
+        operations = await android.history();
+        try {
+          const saved = localStorage.getItem("tidyr-android-rules");
+          if (saved) rules = { ...rules, ...JSON.parse(saved) };
+        } catch { /* Unavailable local storage leaves the safe defaults. */ }
+      } catch (e) { if (!disposed) error = String(e); }
+      finally { if (!disposed) busy = false; }
+    }
+    void initialize();
+    return () => { disposed = true; void unlisten.then((stop) => stop()); };
+  });
+
+  async function work(task: () => Promise<void>) {
+    busy = true;
+    error = "";
+    try { await task(); }
+    catch (e) { if (!String(e).includes(SCAN_CANCELLED)) error = String(e); }
+    finally { busy = false; }
+  }
+
+  async function scan() {
+    view = "scan";
+    progress = { phase: "memindai", done: 0, total: 0 };
+    await work(async () => {
+      try { localStorage.setItem("tidyr-android-rules", JSON.stringify(rules)); } catch { /* Keep the current settings in memory. */ }
+      const result = await android.scan(rules, scope);
+      plan = result.plan;
+      access = result.access;
+      category = categories.find((c) => plan?.actions.some((a) => a.category === c.key))?.key ?? "duplikat";
+      limit = 40;
+      view = "plan";
+    });
+    if (view === "scan") view = "home";
+  }
+  async function refresh() {
+    await work(async () => { operations = await android.history(); access = await android.permissions(); view = "history"; });
+  }
+  async function apply() {
+    if (!plan) return;
+    const { id: planId, revision } = plan;
+    view = "applying";
+    await work(async () => {
+      await android.apply(planId, revision);
+      plan = null;
+      operations = await android.history();
+      view = "history";
+    });
+    if (view === "applying") view = "home";
+  }
+  async function pick(tree: boolean) {
+    await work(async () => { const result = await android.pickDocuments(tree); picked = result.uris; });
+  }
+</script>
+
+<div class="mobile-app">
+  <header class="mobile-header">
+    <Logo />
+    <div><strong>{id.appName}</strong><p>{t.tagline}</p></div>
+  </header>
+  <nav aria-label={id.appName}>
+    <button class:active={view === "home"} disabled={busy} on:click={() => { view = "home"; error = ""; }}>{id.nav.home}</button>
+    <button class:active={view === "plan" || view === "confirm"} disabled={busy || !plan} on:click={() => view = "plan"}>{t.plan}</button>
+    <button class:active={view === "history"} disabled={busy} on:click={refresh}>{t.history}</button>
+  </nav>
+  <main aria-busy={busy}>
+    {#if error}<section class="error" role="alert"><strong>{t.error}</strong><p>{error}</p></section>{/if}
+    {#if view === "home"}
+      <section>
+        <h1>{t.access}</h1>
+        <p>{access.partial ? t.partialAccess : access.images || access.videos ? t.fullAccess : t.deniedAccess}</p>
+        <p>{t.imagesAccess}: {access.images ? "✓" : "—"} · {t.videosAccess}: {access.videos ? "✓" : "—"}</p>
+        <button disabled={busy} on:click={() => work(async () => { access = await android.permissions(true); plan = null; })}>{t.allow}</button>
+      </section>
+      <section>
+        <fieldset disabled={busy}>
+          <legend>{t.source}</legend>
+          <label><input type="radio" bind:group={scope} value="media" />{t.media}</label>
+          <label><input type="radio" bind:group={scope} value="whatsapp" />{t.whatsapp}</label>
+          <label><input type="radio" bind:group={scope} value="screenshots" />{t.screenshot}</label>
+        </fieldset>
+        <p class="muted">{t.scopeNote}</p>
+      </section>
+      <section>
+        <fieldset disabled={busy}>
+          <legend>{t.rules}</legend>
+          <label><input type="checkbox" bind:checked={rules.duplicates} />{t.duplicates}</label>
+          <label><input type="checkbox" bind:checked={rules.screenshots} />{t.oldScreenshots}</label>
+          <label class="parameter"><input type="number" aria-label={t.oldScreenshots} min="1" max="36500" bind:value={rules.screenshot_days} />{t.days}</label>
+          <label><input type="checkbox" bind:checked={rules.whatsapp_sent} />{t.sent}</label>
+          <label><input type="checkbox" bind:checked={rules.old_whatsapp_video} />{t.oldWhatsapp}</label>
+          <label><input type="checkbox" bind:checked={rules.large_videos} />{t.largeVideos}</label>
+          <label class="parameter"><input type="number" aria-label={t.largeVideos} min="1" max="100000" bind:value={rules.video_megabytes} />{t.megabytes}</label>
+          <label class="parameter"><input type="number" aria-label={t.oldWhatsapp} min="1" max="36500" bind:value={rules.video_days} />{t.days}</label>
+        </fieldset>
+        <button class="primary" disabled={busy || !(access.images || access.videos || access.partial)} on:click={scan}>{t.scan}</button>
+      </section>
+      <section>
+        <h2>{t.manual}</h2><p>{t.safNote}</p>
+        <div class="buttons"><button disabled={busy} on:click={() => pick(true)}>{t.pickFolder}</button><button disabled={busy} on:click={() => pick(false)}>{t.pickFiles}</button></div>
+        {#if picked.length}
+          <h3>{t.documentsChosen}</h3><p>{t.documentReadOnly}</p>
+          <ul>{#each picked as uri}<li><code>{uri}</code></li>{/each}</ul>
+        {/if}
+      </section>
+    {:else if view === "scan" || view === "applying"}
+      <section role="status" aria-live="polite">
+        <h1>{view === "applying" ? t.applying : progress.phase === "memindai" ? t.scanning : t.hashing}</h1>
+        {#if view === "scan"}<p>{progress.done}{progress.total ? ` / ${progress.total}` : ""}</p>{/if}
+        {#if progress.total > 0 && view === "scan"}<progress max={progress.total} value={progress.done}></progress>{/if}
+        <button on:click={() => android.cancel().catch((e) => error = String(e))}>{t.cancel}</button>
+      </section>
+    {:else if view === "plan" && plan}
+      <section><h1>{t.plan}</h1><p>{plan.items.length} {t.found} · {selected.length} {t.selected} · {formatBytes(selectedBytes)}</p><p class="muted">{t.retention}</p><p class="muted">{t.photoProof}</p></section>
+      <div class="category-tabs" role="group" aria-label={t.plan}>
+        {#each categories as c}<button aria-pressed={category === c.key} on:click={() => { category = c.key; limit = 40; }}>{c.label}</button>{/each}
+      </div>
+      {#if !plan.actions.length}<section><p>{t.empty}</p></section>{/if}
+      <div class="buttons"><button disabled={busy} on:click={() => work(async () => { plan = await android.selectAll(category, true); })}>{t.selectCategory}</button><button disabled={busy} on:click={() => work(async () => { plan = await android.selectAll(category, false); })}>{t.clearCategory}</button></div>
+      {#if category === "duplikat" || category === "saran"}
+        {#each plan.groups.filter((g) => g.exact === (category === "duplikat")).slice(0, limit) as group (group.id)}
+          <section>
+            <p>{group.reason}</p>
+            {#each (group.indices.includes(group.keeper) ? [group.keeper, ...group.indices.filter((i) => i !== group.keeper).slice(0, limit - 1)] : []) as index}
+              {@const item = plan.items[index]}
+              <div class="media-row"><div><strong>{item.display_name}</strong><small>{item.relative_path} · {formatBytes(item.size)}</small></div>
+              {#if index === group.keeper}<span class="kept">{t.keeper}</span>{:else}<button disabled={busy} on:click={() => work(async () => { plan = await android.keeper(group.id, index); })}>{t.keepThis}</button>{/if}</div>
+            {/each}
+          </section>
+        {/each}
+      {/if}
+      {#each visible.slice(0, limit) as action (action.id)}
+        {@const item = plan.items[action.index]}
+        <section><label class="media-row"><input type="checkbox" checked={action.enabled} disabled={busy} on:change={(event) => work(async () => { plan = await android.select(action.id, event.currentTarget.checked); })} /><span><strong>{item.display_name}</strong><small>{item.relative_path} · {formatBytes(item.size)}</small><small>{action.reason}</small></span></label></section>
+      {/each}
+      {#if visible.length > limit || plan.groups.some((g) => g.indices.length > limit) || plan.groups.length > limit}<button on:click={() => limit += 40}>{t.more}</button>{/if}
+      <div class="buttons sticky"><button disabled={busy} on:click={() => view = "home"}>{t.newScan}</button><button class="primary" disabled={busy || selected.length === 0} on:click={() => view = "confirm"}>{t.review} {selected.length}</button></div>
+    {:else if view === "confirm" && plan}
+      <section><h1>{t.confirm}</h1><p>{selected.length} {t.selected} · {formatBytes(selectedBytes)}</p><p>{t.consentNote}</p><p>{Math.ceil(selected.length / 2000)} {t.dialogs}</p><p>{t.retention}</p>
+        <div class="buttons"><button disabled={busy} on:click={() => view = "plan"}>{t.back}</button><button class="primary" disabled={busy} on:click={apply}>{t.continue}</button></div>
+      </section>
+    {:else if view === "history"}
+      <section><h1>{t.history}</h1><p>{t.retention}</p><button disabled={busy} on:click={refresh}>{t.refresh}</button></section>
+      {#if !operations.length}<section><p>{t.emptyHistory}</p></section>{/if}
+      {#each operations as operation (operation.id)}
+        <section><h2>{stateLabel(operation.state)}</h2><p>{new Date(operation.started_at * 1000).toLocaleString("id-ID")}</p>
+          {#each operation.items.slice(0, limit) as entry (entry.id)}
+            <div class="media-row"><div><strong>{entry.item.display_name}</strong><small>{stateLabel(entry.state)}</small>{#if entry.expires_at}<small>{t.expires}: {new Date(entry.expires_at * 1000).toLocaleDateString("id-ID")}</small>{/if}</div></div>
+          {/each}
+          {#if operation.items.length > limit}<button on:click={() => limit += 40}>{t.more}</button>{/if}
+          {#if operation.items.some((entry) => entry.state === "trashed")}<button disabled={busy} on:click={() => work(async () => { await android.undo(operation.id); operations = await android.history(); })}>{t.undo}</button>{/if}
+        </section>
+      {/each}
+    {/if}
+  </main>
+  <footer>{t.local}</footer>
+</div>
+
+<style>
+  .mobile-app{width:100%;max-width:720px;margin:auto;padding:env(safe-area-inset-top,16px) 0 env(safe-area-inset-bottom,16px)}
+  .mobile-header{display:flex;align-items:center;gap:12px;padding:20px 0}.mobile-header strong{font-size:1.4rem}.mobile-header p{margin:0;color:var(--muted);font-size:.85rem}
+  nav{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:20px}nav button{flex:1;min-width:100px}nav .active{border-color:var(--accent);color:var(--accent)}
+  section{background:var(--surface);border:1px solid var(--line-strong);border-radius:var(--r-card);padding:18px;margin-bottom:16px}h1{font-size:1.5rem;margin:0 0 12px}h2{font-size:1.15rem;margin:0 0 8px}h3{font-size:1rem}p{margin:8px 0 14px}fieldset{padding:0;border:0;min-width:0}legend{font-weight:700;margin-bottom:12px}label{display:flex;align-items:center;gap:12px;min-height:48px;line-height:1.4;padding:8px 0}input[type=checkbox],input[type=radio]{width:22px;height:22px;flex-shrink:0;accent-color:var(--accent)}input[type=number]{width:100px;min-height:48px}.parameter{margin-left:34px;font-size:.85rem}.buttons{display:flex;gap:10px;flex-wrap:wrap}.primary{background:var(--accent);color:var(--accent-ink);border:1px solid var(--accent)}button{min-height:48px;white-space:normal;padding:10px 14px}button:disabled{opacity:.55}.muted,small{color:var(--muted)}small{display:block;font-size:.8rem;overflow-wrap:anywhere}.media-row{display:flex;gap:12px;align-items:center;padding:10px 0;border-bottom:1px solid var(--line)}.media-row div,.media-row span{min-width:0}.media-row>div{flex:1}.media-row strong{overflow-wrap:anywhere}.media-row button{flex-shrink:0;max-width:45%}.kept{font-weight:700;color:var(--accent);font-size:.8rem}.category-tabs{display:flex;gap:6px;overflow-x:auto;margin-bottom:16px}.category-tabs button[aria-pressed=true]{border-color:var(--accent);color:var(--accent)}.sticky{position:sticky;bottom:0;background:var(--bg);padding:12px 0}.sticky button{flex:1}.error{border-color:var(--danger);color:var(--danger)}code{overflow-wrap:anywhere;font-size:.75rem}footer{padding:20px;text-align:center;color:var(--muted);font-size:.8rem}progress{width:100%}
+</style>

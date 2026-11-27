@@ -96,6 +96,11 @@ impl From<PathBuf> for SourceId {
     }
 }
 
+/// A content stream that supports positioning without reopening its source.
+pub trait ReadSeek: std::io::Read + std::io::Seek {}
+
+impl<T: std::io::Read + std::io::Seek> ReadSeek for T {}
+
 /// Opens content for reading as a byte stream.
 ///
 /// Implementations:
@@ -110,6 +115,13 @@ pub trait ContentReader: Send + Sync {
     /// Open the source for reading. Returns an error the caller can map to
     /// "unreadable/changed" without distinguishing why.
     fn open(&self, id: &SourceId) -> std::io::Result<Box<dyn std::io::Read + Send>>;
+
+    /// Open a seekable stream when the provider supports it. `None` means the
+    /// caller must use `open` and consume sequentially; real access errors
+    /// must be returned as errors, not disguised as unsupported seeking.
+    fn open_seekable(&self, _id: &SourceId) -> std::io::Result<Option<Box<dyn ReadSeek + Send>>> {
+        Ok(None)
+    }
 }
 
 /// Filesystem-backed reader: the desktop default.
@@ -125,6 +137,16 @@ impl ContentReader for FileReader {
             // A URI is not a path. Opening it through the filesystem would
             // silently hash the wrong bytes (or fail confusingly); refuse
             // loudly instead.
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "non-path source requires a platform reader",
+            )),
+        }
+    }
+
+    fn open_seekable(&self, id: &SourceId) -> std::io::Result<Option<Box<dyn ReadSeek + Send>>> {
+        match id {
+            SourceId::Path { path } => Ok(Some(Box::new(std::fs::File::open(path)?))),
             _ => Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "non-path source requires a platform reader",
@@ -185,5 +207,35 @@ mod tests {
         let mut buf = String::new();
         r.read_to_string(&mut buf).unwrap();
         assert_eq!(buf, "hello");
+    }
+
+    #[test]
+    fn source_json_shapes_remain_stable() {
+        let cases = [
+            (
+                SourceId::Path {
+                    path: PathBuf::from("/a"),
+                },
+                serde_json::json!({"kind": "path", "path": "/a"}),
+            ),
+            (
+                SourceId::MediaStore {
+                    uri: "content://media/42".into(),
+                    media_id: 42,
+                },
+                serde_json::json!({"kind": "media_store", "uri": "content://media/42", "media_id": 42}),
+            ),
+            (
+                SourceId::Saf {
+                    uri: "content://docs/1".into(),
+                    tree_uri: "content://tree/2".into(),
+                },
+                serde_json::json!({"kind": "saf", "uri": "content://docs/1", "tree_uri": "content://tree/2"}),
+            ),
+        ];
+        for (source, json) in cases {
+            assert_eq!(serde_json::to_value(&source).unwrap(), json);
+            assert_eq!(serde_json::from_value::<SourceId>(json).unwrap(), source);
+        }
     }
 }

@@ -3893,6 +3893,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tauri-plugin-storage-android"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "tauri",
+ "tauri-plugin",
+]
+
+[[package]]
 name = "tauri-plugin-updater"
 version = "2.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4102,11 +4111,14 @@ name = "tidyr"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "rayon",
+ "rusqlite",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
+ "tauri-plugin-storage-android",
  "tauri-plugin-updater",
  "tidyr-core",
  "tokio",

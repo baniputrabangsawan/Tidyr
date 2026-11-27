@@ -9,18 +9,20 @@
 //! Hardlinks (same file id) are NOT treated as space-saving duplicates.
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
 use rusqlite::Connection;
 
 use crate::cache;
-use crate::scan::FileEntry;
+use crate::scan::{CancelFlag, FileEntry};
 use crate::source::{ContentReader, FileReader, SourceId};
 
 pub const PARTIAL_LEN: u64 = 64 * 1024;
 pub const LARGE_FILE_THRESHOLD: u64 = 1024 * 1024;
+const BUFFER_LEN: usize = 64 * 1024;
+const PARTIAL_FORMAT: &str = "head-tail-v1:";
 
 /// One group of files with identical content.
 #[derive(Debug, Clone)]
@@ -33,290 +35,810 @@ pub struct DuplicateGroup {
     pub reclaimable_bytes: u64,
 }
 
-/// Staged duplicate detection over `files`. Uses `cache_conn` when given.
-///
-/// Uncancellable convenience wrapper; long-running shells should call
-/// [`find_duplicates_cancellable`] so the user's cancel actually stops hashing.
+/// Content identity plus scanned metadata. `metadata.path` is display-only:
+/// it need not be unique and is never opened by the source-aware pipeline.
+#[derive(Debug, Clone)]
+pub struct SourceFile {
+    pub source: SourceId,
+    pub metadata: FileEntry,
+}
+
+/// Indices address the original `SourceFile` slice, not display paths.
+#[derive(Debug, Clone)]
+pub struct SourceDuplicateGroup {
+    pub hash: String,
+    pub indices: Vec<usize>,
+    pub is_hardlink_set: bool,
+    pub reclaimable_bytes: u64,
+}
+
+struct Resource<'a> {
+    source: &'a SourceId,
+    metadata: &'a FileEntry,
+}
+
+/// Desktop convenience wrapper. Unreadable files are excluded as before.
 pub fn find_duplicates(
     files: &[FileEntry],
     cache_conn: Option<&Connection>,
 ) -> Vec<DuplicateGroup> {
-    find_duplicates_cancellable(files, cache_conn, &crate::scan::CancelFlag::new())
+    find_duplicates_cancellable(files, cache_conn, &CancelFlag::new())
 }
 
-/// Staged duplicate detection that stops cooperatively.
-///
-/// Hashing is the most expensive phase of a scan, so cancellation is checked
-/// before starting, between partial-hash batches, and inside the full-hash
-/// parallel pass. On cancel the groups found so far are discarded and an empty
-/// vec is returned: a half-hashed plan would be wrong, not merely incomplete.
+/// Desktop detection; cancellation discards every partial result.
 pub fn find_duplicates_cancellable(
     files: &[FileEntry],
     cache_conn: Option<&Connection>,
-    cancel: &crate::scan::CancelFlag,
+    cancel: &CancelFlag,
 ) -> Vec<DuplicateGroup> {
-    find_duplicates_with_progress(files, cache_conn, cancel, &|_done, _total| {})
+    find_duplicates_with_progress(files, cache_conn, cancel, &|_, _| {})
 }
 
-/// Like [`find_duplicates_cancellable`], but reports `(hashed, total)` as the
-/// expensive hash phase advances. The UI turns this into "X file diperiksa"
-/// plus an ETA, which is why it reports bytes-of-work rather than a spinner.
+/// Desktop detection with `(hashed, total)` file counters.
 pub fn find_duplicates_with_progress(
     files: &[FileEntry],
     cache_conn: Option<&Connection>,
-    cancel: &crate::scan::CancelFlag,
+    cancel: &CancelFlag,
     on_progress: &(dyn Fn(u64, u64) + Send + Sync),
 ) -> Vec<DuplicateGroup> {
     if cancel.is_cancelled() {
         return Vec::new();
     }
-    // Stage 1: group by size.
-    let mut by_size: HashMap<u64, Vec<&FileEntry>> = HashMap::new();
-    for f in files {
-        by_size.entry(f.size).or_default().push(f);
-    }
-    let candidates: Vec<&FileEntry> = by_size
-        .values()
-        .filter(|g| g.len() > 1)
-        .flat_map(|g| g.iter().copied())
+    let sources: Vec<_> = files.iter().map(FileEntry::source_id).collect();
+    let resources: Vec<_> = sources
+        .iter()
+        .zip(files)
+        .map(|(source, metadata)| Resource { source, metadata })
         .collect();
-    if candidates.is_empty() {
-        return Vec::new();
-    }
+    find_resource_duplicates(
+        &resources,
+        &FileReader,
+        cache_conn,
+        cancel,
+        on_progress,
+        false,
+    )
+    .unwrap_or_default()
+    .into_iter()
+    .map(|group| DuplicateGroup {
+        hash: group.hash,
+        files: group
+            .indices
+            .into_iter()
+            .map(|i| files[i].clone())
+            .collect(),
+        is_hardlink_set: group.is_hardlink_set,
+        reclaimable_bytes: group.reclaimable_bytes,
+    })
+    .collect()
+}
 
-    // Stage 2: partial hash.
-    let mut by_partial: HashMap<String, Vec<&FileEntry>> = HashMap::new();
-    for f in &candidates {
-        if cancel.is_cancelled() {
-            return Vec::new();
+/// Detect duplicates over explicit content identities, never display paths.
+///
+/// Every read uses `reader` and the corresponding `SourceFile.source`; missing
+/// or unsupported identities are errors, never filesystem fallbacks. Read
+/// errors fail the entire operation so callers cannot mistake incomplete
+/// coverage for a complete scan. Cancellation returns `ErrorKind::Interrupted`.
+/// Only successful groups carry indices into `files`, allowing identical names
+/// on different volumes without collisions. Callers must remove known aliases
+/// of the same resource before proposing mutations.
+///
+/// Cache keys include source identity, size and mtime. Pass `None` unless the
+/// caller invalidates cached content when its provider/grant snapshot changes.
+pub fn find_source_duplicates(
+    files: &[SourceFile],
+    reader: &dyn ContentReader,
+    cache_conn: Option<&Connection>,
+    cancel: &CancelFlag,
+    on_progress: &(dyn Fn(u64, u64) + Send + Sync),
+) -> io::Result<Vec<SourceDuplicateGroup>> {
+    let resources: Vec<_> = files
+        .iter()
+        .map(|file| Resource {
+            source: &file.source,
+            metadata: &file.metadata,
+        })
+        .collect();
+    find_resource_duplicates(&resources, reader, cache_conn, cancel, on_progress, true)
+}
+
+fn find_resource_duplicates(
+    resources: &[Resource<'_>],
+    reader: &dyn ContentReader,
+    cache_conn: Option<&Connection>,
+    cancel: &CancelFlag,
+    on_progress: &(dyn Fn(u64, u64) + Send + Sync),
+    strict: bool,
+) -> io::Result<Vec<SourceDuplicateGroup>> {
+    check_cancel(cancel)?;
+    let mut by_size: HashMap<u64, Vec<usize>> = HashMap::new();
+    for (index, resource) in resources.iter().enumerate() {
+        if resource.metadata.size > 0 {
+            by_size
+                .entry(resource.metadata.size)
+                .or_default()
+                .push(index);
         }
-        match partial_hash(&f.source_id(), f.size, f.mtime, cache_conn) {
-            Some(h) => {
-                by_partial.entry(h).or_default().push(*f);
-            }
-            None => {
-                // Unreadable now: skip (scan already records unreadable files).
-            }
+    }
+    struct Candidate {
+        index: usize,
+        key: Option<String>,
+        cached_full: Option<String>,
+    }
+    let mut by_partial: HashMap<(u64, String), Vec<Candidate>> = HashMap::new();
+    for indices in by_size.values().filter(|indices| indices.len() > 1) {
+        for &index in indices {
+            check_cancel(cancel)?;
+            let resource = &resources[index];
+            let metadata = resource.metadata;
+            let key = cache_conn.map(|_| resource.source.key());
+            let cached = cache_conn.zip(key.as_deref());
+            let hash = match cached_partial(
+                reader,
+                resource.source,
+                metadata.size,
+                metadata.mtime,
+                cached,
+                cancel,
+            ) {
+                Ok(hash) => hash,
+                Err(error) if strict || cancel.is_cancelled() => return Err(error),
+                Err(_) => continue,
+            };
+            let cached_full = cached.and_then(|(conn, key)| {
+                cache::get_full(conn, key, metadata.size, metadata.mtime)
+                    .filter(|hash| !hash.is_empty())
+            });
+            by_partial
+                .entry((metadata.size, hash))
+                .or_default()
+                .push(Candidate {
+                    index,
+                    key,
+                    cached_full,
+                });
         }
     }
-
-    // Stage 3: full hash in parallel. The SQLite cache handle is not Sync,
-    // so the parallel pass hashes without cache; results are merged into
-    // the cache serially afterwards (write-ahead of stage 4).
-    let jobs: Vec<&Vec<&FileEntry>> = by_partial.values().filter(|g| g.len() > 1).collect();
-    let total_to_hash: u64 = jobs.iter().map(|m| m.len() as u64).sum();
-    let mut hashed_done: u64 = 0;
-    on_progress(0, total_to_hash);
-
+    let total: u64 = by_partial
+        .values()
+        .filter(|members| members.len() > 1)
+        .map(|members| members.len() as u64)
+        .sum();
+    let mut done = 0;
+    on_progress(0, total);
+    check_cancel(cancel)?;
     let mut groups = Vec::new();
-    for members in jobs {
-        if cancel.is_cancelled() {
-            return Vec::new();
-        }
-        let hashed: Vec<(&FileEntry, Option<String>)> = members
-            .par_iter()
-            .map(|f| {
-                // Parallel workers bail out early too: a group can be thousands
-                // of files, so checking only between groups is too coarse.
-                if cancel.is_cancelled() {
-                    (*f, None)
-                } else {
-                    (*f, full_hash_nocache(&f.source_id()))
-                }
+    for ((_, partial_hash), members) in by_partial
+        .into_iter()
+        .filter(|(_, members)| members.len() > 1)
+    {
+        let member_count = members.len() as u64;
+        let partial = cache_conn.map(|_| format!("{PARTIAL_FORMAT}{partial_hash}"));
+        let hashed: Vec<_> = members
+            .into_par_iter()
+            .map(|candidate| {
+                let result = (|| {
+                    check_cancel(cancel)?;
+                    if let Some(hash) = candidate.cached_full {
+                        return Ok(hash);
+                    }
+                    let resource = &resources[candidate.index];
+                    let (hash, length) = hash_stream(reader, resource.source, cancel)?;
+                    if length != resource.metadata.size {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "content length changed",
+                        ));
+                    }
+                    Ok(hash)
+                })();
+                (candidate.index, candidate.key, result)
             })
             .collect();
-        if cancel.is_cancelled() {
-            return Vec::new();
+        check_cancel(cancel)?;
+        done += member_count;
+        on_progress(done, total);
+        check_cancel(cancel)?;
+        let mut by_full: HashMap<String, Vec<usize>> = HashMap::new();
+        for (index, key, result) in hashed {
+            let hash = match result {
+                Ok(hash) => hash,
+                Err(error) if strict || cancel.is_cancelled() => return Err(error),
+                Err(_) => continue,
+            };
+            if let (Some(conn), Some(key), Some(partial)) = (cache_conn, key, partial.as_deref()) {
+                let metadata = resources[index].metadata;
+                let _ = cache::put(conn, &key, metadata.size, metadata.mtime, &hash, partial);
+            }
+            by_full.entry(hash).or_default().push(index);
         }
-        hashed_done += members.len() as u64;
-        on_progress(hashed_done, total_to_hash);
-
-        if let Some(conn) = cache_conn {
-            for (f, h) in &hashed {
-                if let Some(h) = h {
-                    let existing_partial =
-                        cache::get_partial(conn, &f.source_id().key(), f.size, f.mtime)
-                            .unwrap_or_default();
-                    let _ = cache::put(
-                        conn,
-                        &f.source_id().key(),
-                        f.size,
-                        f.mtime,
-                        h,
-                        &existing_partial,
-                    );
+        for (hash, indices) in by_full.into_iter().filter(|(_, indices)| indices.len() > 1) {
+            if indices.len() <= 8 {
+                let first = &resources[indices[0]];
+                let mut equal = true;
+                for &index in &indices[1..] {
+                    match byte_equal_with(reader, first.source, resources[index].source, cancel) {
+                        Ok(true) => {}
+                        Ok(false) if strict => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "content changed during verification",
+                            ))
+                        }
+                        Ok(false) => {
+                            equal = false;
+                            break;
+                        }
+                        Err(error) if strict || cancel.is_cancelled() => return Err(error),
+                        Err(_) => {
+                            equal = false;
+                            break;
+                        }
+                    }
+                }
+                if !equal {
+                    continue;
                 }
             }
-        }
-        let mut by_full: HashMap<String, Vec<&FileEntry>> = HashMap::new();
-        for (f, h) in hashed {
-            if let Some(h) = h {
-                by_full.entry(h).or_default().push(f);
-            }
-        }
-        for (hash, fs) in by_full.into_iter().filter(|(_, g)| g.len() > 1) {
-            // Stage 4: byte-by-byte verification for small groups.
-            let files: Vec<FileEntry> = fs.into_iter().cloned().collect();
-            if files.len() <= 8 && !verify_byte_equal(&files) {
-                continue;
-            }
-            let is_hardlink_set = is_single_inode(&files);
+            let first = resources[indices[0]].metadata;
+            let is_hardlink_set = first.file_id.as_ref().is_some_and(|id| {
+                indices
+                    .iter()
+                    .all(|&index| resources[index].metadata.file_id.as_ref() == Some(id))
+            });
             let reclaimable_bytes = if is_hardlink_set {
                 0
             } else {
-                files.iter().map(|f| f.size).sum::<u64>()
-                    - files.iter().map(|f| f.size).min().unwrap_or(0)
+                first.size.saturating_mul((indices.len() - 1) as u64)
             };
-            groups.push(DuplicateGroup {
+            groups.push(SourceDuplicateGroup {
                 hash,
-                files,
+                indices,
                 is_hardlink_set,
                 reclaimable_bytes,
             });
         }
     }
-    // Deterministic order for tests and UI.
+    check_cancel(cancel)?;
     groups.sort_by(|a, b| {
         b.reclaimable_bytes
             .cmp(&a.reclaimable_bytes)
             .then(a.hash.cmp(&b.hash))
     });
-    groups
+    Ok(groups)
 }
 
-/// BLAKE3 of first 64 KB (+ last 64 KB when size > 1 MB).
-///
-/// Reads through the [`ContentReader`] so MediaStore/SAF sources hash from
-/// their platform stream. Seekable readers use the same head+tail strategy
-/// as before; non-seekable streams (some content providers) fall back to a
-/// head-only partial, which stays a *hint* — the full-hash stage still
-/// decides grouping.
-pub fn partial_hash(
-    id: &SourceId,
-    size: u64,
-    mtime: i64,
-    cache_conn: Option<&Connection>,
-) -> Option<String> {
-    if let Some(conn) = cache_conn {
-        if let Some(h) = cache::get_partial(conn, &id.key(), size, mtime) {
-            return Some(h);
+fn check_cancel(cancel: &CancelFlag) -> io::Result<()> {
+    if cancel.is_cancelled() {
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "content operation cancelled",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn read_chunk(
+    stream: &mut (impl Read + ?Sized),
+    buf: &mut [u8],
+    cancel: &CancelFlag,
+) -> io::Result<usize> {
+    loop {
+        check_cancel(cancel)?;
+        let result = stream.read(buf);
+        check_cancel(cancel)?;
+        match result {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
         }
     }
-    let hex = partial_hash_with(&FileReader, id, size)?;
-    if let Some(conn) = cache_conn {
-        // Cache the partial hash; full hash filled in later by full_hash().
-        let existing_full = cache::get_full(conn, &id.key(), size, mtime).unwrap_or_default();
-        let _ = cache::put(conn, &id.key(), size, mtime, &existing_full, &hex);
-    }
-    Some(hex)
 }
 
-/// Partial hash through an arbitrary reader (used by tests and the Android
-/// bridge, which supplies its own reader).
-pub fn partial_hash_with(reader: &dyn ContentReader, id: &SourceId, size: u64) -> Option<String> {
-    let mut file = reader.open(id).ok()?;
-    let mut hasher = blake3::Hasher::new();
-    let head = PARTIAL_LEN.min(size);
-    let mut buf = vec![0u8; head as usize];
-    file.read_exact(&mut buf).ok()?;
-    hasher.update(&buf);
-    if size > LARGE_FILE_THRESHOLD {
-        // Tail read needs seek. `Box<dyn Read>` cannot seek, so the tail
-        // hint is skipped for now; the full-hash stage still decides
-        // grouping, and byte-verify re-checks small groups. This keeps the
-        // reader trait simple (Android ParcelFileDescriptor dup + seek is
-        // done inside the bridge when it is available).
+fn fill_chunk(
+    stream: &mut (impl Read + ?Sized),
+    buf: &mut [u8],
+    cancel: &CancelFlag,
+) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let count = read_chunk(stream, &mut buf[filled..], cancel)?;
+        if count == 0 {
+            break;
+        }
+        filled += count;
     }
-    Some(hasher.finalize().to_hex().to_string())
+    Ok(filled)
 }
 
-/// Full BLAKE3 hash, streamed (never holds whole file in memory).
-pub fn full_hash(
-    id: &SourceId,
+fn read_exact_chunk(
+    stream: &mut (impl Read + ?Sized),
+    buf: &mut [u8],
+    cancel: &CancelFlag,
+) -> io::Result<()> {
+    if fill_chunk(stream, buf, cancel)? != buf.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "content length changed",
+        ));
+    }
+    Ok(())
+}
+
+/// Desktop BLAKE3 of first 64 KiB (+ last 64 KiB above 1 MiB).
+pub fn partial_hash(
+    path: &Path,
     size: u64,
     mtime: i64,
     cache_conn: Option<&Connection>,
 ) -> Option<String> {
+    let id = SourceId::Path {
+        path: path.to_path_buf(),
+    };
+    let key = id.key();
+    cached_partial(
+        &FileReader,
+        &id,
+        size,
+        mtime,
+        cache_conn.map(|conn| (conn, key.as_str())),
+        &CancelFlag::new(),
+    )
+    .ok()
+}
+
+fn cached_partial(
+    reader: &dyn ContentReader,
+    id: &SourceId,
+    size: u64,
+    mtime: i64,
+    cached: Option<(&Connection, &str)>,
+    cancel: &CancelFlag,
+) -> io::Result<String> {
+    check_cancel(cancel)?;
+    if let Some(hash) = cached.and_then(|(conn, key)| cache::get_partial(conn, key, size, mtime)) {
+        if let Some(hash) = hash.strip_prefix(PARTIAL_FORMAT) {
+            return Ok(hash.to_owned());
+        }
+    }
+    let hash = partial_hash_cancellable(reader, id, size, cancel)?;
+    if let Some((conn, key)) = cached {
+        let full = cache::get_full(conn, key, size, mtime).unwrap_or_default();
+        let partial = format!("{PARTIAL_FORMAT}{hash}");
+        let _ = cache::put(conn, key, size, mtime, &full, &partial);
+    }
+    Ok(hash)
+}
+
+/// Canonical head+tail partial over any provider. Sequential streams consume
+/// the intervening bytes without hashing them, so they cannot split an exact
+/// duplicate from a seekable resource with the same bytes.
+pub fn partial_hash_with(reader: &dyn ContentReader, id: &SourceId, size: u64) -> Option<String> {
+    partial_hash_cancellable(reader, id, size, &CancelFlag::new()).ok()
+}
+
+fn partial_hash_cancellable(
+    reader: &dyn ContentReader,
+    id: &SourceId,
+    size: u64,
+    cancel: &CancelFlag,
+) -> io::Result<String> {
+    check_cancel(cancel)?;
+    let seekable = reader.open_seekable(id)?;
+    let mut sequential;
+    let mut positioned;
+    let stream: &mut dyn Read;
+    let mut buf = [0; BUFFER_LEN];
+    let mut hasher = blake3::Hasher::new();
+    let head = PARTIAL_LEN.min(size) as usize;
+    if let Some(mut file) = seekable {
+        read_exact_chunk(&mut *file, &mut buf[..head], cancel)?;
+        hasher.update(&buf[..head]);
+        if size > LARGE_FILE_THRESHOLD {
+            check_cancel(cancel)?;
+            Seek::seek(&mut file, SeekFrom::Start(size - PARTIAL_LEN))?;
+            read_exact_chunk(&mut *file, &mut buf, cancel)?;
+            hasher.update(&buf);
+        }
+        positioned = file;
+        stream = &mut positioned;
+    } else {
+        sequential = reader.open(id)?;
+        read_exact_chunk(&mut *sequential, &mut buf[..head], cancel)?;
+        hasher.update(&buf[..head]);
+        if size > LARGE_FILE_THRESHOLD {
+            let mut remaining = size - PARTIAL_LEN - head as u64;
+            while remaining > 0 {
+                let length = remaining.min(BUFFER_LEN as u64) as usize;
+                read_exact_chunk(&mut *sequential, &mut buf[..length], cancel)?;
+                remaining -= length as u64;
+            }
+            read_exact_chunk(&mut *sequential, &mut buf, cancel)?;
+            hasher.update(&buf);
+        }
+        stream = &mut sequential;
+    }
+    // Small resources are fully read at the partial stage. Verify their end
+    // instead of caching a digest of a truncated metadata snapshot.
+    if size <= PARTIAL_LEN && read_chunk(stream, &mut buf[..1], cancel)? != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "content length changed",
+        ));
+    }
+    check_cancel(cancel)?;
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+/// Desktop full hash, with metadata-keyed cache lookup.
+pub fn full_hash(
+    path: &Path,
+    size: u64,
+    mtime: i64,
+    cache_conn: Option<&Connection>,
+) -> Option<String> {
+    let id = SourceId::Path {
+        path: path.to_path_buf(),
+    };
+    let key = id.key();
+    if let Some(hash) = cache_conn.and_then(|conn| cache::get_full(conn, &key, size, mtime)) {
+        if !hash.is_empty() {
+            return Some(hash);
+        }
+    }
+    let hash = full_hash_with(&FileReader, &id)?;
     if let Some(conn) = cache_conn {
-        if let Some(h) = cache::get_full(conn, &id.key(), size, mtime) {
-            if !h.is_empty() {
-                return Some(h);
+        let partial = cache::get_partial(conn, &key, size, mtime).unwrap_or_default();
+        let _ = cache::put(conn, &key, size, mtime, &hash, &partial);
+    }
+    Some(hash)
+}
+
+/// Full BLAKE3 through the source's actual reader.
+pub fn full_hash_with(reader: &dyn ContentReader, id: &SourceId) -> Option<String> {
+    full_hash_with_cancellable(reader, id, &CancelFlag::new()).ok()
+}
+
+/// Full streaming BLAKE3 with cancellation checked before and after each
+/// bounded read, including a single large resource. Access failures propagate.
+pub fn full_hash_with_cancellable(
+    reader: &dyn ContentReader,
+    id: &SourceId,
+    cancel: &CancelFlag,
+) -> io::Result<String> {
+    hash_stream(reader, id, cancel).map(|(hash, _)| hash)
+}
+
+fn hash_stream(
+    reader: &dyn ContentReader,
+    id: &SourceId,
+    cancel: &CancelFlag,
+) -> io::Result<(String, u64)> {
+    check_cancel(cancel)?;
+    let mut stream = reader.open(id)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0; BUFFER_LEN];
+    let mut length = 0;
+    loop {
+        let count = read_chunk(&mut *stream, &mut buf, cancel)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buf[..count]);
+        length += count as u64;
+    }
+    Ok((hasher.finalize().to_hex().to_string(), length))
+}
+
+/// Desktop full hash without the SQLite cache.
+pub fn full_hash_nocache(path: &Path) -> Option<String> {
+    full_hash_with(
+        &FileReader,
+        &SourceId::Path {
+            path: path.to_path_buf(),
+        },
+    )
+}
+
+/// Desktop byte verification, preserving the existing convenience API.
+pub fn verify_byte_equal(files: &[FileEntry]) -> bool {
+    let Some(first) = files.first() else {
+        return true;
+    };
+    let id = first.source_id();
+    let cancel = CancelFlag::new();
+    files[1..].iter().all(|other| {
+        other.size == first.size
+            && byte_equal_with(&FileReader, &id, &other.source_id(), &cancel).unwrap_or(false)
+    })
+}
+
+/// Compare streams independently of read chunk boundaries. Unlike comparing
+/// two `read` return lengths, filling bounded chunks accepts legal short reads.
+pub fn byte_equal_with(
+    reader: &dyn ContentReader,
+    a: &SourceId,
+    b: &SourceId,
+    cancel: &CancelFlag,
+) -> io::Result<bool> {
+    check_cancel(cancel)?;
+    let mut a = reader.open(a)?;
+    let mut b = reader.open(b)?;
+    let mut left = [0; BUFFER_LEN];
+    let mut right = [0; BUFFER_LEN];
+    loop {
+        let na = fill_chunk(&mut *a, &mut left, cancel)?;
+        let nb = fill_chunk(&mut *b, &mut right, cancel)?;
+        if na != nb || left[..na] != right[..nb] {
+            return Ok(false);
+        }
+        if na == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+#[cfg(test)]
+mod content_tests {
+    use super::*;
+    use crate::source::ReadSeek;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct ShortStream {
+        bytes: Arc<[u8]>,
+        position: usize,
+        chunk: usize,
+        reads: Arc<AtomicUsize>,
+        cancel: Option<CancelFlag>,
+    }
+
+    impl Read for ShortStream {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            let count = buffer
+                .len()
+                .min(self.chunk)
+                .min(self.bytes.len() - self.position);
+            buffer[..count].copy_from_slice(&self.bytes[self.position..self.position + count]);
+            self.position += count;
+            if let Some(cancel) = &self.cancel {
+                cancel.cancel();
+            }
+            Ok(count)
+        }
+    }
+
+    struct TestReader {
+        bytes: Arc<[u8]>,
+        reads: Arc<AtomicUsize>,
+        cancel: Option<CancelFlag>,
+    }
+
+    impl TestReader {
+        fn new(size: usize) -> Self {
+            Self {
+                bytes: (0..size)
+                    .map(|index| (index % 251) as u8)
+                    .collect::<Vec<_>>()
+                    .into(),
+                reads: Arc::new(AtomicUsize::new(0)),
+                cancel: None,
             }
         }
     }
-    let hex = full_hash_with(&FileReader, id)?;
-    if let Some(conn) = cache_conn {
-        let existing_partial = cache::get_partial(conn, &id.key(), size, mtime).unwrap_or_default();
-        let _ = cache::put(conn, &id.key(), size, mtime, &hex, &existing_partial);
-    }
-    Some(hex)
-}
 
-/// Full BLAKE3 hash through an arbitrary reader (Android bridge entry).
-pub fn full_hash_with(reader: &dyn ContentReader, id: &SourceId) -> Option<String> {
-    let mut file = reader.open(id).ok()?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    loop {
-        let n = file.read(&mut buf).ok()?;
-        if n == 0 {
-            break;
+    impl ContentReader for TestReader {
+        fn open(&self, id: &SourceId) -> io::Result<Box<dyn Read + Send>> {
+            let chunk = match id {
+                SourceId::MediaStore { media_id: 1, .. } => 701,
+                SourceId::MediaStore { media_id: 2, .. } => 8191,
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "unavailable source",
+                    ))
+                }
+            };
+            Ok(Box::new(ShortStream {
+                bytes: Arc::clone(&self.bytes),
+                position: 0,
+                chunk,
+                reads: Arc::clone(&self.reads),
+                cancel: self.cancel.clone(),
+            }))
         }
-        hasher.update(&buf[..n]);
-    }
-    Some(hasher.finalize().to_hex().to_string())
-}
 
-/// Full BLAKE3 hash without touching the cache (for use in `par_iter`,
-/// since the SQLite handle is not `Sync`). Prefer [`full_hash`].
-pub fn full_hash_nocache(id: &SourceId) -> Option<String> {
-    full_hash_with(&FileReader, id)
-}
-
-/// Byte-by-byte verification that all files have identical content.
-pub fn verify_byte_equal(files: &[FileEntry]) -> bool {
-    if files.is_empty() {
-        return true;
-    }
-    let first = &files[0];
-    for other in &files[1..] {
-        if other.size != first.size || !files_byte_equal(&first.source_id(), &other.source_id()) {
-            return false;
+        fn open_seekable(&self, id: &SourceId) -> io::Result<Option<Box<dyn ReadSeek + Send>>> {
+            if matches!(id, SourceId::MediaStore { media_id: 2, .. }) {
+                Ok(Some(Box::new(io::Cursor::new(Arc::clone(&self.bytes)))))
+            } else {
+                Ok(None)
+            }
         }
     }
-    true
-}
 
-fn files_byte_equal(a: &SourceId, b: &SourceId) -> bool {
-    let (mut fa, mut fb) = match (FileReader.open(a), FileReader.open(b)) {
-        (Ok(fa), Ok(fb)) => (fa, fb),
-        _ => return false,
-    };
-    let mut ba = vec![0u8; 256 * 1024];
-    let mut bb = vec![0u8; 256 * 1024];
-    loop {
-        let (na, nb) = match (fa.read(&mut ba), fb.read(&mut bb)) {
-            (Ok(na), Ok(nb)) => (na, nb),
-            _ => return false,
-        };
-        if na != nb || ba[..na] != bb[..nb] {
-            return false;
-        }
-        if na == 0 {
-            return true;
+    fn source(media_id: i64) -> SourceId {
+        SourceId::MediaStore {
+            uri: format!("content://media/volume-{media_id}/images/42"),
+            media_id,
         }
     }
-}
 
-/// True when every member shares one inode/file id (hardlink set).
-fn is_single_inode(files: &[FileEntry]) -> bool {
-    let mut ids: Vec<&str> = files.iter().filter_map(|f| f.file_id.as_deref()).collect();
-    if ids.len() != files.len() || ids.is_empty() {
-        return false;
+    fn entries(size: u64) -> Vec<SourceFile> {
+        (1..=2)
+            .map(|index| SourceFile {
+                source: source(index),
+                // Same display path on different volumes must remain distinct.
+                metadata: fixture_entry(PathBuf::from("DCIM/same.jpg"), size),
+            })
+            .collect()
     }
-    ids.sort_unstable();
-    ids.dedup();
-    ids.len() == 1
+
+    #[test]
+    fn equal_bytes_accept_different_short_read_boundaries() {
+        let reader = TestReader::new(3 * BUFFER_LEN + 17);
+        assert!(byte_equal_with(&reader, &source(1), &source(2), &CancelFlag::new()).unwrap());
+        assert_eq!(
+            full_hash_with(&reader, &source(1)),
+            Some(blake3::hash(&reader.bytes).to_hex().to_string()),
+        );
+    }
+
+    #[test]
+    fn sequential_and_seekable_resources_share_canonical_partials_and_groups() {
+        let reader = TestReader::new(LARGE_FILE_THRESHOLD as usize + 317);
+        let size = reader.bytes.len() as u64;
+        let mut expected = blake3::Hasher::new();
+        expected.update(&reader.bytes[..PARTIAL_LEN as usize]);
+        expected.update(&reader.bytes[reader.bytes.len() - PARTIAL_LEN as usize..]);
+        let expected = expected.finalize().to_hex().to_string();
+        assert_eq!(
+            partial_hash_with(&reader, &source(1), size).as_deref(),
+            Some(expected.as_str())
+        );
+        assert_eq!(
+            partial_hash_with(&reader, &source(2), size).as_deref(),
+            Some(expected.as_str())
+        );
+        let groups = find_source_duplicates(
+            &entries(size),
+            &reader,
+            None,
+            &CancelFlag::new(),
+            &|_, _| {},
+        )
+        .unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].indices, vec![0, 1]);
+        assert_eq!(groups[0].reclaimable_bytes, size);
+    }
+
+    #[test]
+    fn single_large_hash_cancels_inside_read() {
+        let cancel = CancelFlag::new();
+        let mut reader = TestReader::new(2 * 1024 * 1024);
+        reader.cancel = Some(cancel.clone());
+        let error = full_hash_with_cancellable(&reader, &source(1), &cancel).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(reader.reads.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn byte_comparison_cancels_inside_short_read() {
+        let cancel = CancelFlag::new();
+        let mut reader = TestReader::new(2 * BUFFER_LEN);
+        reader.cancel = Some(cancel.clone());
+        let error = byte_equal_with(&reader, &source(1), &source(2), &cancel).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(reader.reads.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn sequential_partial_cancels_inside_read() {
+        let cancel = CancelFlag::new();
+        let mut reader = TestReader::new(2 * 1024 * 1024);
+        reader.cancel = Some(cancel.clone());
+        let error = find_source_duplicates(
+            &entries(reader.bytes.len() as u64),
+            &reader,
+            None,
+            &cancel,
+            &|_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(reader.reads.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn source_errors_fail_the_scan_instead_of_opening_display_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("display.bin");
+        std::fs::write(&path, b"same").unwrap();
+        let mut files = entries(4);
+        for file in &mut files {
+            file.metadata.path = path.clone();
+        }
+        let error =
+            find_source_duplicates(&files, &FileReader, None, &CancelFlag::new(), &|_, _| {})
+                .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn full_hash_read_failure_is_not_silently_excluded() {
+        struct FailingReader(AtomicUsize);
+        impl ContentReader for FailingReader {
+            fn open(&self, _: &SourceId) -> io::Result<Box<dyn Read + Send>> {
+                // Partial reads succeed, but the grant is revoked before
+                // the full-hash phase opens either resource.
+                if self.0.fetch_add(1, Ordering::Relaxed) < 2 {
+                    Ok(Box::new(io::Cursor::new(vec![7; 100])))
+                } else {
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, "revoked"))
+                }
+            }
+        }
+        let reader = FailingReader(AtomicUsize::new(0));
+        let error =
+            find_source_duplicates(&entries(100), &reader, None, &CancelFlag::new(), &|_, _| {})
+                .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn desktop_partial_keeps_original_head_and_tail_strategy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.bin");
+        let mut bytes = vec![5; LARGE_FILE_THRESHOLD as usize + 1];
+        bytes[0] = 9;
+        let last = bytes.len() - 1;
+        bytes[last] = 13;
+        std::fs::write(&path, &bytes).unwrap();
+        let mut expected = blake3::Hasher::new();
+        expected.update(&bytes[..PARTIAL_LEN as usize]);
+        expected.update(&bytes[bytes.len() - PARTIAL_LEN as usize..]);
+        let original = partial_hash(&path, bytes.len() as u64, 0, None).unwrap();
+        assert_eq!(original, expected.finalize().to_hex().to_string());
+        bytes[PARTIAL_LEN as usize + 1] ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            partial_hash(&path, bytes.len() as u64, 0, None).unwrap(),
+            original
+        );
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+        assert_ne!(
+            partial_hash(&path, bytes.len() as u64, 0, None).unwrap(),
+            original
+        );
+    }
+
+    #[test]
+    fn old_head_only_cache_cannot_split_identical_resources() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = cache::open(&dir.path().join("cache.db")).unwrap();
+        let reader = TestReader::new(LARGE_FILE_THRESHOLD as usize + 1);
+        let files = entries(reader.bytes.len() as u64);
+        let old_partial = blake3::hash(&reader.bytes[..PARTIAL_LEN as usize])
+            .to_hex()
+            .to_string();
+        cache::put(
+            &conn,
+            &source(1).key(),
+            files[0].metadata.size,
+            0,
+            "",
+            &old_partial,
+        )
+        .unwrap();
+        let groups =
+            find_source_duplicates(&files, &reader, Some(&conn), &CancelFlag::new(), &|_, _| {})
+                .unwrap();
+        assert_eq!(groups.len(), 1);
+    }
 }
 
 /// Re-check that a file still matches its scanned (size, mtime).
@@ -396,7 +918,7 @@ mod tests {
         let b = dir.path().join("b.bin");
         fs::write(&a, b"same-content-here").unwrap();
         fs::write(&b, b"same-content-here").unwrap();
-        let files = vec![fixture_entry(a, 16), fixture_entry(b, 16)];
+        let files = vec![fixture_entry(a, 17), fixture_entry(b, 17)];
 
         let cancel = crate::scan::CancelFlag::new();
         cancel.cancel();
@@ -467,42 +989,24 @@ mod tests {
 
     #[test]
     fn cancellation_mid_run_stops_before_completion() {
-        // Cancel from another thread while hashing is in flight. This is the
-        // case the user actually hits: they press Batal during "Mencari file
-        // kembar". We assert the run ends and reports nothing, not that it
-        // finished first.
-        use std::time::{Duration, Instant};
-
         let dir = tempfile::tempdir().unwrap();
-        let body = vec![7u8; 512 * 1024];
-        let mut files = Vec::new();
-        for i in 0..40 {
-            let a = dir.path().join(format!("m{i}_a.bin"));
-            let b = dir.path().join(format!("m{i}_b.bin"));
-            fs::write(&a, &body).unwrap();
-            fs::write(&b, &body).unwrap();
-            files.push(fixture_entry(a, body.len() as u64));
-            files.push(fixture_entry(b, body.len() as u64));
-        }
-
-        let cancel = crate::scan::CancelFlag::new();
-        let flipper = cancel.clone();
-        let handle = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(5));
-            flipper.cancel();
+        let body = vec![7u8; 2 * BUFFER_LEN];
+        let a = dir.path().join("a.bin");
+        let b = dir.path().join("b.bin");
+        fs::write(&a, &body).unwrap();
+        fs::write(&b, &body).unwrap();
+        let files = vec![
+            fixture_entry(a, body.len() as u64),
+            fixture_entry(b, body.len() as u64),
+        ];
+        let cancel = CancelFlag::new();
+        let groups = find_duplicates_with_progress(&files, None, &cancel, &|done, total| {
+            if done == 0 && total > 0 {
+                cancel.cancel();
+            }
         });
-
-        let started = Instant::now();
-        let groups = find_duplicates_cancellable(&files, None, &cancel);
-        handle.join().unwrap();
-
-        assert!(cancel.is_cancelled(), "helper thread must have cancelled");
+        assert!(cancel.is_cancelled());
         assert!(groups.is_empty(), "cancelled run reports no groups");
-        // Generous upper bound: proves the work stopped, not that it was fast.
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "run must return promptly after cancellation"
-        );
     }
 
     #[cfg(unix)]

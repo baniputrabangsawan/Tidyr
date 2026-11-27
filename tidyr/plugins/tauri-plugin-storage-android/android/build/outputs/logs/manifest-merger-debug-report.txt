@@ -1,0 +1,28 @@
+-- Merging decision tree log ---
+manifest
+ADDED from /home/bani-mint/TidyrApp/tidyr/plugins/tauri-plugin-storage-android/android/src/main/AndroidManifest.xml:2:1-6:12
+INJECTED from /home/bani-mint/TidyrApp/tidyr/plugins/tauri-plugin-storage-android/android/src/main/AndroidManifest.xml:2:1-6:12
+	package
+		INJECTED from /home/bani-mint/TidyrApp/tidyr/plugins/tauri-plugin-storage-android/android/src/main/AndroidManifest.xml
+	xmlns:android
+		ADDED from /home/bani-mint/TidyrApp/tidyr/plugins/tauri-plugin-storage-android/android/src/main/AndroidManifest.xml:2:11-69
+uses-permission#android.permission.READ_MEDIA_IMAGES
+ADDED from /home/bani-mint/TidyrApp/tidyr/plugins/tauri-plugin-storage-android/android/src/main/AndroidManifest.xml:3:5-76
+	android:name
+		ADDED from /home/bani-mint/TidyrApp/tidyr/plugins/tauri-plugin-storage-android/android/src/main/AndroidManifest.xml:3:22-73
+uses-permission#android.permission.READ_MEDIA_VIDEO
+ADDED from /home/bani-mint/TidyrApp/tidyr/plugins/tauri-plugin-storage-android/android/src/main/AndroidManifest.xml:4:5-75
+	android:name
+		ADDED from /home/bani-mint/TidyrApp/tidyr/plugins/tauri-plugin-storage-android/android/src/main/AndroidManifest.xml:4:22-72
+uses-permission#android.permission.READ_MEDIA_VISUAL_USER_SELECTED
+ADDED from /home/bani-mint/TidyrApp/tidyr/plugins/tauri-plugin-storage-android/android/src/main/AndroidManifest.xml:5:5-90
+	android:name
+		ADDED from /home/bani-mint/TidyrApp/tidyr/plugins/tauri-plugin-storage-android/android/src/main/AndroidManifest.xml:5:22-87
+uses-sdk
+INJECTED from /home/bani-mint/TidyrApp/tidyr/plugins/tauri-plugin-storage-android/android/src/main/AndroidManifest.xml reason: use-sdk injection requested
+INJECTED from /home/bani-mint/TidyrApp/tidyr/plugins/tauri-plugin-storage-android/android/src/main/AndroidManifest.xml
+INJECTED from /home/bani-mint/TidyrApp/tidyr/plugins/tauri-plugin-storage-android/android/src/main/AndroidManifest.xml
+	android:targetSdkVersion
+		INJECTED from /home/bani-mint/TidyrApp/tidyr/plugins/tauri-plugin-storage-android/android/src/main/AndroidManifest.xml
+	android:minSdkVersion
+		INJECTED from /home/bani-mint/TidyrApp/tidyr/plugins/tauri-plugin-storage-android/android/src/main/AndroidManifest.xml

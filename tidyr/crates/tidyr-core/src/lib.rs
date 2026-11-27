@@ -18,6 +18,7 @@ pub mod detect;
 pub mod error;
 pub mod journal;
 pub mod keeper;
+pub mod mobile;
 pub mod plan;
 pub mod quarantine;
 pub mod rules;

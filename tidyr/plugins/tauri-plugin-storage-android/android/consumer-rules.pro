@@ -1,0 +1,2 @@
+-keepattributes RuntimeVisibleAnnotations
+-keep class id.tidyr.storage.StoragePlugin { public *; }

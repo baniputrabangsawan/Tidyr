@@ -193,17 +193,15 @@ fn execute_one(
         note: note.to_string(),
     };
 
-    // Safety check only applies to filesystem-backed actions; media items
-    // have no path to protect and their executor is platform-side.
-    if plan_action.action.target_path() != Path::new("") {
-        if let Err(e) =
-            safety::check_action_path(plan_action.action.target_path(), ctx.app_data_dir)
-        {
-            return skip(&format!(
-                "Dilewati (dilindungi): {}",
-                short_path(&e.to_string())
-            ));
-        }
+    // The filesystem executor refuses media before writing any journal entry.
+    let Some(target_path) = plan_action.action.target_path() else {
+        return fail("Aksi media harus dikonfirmasi lewat penyimpanan Android.");
+    };
+    if let Err(e) = safety::check_action_path(target_path, ctx.app_data_dir) {
+        return skip(&format!(
+            "Dilewati (dilindungi): {}",
+            short_path(&e.to_string())
+        ));
     }
 
     // 2. Journal before execution.
@@ -229,10 +227,7 @@ fn execute_one(
             do_quarantine(path, session_id, ctx, entry_id).map(|n| (n, None))
         }
         Action::DeleteEmptyDir { path } => do_rmdir(path).map(|n| (n, None)),
-        // Desktop executors never trash media: this variant only reaches
-        // apply_plan on Android, where the shell replaces the media step
-        // with a system-dialog coordinator before journaling. Reaching it
-        // here means a wiring bug, and failing loudly is the safe response.
+        // Unreachable after the typed target-path check above.
         Action::TrashMedia { .. } => Err(Error::ActionFailed(
             "trash-media-requires-android-executor".to_string(),
         )),

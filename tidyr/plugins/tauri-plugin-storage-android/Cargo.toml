@@ -1,0 +1,17 @@
+[package]
+name = "tauri-plugin-storage-android"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+links = "tauri-plugin-storage-android"
+description = "Local Android storage bridge for Tidyr"
+
+[lib]
+name = "tauri_plugin_storage_android"
+
+[dependencies]
+serde = "1"
+tauri = { version = "2.12", default-features = false }
+
+[build-dependencies]
+tauri-plugin = { version = "2.7", features = ["build"] }

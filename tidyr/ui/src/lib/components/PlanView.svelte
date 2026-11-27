@@ -139,6 +139,8 @@
       case "quarantine":
       case "delete_empty_dir":
         return act.path;
+      case "trash_media":
+        return act.display;
     }
   }
 

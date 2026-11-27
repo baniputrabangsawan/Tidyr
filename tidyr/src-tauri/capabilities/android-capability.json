@@ -1,0 +1,7 @@
+{
+  "identifier": "android-capability",
+  "description": "Local Android UI and progress events. Storage operations are validated by Rust before native consent.",
+  "platforms": ["android"],
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

@@ -24,9 +24,9 @@ pub struct FileEntry {
 }
 
 impl FileEntry {
-    /// Typed identity for this entry. Desktop entries are path-backed; the
-    /// Android bridge constructs entries with URIs by building the struct
-    /// directly (this helper only covers the filesystem case).
+    /// Filesystem identity for entries produced by `scan_folder`.
+    /// Content-backed callers must use `dedupe::SourceFile.source` instead:
+    /// their metadata path is display-only and cannot identify a resource.
     pub fn source_id(&self) -> crate::source::SourceId {
         crate::source::SourceId::Path {
             path: self.path.clone(),

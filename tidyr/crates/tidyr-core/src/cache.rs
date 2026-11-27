@@ -30,11 +30,18 @@ pub fn open(db_path: &Path) -> Result<Connection> {
             PRIMARY KEY (path, size, mtime)
         );",
     )?;
-    // Migration for DBs created before partial_hash existed.
-    let _ = conn.execute(
-        "ALTER TABLE hashes ADD COLUMN partial_hash TEXT NOT NULL DEFAULT ''",
+    // Migrate only when the column is absent; do not swallow real SQL errors.
+    let has_partial: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('hashes') WHERE name = 'partial_hash')",
         [],
-    );
+        |row| row.get(0),
+    )?;
+    if !has_partial {
+        conn.execute(
+            "ALTER TABLE hashes ADD COLUMN partial_hash TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
     Ok(conn)
 }
 
@@ -104,5 +111,31 @@ mod tests {
         // Changed mtime invalidates.
         assert!(get_full(&conn, k, 5, 101).is_none());
         ping(&conn).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_cache_keeps_full_hashes_and_reopens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE hashes (
+                path TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL,
+                full_hash TEXT NOT NULL, PRIMARY KEY (path, size, mtime)
+            );
+            INSERT INTO hashes VALUES ('path:/a', 4, 7, 'full');",
+        )
+        .unwrap();
+        drop(conn);
+        for _ in 0..2 {
+            let conn = open(&path).unwrap();
+            assert_eq!(get_full(&conn, "path:/a", 4, 7).as_deref(), Some("full"));
+            assert!(get_partial(&conn, "path:/a", 4, 7).is_none());
+        }
     }
 }

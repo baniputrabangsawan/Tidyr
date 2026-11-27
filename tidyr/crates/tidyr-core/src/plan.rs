@@ -65,15 +65,12 @@ pub enum Action {
 }
 
 impl Action {
-    pub fn target_path(&self) -> &Path {
+    /// A media identity must never masquerade as an empty filesystem path.
+    pub fn target_path(&self) -> Option<&Path> {
         match self {
-            Action::Move { from, .. } => from,
-            Action::Quarantine { path, .. } => path,
-            Action::DeleteEmptyDir { path } => path,
-            Action::Rename { from, .. } => from,
-            // Media items have no filesystem path; the display string is
-            // the review identity, never an addressable path.
-            Action::TrashMedia { .. } => Path::new(""),
+            Action::Move { from, .. } | Action::Rename { from, .. } => Some(from),
+            Action::Quarantine { path, .. } | Action::DeleteEmptyDir { path } => Some(path),
+            Action::TrashMedia { .. } => None,
         }
     }
 
