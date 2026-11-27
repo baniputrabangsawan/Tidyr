@@ -124,6 +124,50 @@ Konsekuensinya:
 - Tidak ada fallback copy+delete: itu menghilangkan jaminan reversible, jadi
   lebih aman menolak dan melaporkan penyedia tidak didukung.
 
+## Status verifikasi
+
+Diverifikasi nyata di emulator API 35:
+
+- Izin runtime `READ_MEDIA_IMAGES`/`READ_MEDIA_VIDEO` + partial access:
+  dialog sistem muncul, status izin dibaca ulang setelah resume.
+- Scan MediaStore, dedupe streaming BLAKE3 lewat file descriptor native, dan
+  pembatalan.
+- `createTrashRequest(true)` nyata: dialog sistem "Allow Tidyr to move N
+  photos to trash?", jurnal `prepared → pending → done`, `expires_at` dicatat.
+- Penolakan dialog tidak pernah dicatat sebagai sukses (`not_applied`).
+- Manifest APK debug hasil merge: hanya `READ_MEDIA_IMAGES`,
+  `READ_MEDIA_VIDEO`, `READ_MEDIA_VISUAL_USER_SELECTED`, `INTERNET`
+  (debug saja, lewat manifest `src/debug`). Tidak ada
+  `MANAGE_EXTERNAL_STORAGE`, `MANAGE_MEDIA`, `WRITE_EXTERNAL_STORAGE`, atau
+  `ACCESS_MEDIA_LOCATION`.
+
+Belum terverifikasi runtime:
+
+- Pemindahan SAF pada perangkat nyata dengan berkas yang dapat ditulis
+  aplikasi (fixture emulator dari `adb` tidak memenuhi `file.canWrite()`,
+  lihat catatan SAF di atas). Logika otorisasi, retensi, dan pemulihan
+  tercakup 8 unit test di `tidyr-core::saf`, tetapi alur native end-to-end
+  masih perlu satu sesi manual pada perangkat/berkas milik pengguna.
+- Undo media pada perangkat nyata untuk berkas yang sudah di Trash (di
+  emulator, `createTrashRequest(false)` belum dijalankan sampai selesai).
+
+## Dependensi rilis Play (di luar kendali agen)
+
+Ini memerlukan tindakan pemilik akun dan tidak dapat dikerjakan dari repo:
+
+| Item | Status |
+|---|---|
+| Akun developer Play (US$25) | belum |
+| Upload key + Play App Signing | belum; jangan commit keystore |
+| Privacy policy URL | perlu ditulis & dihosting |
+| Data Safety form | perlu diisi (100% lokal, tanpa unggahan) |
+| Deklarasi izin foto/video broad access | perlu diajukan & disetujui |
+| Closed test 12 tester × 14 hari (akun personal baru) | belum |
+| Review Play | belum |
+
+Build AAB dihasilkan tanpa signing; menandatangani dan mengunggah adalah
+tindakan pemilik akun, bukan langkah otomatis.
+
 ## Rencana kerja
 Lihat `plans/tidyr-android.md` (P0–P10). Dokumen ini diperbarui seiring
 keputusan baru; riwayat keputusan tidak dihapus.
