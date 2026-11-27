@@ -5,19 +5,22 @@
 //! inspects and hashes immediately before each transition, persists the
 //! intent, and reconciles an uncertain native result instead of replaying it.
 
-use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use tauri::AppHandle;
+use tauri::{AppHandle, Emitter, Manager};
 use tidyr_core::backend::{
     BackendDestination, BackendEntry, EntryKind, FileBackend, ListingRoot, MutationSource,
     QuarantineReceipt, QuarantineTarget,
 };
-use tidyr_core::dedupe::{self, SourceFile};
-use tidyr_core::saf::{self, ActionKind, Document, MoveRecord, OperationState, SafPlan};
-use tidyr_core::scan::{CancelFlag, FileEntry};
+use tidyr_core::catalog::{Page, PlanStore, PAGE_SIZE};
+use tidyr_core::dedupe;
+use tidyr_core::saf::{self, ActionKind, Document, MoveRecord, OperationState};
+use tidyr_core::saf_catalog::{self, ActionRow, SafPlanPage};
+use tidyr_core::scan::{CancelFlag, ScanProgress};
 use tidyr_core::source::SourceId;
 
-use crate::android::{database, hash_pool, worker};
+use crate::android::{database, scan_policy, worker, GuardedReader};
 use crate::android_backend::{entry_name, SafBackend};
 
 const QUARANTINE_DIR: &str = ".Tidyr-quarantine";
@@ -64,6 +67,11 @@ fn document_from_entry(
     info: BackendEntry,
     cancel: &CancelFlag,
 ) -> Result<Document, String> {
+    let hash = hash_document(app, &info.source, cancel)?;
+    snapshot_from_entry(info, hash)
+}
+
+fn snapshot_from_entry(info: BackendEntry, hash: String) -> Result<Document, String> {
     let parent_uri = source_uri(
         info.parent
             .as_ref()
@@ -71,7 +79,9 @@ fn document_from_entry(
     )?
     .to_owned();
     let display_name = entry_name(&info).map_err(|e| e.to_string())?.to_owned();
-    let hash = hash_document(app, &info.source, cancel)?;
+    if info.kind != EntryKind::File {
+        return Err("Dokumen bukan berkas biasa.".into());
+    }
     Ok(Document {
         source: info.source,
         parent_uri,
@@ -142,79 +152,43 @@ fn ensure_folder(
     Ok(uri)
 }
 
-/// Resolve (and create as needed) the destination folders this plan needs.
-fn ensure_destinations(
-    conn: &rusqlite::Connection,
-    app: &AppHandle,
-    plan: &SafPlan,
-    cancel: &CancelFlag,
-) -> Result<(Option<String>, HashMap<String, String>), String> {
-    let first = plan
-        .documents
-        .first()
-        .ok_or("Rencana SAF tidak memiliki dokumen.")?;
-    let root = saf::tree_root_document_uri(&first.source).map_err(|e| e.to_string())?;
-    let tree = tree_uri_of(first)?;
-    for document in &plan.documents {
-        if saf::tree_root_document_uri(&document.source).map_err(|e| e.to_string())? != root {
-            return Err("Dokumen rencana berasal dari izin folder berbeda.".into());
+fn emit_progress(app: &AppHandle, tick: &Mutex<Instant>, phase: &str, done: u64, total: u64) {
+    if let Ok(mut last) = tick.lock() {
+        if last.elapsed() >= Duration::from_millis(100) {
+            let _ = app.emit(
+                "tidyr://mobile-progress",
+                serde_json::json!({"phase":phase,"done":done,"total":total}),
+            );
+            *last = Instant::now();
         }
     }
-    let needs_quarantine = plan
-        .actions
-        .iter()
-        .any(|a| a.selected && a.kind == ActionKind::Quarantine);
-    let mut categories: HashMap<String, String> = HashMap::new();
-    let mut quarantine = None;
-    if needs_quarantine {
-        let quarantine_root =
-            ensure_folder(conn, app, &plan.id, &root, QUARANTINE_DIR, tree, cancel)?;
-        quarantine = Some(ensure_folder(
-            conn,
-            app,
-            &plan.id,
-            &quarantine_root,
-            &plan.id,
-            tree,
-            cancel,
-        )?);
-    }
-    for action in plan.actions.iter().filter(|a| a.selected) {
-        if action.kind != ActionKind::Organize {
-            continue;
-        }
-        let name = action
-            .destination_by_type
-            .as_deref()
-            .ok_or("Tujuan rapikan tidak diketahui.")?;
-        if !categories.contains_key(name) {
-            let uri = ensure_folder(conn, app, &plan.id, &root, name, tree, cancel)?;
-            categories.insert(name.to_string(), uri);
-        }
-    }
-    Ok((quarantine, categories))
 }
 
-fn target_parent(
-    plan: &SafPlan,
-    action_index: usize,
-    quarantine: Option<&str>,
-    categories: &HashMap<String, String>,
+/// Resolve only one bounded action's folders after the entire reviewed
+/// selection has been committed. Existing folder intents remain the authority.
+fn action_destination(
+    conn: &rusqlite::Connection,
+    app: &AppHandle,
+    plan_id: &str,
+    row: &ActionRow,
+    cancel: &CancelFlag,
 ) -> Result<String, String> {
-    let action = plan
-        .actions
-        .get(action_index)
-        .ok_or("Indeks aksi SAF tidak valid.")?;
-    match action.kind {
-        ActionKind::Quarantine => quarantine
-            .map(str::to_owned)
-            .ok_or_else(|| "saf-quarantine-destination-missing".to_string()),
-        ActionKind::Organize => action
-            .destination_by_type
-            .as_deref()
-            .and_then(|name| categories.get(name))
-            .cloned()
-            .ok_or_else(|| "Folder tujuan rapikan belum dibuat.".to_string()),
+    let root = saf::tree_root_document_uri(&row.document.source).map_err(|e| e.to_string())?;
+    let tree = tree_uri_of(&row.document)?;
+    match row.action.kind {
+        ActionKind::Quarantine => {
+            let quarantine =
+                ensure_folder(conn, app, plan_id, &root, QUARANTINE_DIR, tree, cancel)?;
+            ensure_folder(conn, app, plan_id, &quarantine, plan_id, tree, cancel)
+        }
+        ActionKind::Organize => {
+            let name = row
+                .action
+                .destination_by_type
+                .as_deref()
+                .ok_or("Tujuan rapikan tidak diketahui.")?;
+            ensure_folder(conn, app, plan_id, &root, name, tree, cancel)
+        }
     }
 }
 
@@ -224,71 +198,101 @@ pub async fn saf_scan(
     tree_uri: String,
     parents: Vec<String>,
     organize: bool,
-) -> Result<SafPlan, String> {
+) -> Result<SafPlanPage, String> {
     worker(app, move |app, _, cancel| {
         if parents.is_empty() || parents.len() > 200 {
             return Err("Pilih 1–200 folder sumber.".into());
         }
-        let mut documents = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+        scan_policy(app)?;
         let backend = SafBackend(app.clone());
-        for parent in &parents {
-            let parent_source = saf_source(&tree_uri, parent);
-            for child in backend
-                .list(ListingRoot::Directory(&parent_source), cancel)
-                .map_err(|e| e.to_string())?
-            {
-                let child = child.map_err(|e| e.to_string())?;
-                if child.kind == EntryKind::Directory || child.file.size == 0 {
-                    continue;
-                }
-                if !seen.insert(child.source.clone()) {
-                    continue;
-                }
-                documents.push(document_from_entry(app, child, cancel)?);
-            }
-        }
-        if documents.is_empty() {
+        let sources: Vec<_> = parents
+            .iter()
+            .map(|parent| saf_source(&tree_uri, parent))
+            .collect();
+        let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+        let mut catalog = PlanStore::open(&dir.join("saf-scan.db")).map_err(|e| e.to_string())?;
+        catalog.set_resource_policy(scan_policy(app)?);
+        let reader = GuardedReader::new(app, cancel);
+        let scan_reader = reader.clone();
+        let tick = Arc::new(Mutex::new(Instant::now()));
+        let scan_app = app.clone();
+        let scan_tick = tick.clone();
+        let progress = ScanProgress {
+            on_tick: Some(Box::new(move |done, _| {
+                let _ = scan_reader.check();
+                emit_progress(&scan_app, &scan_tick, "memindai", done, 0);
+            })),
+            ..Default::default()
+        };
+        let counts = catalog
+            .scan_roots(&backend, &sources, &progress, cancel)
+            .map_err(|e| reader.error(e))?;
+        if counts.files == 0 {
             return Err("Tidak ada berkas yang dapat diakses di folder terpilih.".into());
         }
-        let sources: Vec<_> = documents
-            .iter()
-            .map(|document| SourceFile {
-                source: document.source.clone(),
-                metadata: FileEntry {
-                    path: std::path::PathBuf::from(&document.display_name),
-                    size: document.size,
-                    mtime: document.mtime,
-                    is_readonly: false,
-                    file_id: None,
-                },
+        catalog
+            .dedupe(&reader, cancel, &|done, total| {
+                let _ = reader.check();
+                emit_progress(app, &tick, "mencari-duplikat", done, total);
             })
-            .collect();
-        let reader = backend;
-        let groups = hash_pool()?
-            .install(|| dedupe::find_source_duplicates(&sources, &reader, None, cancel, &|_, _| {}))
-            .map_err(|e| {
-                if cancel.is_cancelled() {
-                    crate::SCAN_CANCELLED.to_string()
-                } else {
-                    format!("Dokumen tidak dapat dibaca: {e}")
-                }
-            })?;
-        let group_indices: Vec<Vec<usize>> = groups
-            .iter()
-            .filter(|group| !group.is_hardlink_set)
-            .map(|group| group.indices.clone())
-            .collect();
-        let plan_id = format!(
-            "{:x}",
-            tidyr_core::quarantine::now_secs() as u64 * 1000 + (documents.len() as u64 % 1000)
-        );
-        let plan = saf::build_plan(&plan_id, 1, documents, &group_indices, organize)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| reader.error(e))?;
         let conn = database(app)?;
-        saf::init_schema(&conn).map_err(|e| e.to_string())?;
-        saf::save_plan(&conn, &plan).map_err(|e| e.to_string())?;
-        Ok(plan)
+        saf_catalog::initialize(&conn).map_err(|e| e.to_string())?;
+        // SQLite randomness prevents same-second scans from sharing authority.
+        let plan_id: String = conn
+            .query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        saf_catalog::begin(&conn, &plan_id).map_err(|e| e.to_string())?;
+        let mut after = 0;
+        loop {
+            scan_policy(app)?;
+            let page = catalog
+                .entries_page(after, PAGE_SIZE)
+                .map_err(|e| e.to_string())?;
+            if page.items.is_empty() {
+                break;
+            }
+            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            for member in page.items {
+                if cancel.is_cancelled() {
+                    return Err(crate::SCAN_CANCELLED.into());
+                }
+                after = member.id;
+                if member.entry.file.size == 0 {
+                    continue;
+                }
+                let hash = match member.hash {
+                    Some(hash) => hash,
+                    None if organize => {
+                        dedupe::full_hash_with_cancellable(&reader, &member.entry.source, cancel)
+                            .map_err(|e| reader.error(e))?
+                    }
+                    None => String::new(),
+                };
+                let document = snapshot_from_entry(member.entry, hash)?;
+                saf_catalog::append(&tx, &plan_id, member.id, document, organize)
+                    .map_err(|e| e.to_string())?;
+                emit_progress(app, &tick, "menyiapkan-rencana", after as u64, counts.files);
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+        saf_catalog::finish(&conn, &plan_id).map_err(|e| e.to_string())?;
+        saf_catalog::page(&conn, &plan_id, 1, 0).map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn saf_plan_page(
+    app: AppHandle,
+    plan_id: String,
+    revision: u64,
+    after: Option<i64>,
+) -> Result<SafPlanPage, String> {
+    worker(app, move |app, _, _| {
+        let conn = database(app)?;
+        saf_catalog::initialize(&conn).map_err(|e| e.to_string())?;
+        saf_catalog::page(&conn, &plan_id, revision, after.unwrap_or(0)).map_err(|e| e.to_string())
     })
     .await
 }
@@ -300,21 +304,66 @@ pub async fn saf_set_selection(
     revision: u64,
     action_index: usize,
     selected: bool,
-) -> Result<SafPlan, String> {
-    worker(app, move |app, _, _| {
+    after: Option<i64>,
+) -> Result<SafPlanPage, String> {
+    worker(app, move |app, _, cancel| {
         let conn = database(app)?;
-        saf::init_schema(&conn).map_err(|e| e.to_string())?;
-        let mut plan = saf::load_plan(&conn, &plan_id, revision).map_err(|e| e.to_string())?;
-        let action = plan
-            .actions
-            .get_mut(action_index)
-            .ok_or("Indeks aksi SAF tidak valid.")?;
-        action.selected = selected;
-        plan.revision += 1;
-        saf::save_plan(&conn, &plan).map_err(|e| e.to_string())?;
-        Ok(plan)
+        saf_catalog::initialize(&conn).map_err(|e| e.to_string())?;
+        let original = saf_catalog::document(&conn, &plan_id, revision, action_index)
+            .map_err(|e| e.to_string())?;
+        let snapshot = if selected && original.hash.is_empty() {
+            Some(inspect_document(
+                app,
+                tree_uri_of(&original)?,
+                uri_of(&original)?,
+                cancel,
+            )?)
+        } else {
+            None
+        };
+        let revision = saf_catalog::set_selection(
+            &conn,
+            &plan_id,
+            revision,
+            action_index,
+            selected,
+            snapshot.as_ref(),
+        )
+        .map_err(|e| e.to_string())?;
+        saf_catalog::page(&conn, &plan_id, revision, after.unwrap_or(0)).map_err(|e| e.to_string())
     })
     .await
+}
+
+fn fresh_keeper(
+    conn: &rusqlite::Connection,
+    app: &AppHandle,
+    id: &str,
+    revision: u64,
+    index: usize,
+    cancel: &CancelFlag,
+) -> Result<Option<Document>, String> {
+    let mut after = 0;
+    loop {
+        let page = saf_catalog::keepers_page(conn, id, revision, index, after)
+            .map_err(|e| e.to_string())?;
+        if page.items.is_empty() {
+            return Ok(None);
+        }
+        for (cursor, expected) in page.items {
+            after = cursor;
+            if cancel.is_cancelled() {
+                return Err(crate::SCAN_CANCELLED.into());
+            }
+            if let Ok(current) =
+                inspect_document(app, tree_uri_of(&expected)?, uri_of(&expected)?, cancel)
+            {
+                if saf::verify_snapshot(&expected, &current).is_ok() {
+                    return Ok(Some(current));
+                }
+            }
+        }
+    }
 }
 
 #[tauri::command]
@@ -323,101 +372,63 @@ pub async fn saf_apply(
     plan_id: String,
     revision: u64,
     confirmed_large_batch: bool,
-) -> Result<Vec<MoveRecord>, String> {
+) -> Result<Page<MoveRecord>, String> {
     worker(app, move |app, _, cancel| {
         let conn = database(app)?;
-        saf::init_schema(&conn).map_err(|e| e.to_string())?;
-        let plan = saf::load_plan(&conn, &plan_id, revision).map_err(|e| e.to_string())?;
-        let selected = plan.actions.iter().filter(|action| action.selected);
-        let (quarantines, bytes) = selected.fold((0usize, 0u64), |(count, bytes), action| {
-            (count + usize::from(action.kind == ActionKind::Quarantine),
-             bytes.saturating_add(plan.documents[action.document_index].size))
-        });
-        if tidyr_core::plan::batch_needs_confirmation(quarantines, bytes) && !confirmed_large_batch {
+        saf_catalog::initialize(&conn).map_err(|e|e.to_string())?;
+        let summary=saf_catalog::page(&conn,&plan_id,revision,0).map_err(|e|e.to_string())?;
+        if tidyr_core::plan::batch_needs_confirmation(summary.quarantine_count,summary.selected_bytes) && !confirmed_large_batch {
             return Err("large-batch-confirmation-required".into());
         }
-        if cancel.is_cancelled() {
-            return Err(crate::SCAN_CANCELLED.into());
-        }
-        let (quarantine, categories) = ensure_destinations(&conn, app, &plan, cancel)?;
-        let mut done = Vec::new();
-        for (index, action) in plan.actions.iter().enumerate() {
-            if cancel.is_cancelled() {
-                break;
-            }
-            if !action.selected {
-                continue;
-            }
-            let target = target_parent(&plan, index, quarantine.as_deref(), &categories)?;
-            let planned = &plan.documents[action.document_index];
-            let current = inspect_document(app, tree_uri_of(planned)?, uri_of(planned)?, cancel)?;
-            let record = saf::prepare_move(
-                &conn,
-                &plan,
-                index,
-                &target,
-                tidyr_core::quarantine::now_secs(),
-            )
-            .map_err(|e| e.to_string())?;
-            let vacant = child_named(app, tree_uri_of(planned)?, &target, &current.display_name, cancel)?.is_none();
-            if !vacant {
-                saf::mark_unknown(&conn, record.id).map_err(|e| e.to_string())?;
-                return Err(format!(
-                    "Nama {} sudah ada di folder tujuan; tidak ada berkas yang ditimpa.",
-                    current.display_name
-                ));
-            }
-            let live_keeper = if action.kind == ActionKind::Quarantine {
-                saf::keeper_candidates(&plan, action.document_index).find_map(|expected| {
-                    let current = inspect_document(
-                        app, tree_uri_of(expected).ok()?, uri_of(expected).ok()?, cancel,
-                    ).ok()?;
-                    saf::verify_snapshot(expected, &current).ok()?;
-                    Some(current)
-                })
-            } else {
-                None
-            };
-            saf::mark_moving(&conn, record.id, &current, true, live_keeper.as_ref())
-                .map_err(|e| e.to_string())?;
-            if cancel.is_cancelled() {
-                break;
-            }
-            let backend = SafBackend(app.clone());
-            let source_parent = saf_source(tree_uri_of(planned)?, &current.parent_uri);
-            let destination = BackendDestination {
-                parent: saf_source(tree_uri_of(planned)?, &target),
-                name: current.display_name.clone(),
-            };
-            let source = MutationSource { id: &current.source, parent: Some(&source_parent) };
-            let moved = if action.kind == ActionKind::Quarantine {
-                backend.quarantine(&[source], QuarantineTarget::Managed(&destination), cancel)
-                    .and_then(|receipt| match receipt {
-                        QuarantineReceipt::Moved(source) => Ok(source),
-                        QuarantineReceipt::Consent { .. } => Err(std::io::Error::other("unexpected system consent receipt")),
-                    })
-            } else {
-                backend.move_entry(source, &destination, cancel)
-            };
-            let moved = match moved {
-                Ok(value) => value,
-                Err(error) => {
-                    // The move may or may not have happened: stop and require
-                    // reconciliation rather than replaying a mutation.
-                    let _ = saf::mark_unknown(&conn, record.id);
-                    return Err(format!(
-                        "Hasil pemindahan tidak diketahui; periksa riwayat sebelum mencoba lagi. {error}"
-                    ));
+        drop(summary);
+        if cancel.is_cancelled() { return Err(crate::SCAN_CANCELLED.into()); }
+        saf_catalog::freeze(&conn,&plan_id,revision).map_err(|e|e.to_string())?;
+        // Keep reviewed originals at their scanned identities until every
+        // quarantine has a freshly verified retained copy.
+        for kind in [ActionKind::Quarantine,ActionKind::Organize] {
+            let mut after=0;
+            loop {
+                let page=saf_catalog::selected_page(&conn,&plan_id,revision,after,kind).map_err(|e|e.to_string())?;
+                if page.items.is_empty() { break; }
+                for row in page.items {
+                    if cancel.is_cancelled() { return Err(crate::SCAN_CANCELLED.into()); }
+                    after=row.index as i64;
+                    let target=action_destination(&conn,app,&plan_id,&row,cancel)?;
+                    let planned=&row.document;
+                    let current=inspect_document(app,tree_uri_of(planned)?,uri_of(planned)?,cancel)?;
+                    let record=saf_catalog::prepare_move(&conn,&plan_id,revision,row.index,&target,tidyr_core::quarantine::now_secs()).map_err(|e|e.to_string())?;
+                    let vacant=child_named(app,tree_uri_of(planned)?,&target,&current.display_name,cancel)?.is_none();
+                    if !vacant {
+                        saf::mark_unknown(&conn,record.id).map_err(|e|e.to_string())?;
+                        return Err(format!("Nama {} sudah ada di folder tujuan; tidak ada berkas yang ditimpa.",current.display_name));
+                    }
+                    let keeper=if kind==ActionKind::Quarantine {fresh_keeper(&conn,app,&plan_id,revision,row.index,cancel)?} else {None};
+                    saf::mark_moving(&conn,record.id,&current,true,keeper.as_ref()).map_err(|e|e.to_string())?;
+                    if cancel.is_cancelled() { return Err(crate::SCAN_CANCELLED.into()); }
+                    let backend=SafBackend(app.clone());
+                    let source_parent=saf_source(tree_uri_of(planned)?,&current.parent_uri);
+                    let destination=BackendDestination {parent:saf_source(tree_uri_of(planned)?,&target),name:current.display_name.clone()};
+                    let source=MutationSource {id:&current.source,parent:Some(&source_parent)};
+                    let moved=if kind==ActionKind::Quarantine {
+                        backend.quarantine(&[source],QuarantineTarget::Managed(&destination),cancel).and_then(|receipt|match receipt {
+                            QuarantineReceipt::Moved(source)=>Ok(source),
+                            QuarantineReceipt::Consent{..}=>Err(std::io::Error::other("unexpected system consent receipt")),
+                        })
+                    } else { backend.move_entry(source,&destination,cancel) };
+                    let moved=match moved {
+                        Ok(value)=>value,
+                        Err(error)=>{
+                            saf::mark_unknown(&conn,record.id).map_err(|e|e.to_string())?;
+                            return Err(format!("Hasil pemindahan tidak diketahui; periksa riwayat sebelum mencoba lagi. {error}"));
+                        }
+                    };
+                    let actual=inspect_document(app,tree_uri_of(planned)?,source_uri(&moved)?,&CancelFlag::new())?;
+                    saf::mark_moved(&conn,record.id,&actual,tidyr_core::quarantine::now_secs()).map_err(|e|e.to_string())?;
                 }
-            };
-            let actual = inspect_document(app, tree_uri_of(planned)?, source_uri(&moved)?, &CancelFlag::new())?;
-            saf::mark_moved(&conn, record.id, &actual, tidyr_core::quarantine::now_secs())
-                .map_err(|e| e.to_string())?;
-            done.push(saf::load_operation(&conn, record.id).map_err(|e| e.to_string())?);
+            }
         }
-        Ok(done)
-    })
-    .await
+        saf::operations_page(&conn,0,true,None).map_err(|e|e.to_string())
+    }).await
 }
 
 fn uri_of(document: &Document) -> Result<&str, String> {
@@ -540,12 +551,16 @@ pub async fn saf_purge(
 }
 
 #[tauri::command]
-pub async fn saf_operations(app: AppHandle) -> Result<Vec<MoveRecord>, String> {
-    worker(app, |app, _, cancel| {
+pub async fn saf_operations(
+    app: AppHandle,
+    before: Option<i64>,
+) -> Result<Page<MoveRecord>, String> {
+    worker(app, move |app, _, cancel| {
         let conn = database(app)?;
         saf::init_schema(&conn).map_err(|e| e.to_string())?;
-        let records = saf::list_all_operations(&conn).map_err(|e| e.to_string())?;
-        for record in &records {
+        let records = saf::operations_page(&conn, before.unwrap_or(0), true, None)
+            .map_err(|e| e.to_string())?;
+        for record in &records.items {
             if matches!(
                 record.state,
                 OperationState::Moved
@@ -593,9 +608,7 @@ pub async fn saf_operations(app: AppHandle) -> Result<Vec<MoveRecord>, String> {
                 }
             }
         }
-        let mut records = saf::list_all_operations(&conn).map_err(|e| e.to_string())?;
-        records.reverse();
-        Ok(records)
+        saf::operations_page(&conn, before.unwrap_or(0), true, None).map_err(|e| e.to_string())
     })
     .await
 }

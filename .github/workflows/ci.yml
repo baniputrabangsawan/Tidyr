@@ -64,3 +64,55 @@ jobs:
         working-directory: tidyr/ui
       - run: npm run build
         working-directory: tidyr/ui
+      - name: component regressions
+        run: node --test tests/*.test.mjs
+        working-directory: tidyr/ui
+  dependency-audit:
+    name: dependency advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tidyr
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit --deny warnings
+        working-directory: tidyr
+  android-lite:
+    name: arm64 release APK budget
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tidyr
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            tidyr/package-lock.json
+            tidyr/ui/package-lock.json
+      - name: install Android toolchain
+        run: |
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+      - run: npm ci && npm --prefix ui ci
+        working-directory: tidyr
+      - name: build arm64 lite release APK
+        run: npm run tauri -- android build --target aarch64 --apk --ci
+        working-directory: tidyr
+      - name: enforce agreed 12 MiB release budget
+        run: |
+          python3 -m unittest discover -s scripts -p 'test_*.py'
+          python3 scripts/check_size.py src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk --max-bytes 12582912 --arm64-only
+        working-directory: tidyr

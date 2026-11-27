@@ -144,38 +144,56 @@ fn acceptance_plan_matches_ground_truth() {
     fs::create_dir(&root).unwrap();
     let (unique, dups) = build_fixture(&root);
 
-    let scanned = scan_folder(&root, &[], &ScanProgress::default(), &CancelFlag::new());
+    let store = tidyr_core::catalog::PlanStore::open(&dir.path().join("cache.db")).unwrap();
+    let source = SourceId::from(root.clone());
+    let scanned = store
+        .scan(
+            &FsBackend,
+            tidyr_core::backend::ListingRoot::Directory(&source),
+            &[],
+            &ScanProgress::default(),
+            &CancelFlag::new(),
+        )
+        .unwrap();
     assert_eq!(
-        scanned.files.len(),
+        scanned.files as usize,
         unique + dups,
         "all fixture files must be scanned"
     );
-
-    let groups = tidyr_core::dedupe::find_duplicates(&scanned.files, None);
-    // 500 duplicate pairs -> 500 groups of 2.
-    assert_eq!(groups.len(), 500, "expected 500 duplicate groups");
-    assert!(groups.iter().all(|g| g.files.len() == 2));
-
-    let built = plan::build_plan(
-        &root,
-        &scanned.files,
-        &scanned.empty_files,
-        &scanned.dirs,
-        &groups,
-        OrganizeMode::ByType,
-        &RulesConfig::default(),
-        &KeeperConfig::default(),
-        1_700_000_000,
-    )
-    .unwrap();
-    assert_eq!(built.summary.files_found, unique + dups);
-    assert_eq!(built.summary.duplicate_groups, 500);
-    assert_eq!(built.summary.duplicate_files, 500);
-    assert!(built.summary.bytes_reclaimable > 0);
-    // Invariant: every group keeps exactly one file.
-    for g in &built.dup_groups {
-        assert!(g.keeper < g.files.len());
+    store
+        .dedupe(&FsBackend, &CancelFlag::new(), &|_, _| {})
+        .unwrap();
+    store
+        .build_plan(
+            &root,
+            OrganizeMode::ByType,
+            &RulesConfig::default(),
+            &KeeperConfig::default(),
+            1_700_000_000,
+            &CancelFlag::new(),
+        )
+        .unwrap();
+    let summary = store.summary().unwrap();
+    assert_eq!(summary.files_found, unique + dups);
+    assert_eq!(summary.duplicate_groups, 500);
+    assert_eq!(summary.duplicate_files, 500);
+    assert!(summary.bytes_reclaimable > 0);
+    let mut after = 0;
+    let mut groups = 0;
+    loop {
+        let page = store.groups_page(after, 128).unwrap();
+        for group in &page.items {
+            let members = store.members_page(&group.id, 0, 128).unwrap();
+            assert_eq!(members.items.len(), 2);
+            assert!(members.items.iter().any(|member| member.id == group.keeper));
+            groups += 1;
+        }
+        match page.next {
+            Some(next) => after = next,
+            None => break,
+        }
     }
+    assert_eq!(groups, 500);
 }
 
 #[test]

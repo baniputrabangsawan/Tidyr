@@ -2,7 +2,7 @@
 //!
 //! Staged to avoid hashing everything:
 //! 1. Group by file size (ignore unique sizes; 0-byte files never reach here).
-//! 2. Group by BLAKE3 of first 64 KB (+ last 64 KB for files > 1 MB).
+//! 2. Group by BLAKE3 of size plus the first and last 16 KiB.
 //! 3. Full BLAKE3 hash for remaining candidates, in parallel via rayon.
 //! 4. Optional byte-by-byte verification before any deletion proposal.
 //!
@@ -20,10 +20,9 @@ use crate::cache;
 use crate::scan::{CancelFlag, FileEntry};
 use crate::source::{ContentReader, SourceId};
 
-pub const PARTIAL_LEN: u64 = 64 * 1024;
-pub const LARGE_FILE_THRESHOLD: u64 = 1024 * 1024;
+pub const PARTIAL_LEN: u64 = 16 * 1024;
 const BUFFER_LEN: usize = 64 * 1024;
-const PARTIAL_FORMAT: &str = "head-tail-v1:";
+pub(crate) const PARTIAL_FORMAT: &str = "head-tail-16k-size-v2:";
 
 /// One group of files with identical content.
 #[derive(Debug, Clone)]
@@ -366,7 +365,7 @@ fn read_exact_chunk(
     Ok(())
 }
 
-/// Desktop BLAKE3 of first 64 KiB (+ last 64 KiB above 1 MiB).
+/// Desktop BLAKE3 of size plus the first and last 16 KiB.
 pub fn partial_hash(
     path: &Path,
     size: u64,
@@ -418,7 +417,7 @@ pub fn partial_hash_with(reader: &dyn ContentReader, id: &SourceId, size: u64) -
     partial_hash_cancellable(reader, id, size, &CancelFlag::new()).ok()
 }
 
-fn partial_hash_cancellable(
+pub(crate) fn partial_hash_cancellable(
     reader: &dyn ContentReader,
     id: &SourceId,
     size: u64,
@@ -432,14 +431,16 @@ fn partial_hash_cancellable(
     let mut buf = [0; BUFFER_LEN];
     let mut hasher = blake3::Hasher::new();
     let head = PARTIAL_LEN.min(size) as usize;
+    hasher.update(&size.to_le_bytes());
     if let Some(mut file) = seekable {
         read_exact_chunk(&mut *file, &mut buf[..head], cancel)?;
         hasher.update(&buf[..head]);
-        if size > LARGE_FILE_THRESHOLD {
+        if size > PARTIAL_LEN {
+            let tail = PARTIAL_LEN as usize;
             check_cancel(cancel)?;
-            Seek::seek(&mut file, SeekFrom::Start(size - PARTIAL_LEN))?;
-            read_exact_chunk(&mut *file, &mut buf, cancel)?;
-            hasher.update(&buf);
+            Seek::seek(&mut file, SeekFrom::Start(size - tail as u64))?;
+            read_exact_chunk(&mut *file, &mut buf[..tail], cancel)?;
+            hasher.update(&buf[..tail]);
         }
         positioned = file;
         stream = &mut positioned;
@@ -447,15 +448,20 @@ fn partial_hash_cancellable(
         sequential = reader.open_read(id)?;
         read_exact_chunk(&mut *sequential, &mut buf[..head], cancel)?;
         hasher.update(&buf[..head]);
-        if size > LARGE_FILE_THRESHOLD {
-            let mut remaining = size - PARTIAL_LEN - head as u64;
+        if size > PARTIAL_LEN {
+            let tail = PARTIAL_LEN as usize;
+            let overlap = (PARTIAL_LEN * 2).saturating_sub(size) as usize;
+            if overlap > 0 {
+                hasher.update(&buf[head - overlap..head]);
+            }
+            let mut remaining = size.saturating_sub(PARTIAL_LEN * 2);
             while remaining > 0 {
                 let length = remaining.min(BUFFER_LEN as u64) as usize;
                 read_exact_chunk(&mut *sequential, &mut buf[..length], cancel)?;
                 remaining -= length as u64;
             }
-            read_exact_chunk(&mut *sequential, &mut buf, cancel)?;
-            hasher.update(&buf);
+            read_exact_chunk(&mut *sequential, &mut buf[..tail - overlap], cancel)?;
+            hasher.update(&buf[..tail - overlap]);
         }
         stream = &mut sequential;
     }
@@ -510,7 +516,7 @@ pub fn full_hash_with_cancellable(
     hash_stream(reader, id, cancel).map(|(hash, _)| hash)
 }
 
-fn hash_stream(
+pub(crate) fn hash_stream(
     reader: &dyn ContentReader,
     id: &SourceId,
     cancel: &CancelFlag,
@@ -688,9 +694,10 @@ mod content_tests {
 
     #[test]
     fn sequential_and_seekable_resources_share_canonical_partials_and_groups() {
-        let reader = TestReader::new(LARGE_FILE_THRESHOLD as usize + 317);
+        let reader = TestReader::new(PARTIAL_LEN as usize * 4 + 317);
         let size = reader.bytes.len() as u64;
         let mut expected = blake3::Hasher::new();
+        expected.update(&size.to_le_bytes());
         expected.update(&reader.bytes[..PARTIAL_LEN as usize]);
         expected.update(&reader.bytes[reader.bytes.len() - PARTIAL_LEN as usize..]);
         let expected = expected.finalize().to_hex().to_string();
@@ -733,6 +740,30 @@ mod content_tests {
         let error = byte_equal_with(&reader, &source(1), &source(2), &cancel).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
         assert_eq!(reader.reads.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn overlapping_tail_is_identical_for_sequential_and_seekable_readers() {
+        for length in [
+            PARTIAL_LEN as usize + 1,
+            PARTIAL_LEN as usize * 2 - 1,
+            PARTIAL_LEN as usize * 2,
+        ] {
+            let reader = TestReader::new(length);
+            let mut expected = blake3::Hasher::new();
+            expected.update(&(length as u64).to_le_bytes());
+            expected.update(&reader.bytes[..PARTIAL_LEN as usize]);
+            expected.update(&reader.bytes[length - PARTIAL_LEN as usize..]);
+            let expected = expected.finalize().to_hex().to_string();
+            assert_eq!(
+                partial_hash_with(&reader, &source(1), length as u64).as_deref(),
+                Some(expected.as_str())
+            );
+            assert_eq!(
+                partial_hash_with(&reader, &source(2), length as u64).as_deref(),
+                Some(expected.as_str())
+            );
+        }
     }
 
     #[test]
@@ -789,15 +820,16 @@ mod content_tests {
     }
 
     #[test]
-    fn desktop_partial_keeps_original_head_and_tail_strategy() {
+    fn desktop_partial_hashes_size_and_first_last_16k_only() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("large.bin");
-        let mut bytes = vec![5; LARGE_FILE_THRESHOLD as usize + 1];
+        let mut bytes = vec![5; PARTIAL_LEN as usize * 4 + 1];
         bytes[0] = 9;
         let last = bytes.len() - 1;
         bytes[last] = 13;
         std::fs::write(&path, &bytes).unwrap();
         let mut expected = blake3::Hasher::new();
+        expected.update(&(bytes.len() as u64).to_le_bytes());
         expected.update(&bytes[..PARTIAL_LEN as usize]);
         expected.update(&bytes[bytes.len() - PARTIAL_LEN as usize..]);
         let original = partial_hash(&path, bytes.len() as u64, 0, None).unwrap();
@@ -821,7 +853,7 @@ mod content_tests {
     fn old_head_only_cache_cannot_split_identical_resources() {
         let dir = tempfile::tempdir().unwrap();
         let conn = cache::open(&dir.path().join("cache.db")).unwrap();
-        let reader = TestReader::new(LARGE_FILE_THRESHOLD as usize + 1);
+        let reader = TestReader::new(PARTIAL_LEN as usize * 4 + 1);
         let files = entries(reader.bytes.len() as u64);
         let old_partial = blake3::hash(&reader.bytes[..PARTIAL_LEN as usize])
             .to_hex()

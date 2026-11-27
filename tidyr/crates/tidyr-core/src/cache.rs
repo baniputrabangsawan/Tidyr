@@ -1,7 +1,7 @@
 //! Hash cache (SQLite): keyed by (source key, size, mtime) so a second scan
 //! is fast and Android sources (content URIs) cache alongside paths.
 //!
-//! Stores full BLAKE3 hashes plus partial (first/last 64 KB) hashes.
+//! Stores full BLAKE3 hashes plus versioned size/head/tail partial hashes.
 //! Desktop databases created before the source-key change keep working: the
 //! `path` column is reused verbatim as the key column, and path keys are
 //! prefixed `path:` only on write, so old rows simply miss and rehash once.
@@ -47,22 +47,22 @@ pub fn open(db_path: &Path) -> Result<Connection> {
 
 /// Look up a cached full hash. Returns None on any miss.
 pub fn get_full(conn: &Connection, key: &str, size: u64, mtime: i64) -> Option<String> {
-    conn.query_row(
-        "SELECT full_hash FROM hashes WHERE path = ?1 AND size = ?2 AND mtime = ?3",
-        params![key, size as i64, mtime],
-        |row| row.get::<_, String>(0),
-    )
-    .ok()
+    conn.prepare_cached("SELECT full_hash FROM hashes WHERE path = ?1 AND size = ?2 AND mtime = ?3")
+        .ok()?
+        .query_row(params![key, size as i64, mtime], |row| {
+            row.get::<_, String>(0)
+        })
+        .ok()
 }
 
 /// Look up a cached partial hash. Returns None on any miss.
 pub fn get_partial(conn: &Connection, key: &str, size: u64, mtime: i64) -> Option<String> {
     let s: String = conn
-        .query_row(
+        .prepare_cached(
             "SELECT partial_hash FROM hashes WHERE path = ?1 AND size = ?2 AND mtime = ?3",
-            params![key, size as i64, mtime],
-            |row| row.get(0),
         )
+        .ok()?
+        .query_row(params![key, size as i64, mtime], |row| row.get(0))
         .ok()?;
     if s.is_empty() {
         None
@@ -80,11 +80,11 @@ pub fn put(
     full_hash: &str,
     partial_hash: &str,
 ) -> Result<()> {
-    conn.execute(
+    conn.prepare_cached(
         "INSERT OR REPLACE INTO hashes (path, size, mtime, full_hash, partial_hash)
          VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![key, size as i64, mtime, full_hash, partial_hash],
-    )?;
+    )?
+    .execute(params![key, size as i64, mtime, full_hash, partial_hash])?;
     Ok(())
 }
 

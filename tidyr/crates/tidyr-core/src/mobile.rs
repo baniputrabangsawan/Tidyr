@@ -93,9 +93,29 @@ pub struct MediaPlan {
     pub actions: Vec<MediaAction>,
     pub rules: CleanupRules,
     pub now_secs: i64,
+    #[serde(default)]
+    pub item_ids: Vec<i64>,
+    #[serde(default)]
+    pub totals: MediaTotals,
+    #[serde(default)]
+    pub after: i64,
+    #[serde(default)]
+    pub next_cursor: Option<i64>,
+    #[serde(default)]
+    pub previous_cursor: Option<i64>,
+    #[serde(default)]
+    pub category: Option<String>,
 }
 
-fn operation_id() -> String {
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MediaTotals {
+    pub items: usize,
+    pub actions: usize,
+    pub selected: usize,
+    pub selected_bytes: u64,
+}
+
+pub(crate) fn operation_id() -> String {
     static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -113,12 +133,7 @@ pub fn build_plan(
     rules: CleanupRules,
     now_secs: i64,
 ) -> Result<MediaPlan> {
-    if !(1..=36_500).contains(&rules.screenshot_days)
-        || !(1..=36_500).contains(&rules.video_days)
-        || !(1..=100_000).contains(&rules.video_megabytes)
-    {
-        return Err(Error::ActionFailed("invalid-cleanup-rules".into()));
-    }
+    validate_rules(&rules)?;
     let identities: HashSet<_> = items.iter().map(|i| &i.source).collect();
     if identities.len() != items.len() {
         return Err(Error::ActionFailed("duplicate-source-identity".into()));
@@ -142,18 +157,24 @@ pub fn build_plan(
         let keeper = *duplicate
             .indices
             .iter()
-            .min_by_key(|&&i| (items[i].favorite != Some(true), items[i].mtime, i))
+            .min_by_key(|&&i| keeper_key(&items[i], i as i64))
             .ok_or(Error::EmptyKeeper)?;
         groups.push(MediaGroup {
-            id: format!("dup-{n}"), indices: duplicate.indices.clone(), keeper,
-            exact: duplicate.indices.iter().all(|&i| items[i].original_verified),
-            reason: if duplicate.indices.iter().any(|&i| !items[i].original_verified) {
-                "Data foto yang dapat dibaca cocok; byte asli belum terverifikasi karena pembatasan metadata Android. Tinjau sebagai saran.".into()
-            } else if items[keeper].favorite == Some(true) {
-                "Dipertahankan karena ditandai favorit di MediaStore.".into()
-            } else {
-                "Dipertahankan sebagai salinan tertua; isi berkas identik.".into()
-            },
+            id: format!("dup-{n}"),
+            indices: duplicate.indices.clone(),
+            keeper,
+            exact: duplicate
+                .indices
+                .iter()
+                .all(|&i| items[i].original_verified),
+            reason: group_reason(
+                duplicate
+                    .indices
+                    .iter()
+                    .all(|&i| items[i].original_verified),
+                items[keeper].favorite == Some(true),
+            )
+            .into(),
         });
     }
     let mut plan = MediaPlan {
@@ -164,6 +185,12 @@ pub fn build_plan(
         actions: Vec::new(),
         rules,
         now_secs,
+        item_ids: Vec::new(),
+        totals: MediaTotals::default(),
+        after: 0,
+        next_cursor: None,
+        previous_cursor: None,
+        category: None,
     };
     plan.rebuild_actions();
     Ok(plan)
@@ -190,72 +217,13 @@ impl MediaPlan {
             if keepers.contains(&index) {
                 continue;
             }
-            let is_old = |days: u32| {
-                item.mtime >= 0
-                    && item.mtime < self.now_secs.saturating_sub(i64::from(days) * 86_400)
-            };
-            let segments: Vec<_> = item
-                .relative_path
-                .split('/')
-                .filter(|s| !s.is_empty())
-                .collect();
-            let whatsapp = is_whatsapp_path(&item.relative_path);
-            let sent = whatsapp
-                && segments.last() == Some(&"Sent")
-                && segments
-                    .iter()
-                    .any(|s| matches!(*s, "WhatsApp Images" | "WhatsApp Video"));
-            let video = item.mime_type.starts_with("video/");
-            let proposal = if self.rules.duplicates
-                && nonkeepers.contains(&index)
-                && unverified.contains(&index)
-            {
-                Some(("saran", "Stream foto yang diizinkan cocok, tetapi byte asli belum terverifikasi. Tidak dipilih otomatis.", false))
-            } else if self.rules.duplicates && nonkeepers.contains(&index) {
-                Some((
-                    "duplikat",
-                    "Salinan identik; satu salinan tetap dipertahankan.",
-                    true,
-                ))
-            } else if self.rules.screenshots
-                && item.mime_type.starts_with("image/")
-                && segments
-                    .iter()
-                    .any(|s| s.eq_ignore_ascii_case("Screenshots"))
-                && is_old(self.rules.screenshot_days)
-            {
-                Some((
-                    "screenshot",
-                    "Screenshot lebih lama dari batas tanggal perubahan yang Anda pilih.",
-                    true,
-                ))
-            } else if self.rules.whatsapp_sent && sent {
-                Some((
-                    "whatsapp",
-                    "Salinan di folder WhatsApp Sent; status penerimaan tidak diketahui.",
-                    true,
-                ))
-            } else if self.rules.old_whatsapp_video
-                && whatsapp
-                && video
-                && item.favorite == Some(false)
-                && is_old(self.rules.video_days)
-            {
-                Some(("saran", "Video WhatsApp lama berdasarkan tanggal perubahan, bukan waktu terakhir dibuka.", false))
-            } else if self.rules.large_videos
-                && video
-                && item.favorite == Some(false)
-                && item.size > u64::from(self.rules.video_megabytes) * 1_000_000
-                && is_old(self.rules.video_days)
-            {
-                Some((
-                    "saran",
-                    "Video besar dan lama berdasarkan aturan Anda; tinjau sebelum memilih.",
-                    false,
-                ))
-            } else {
-                None
-            };
+            let proposal = rule_candidate(
+                item,
+                &self.rules,
+                self.now_secs,
+                nonkeepers.contains(&index),
+                !unverified.contains(&index),
+            );
             if let Some((category, reason, default_enabled)) = proposal {
                 self.actions.push(MediaAction {
                     id: format!("media-{index}"),
@@ -322,6 +290,98 @@ impl MediaPlan {
     }
 }
 
+pub(crate) fn validate_rules(rules: &CleanupRules) -> Result<()> {
+    if !(1..=36_500).contains(&rules.screenshot_days)
+        || !(1..=36_500).contains(&rules.video_days)
+        || !(1..=100_000).contains(&rules.video_megabytes)
+    {
+        return Err(Error::ActionFailed("invalid-cleanup-rules".into()));
+    }
+    Ok(())
+}
+
+pub(crate) fn keeper_key(item: &MediaItem, id: i64) -> (bool, i64, i64) {
+    (item.favorite != Some(true), item.mtime, id)
+}
+
+pub(crate) fn group_reason(exact: bool, favorite: bool) -> &'static str {
+    if !exact {
+        "Data foto yang dapat dibaca cocok; byte asli belum terverifikasi karena pembatasan metadata Android. Tinjau sebagai saran."
+    } else if favorite {
+        "Dipertahankan karena ditandai favorit di MediaStore."
+    } else {
+        "Dipertahankan sebagai salinan tertua; isi berkas identik."
+    }
+}
+
+pub(crate) fn rule_candidate(
+    item: &MediaItem,
+    rules: &CleanupRules,
+    now: i64,
+    duplicate: bool,
+    exact: bool,
+) -> Option<(&'static str, &'static str, bool)> {
+    let old =
+        |days: u32| item.mtime >= 0 && item.mtime < now.saturating_sub(i64::from(days) * 86_400);
+    let whatsapp = is_whatsapp_path(&item.relative_path);
+    let mut segments = item.relative_path.split('/').filter(|s| !s.is_empty());
+    let sent = whatsapp
+        && segments.clone().next_back() == Some("Sent")
+        && segments
+            .clone()
+            .any(|s| matches!(s, "WhatsApp Images" | "WhatsApp Video"));
+    let video = item.mime_type.starts_with("video/");
+    if rules.duplicates && duplicate && !exact {
+        Some(("saran", "Stream foto yang diizinkan cocok, tetapi byte asli belum terverifikasi. Tidak dipilih otomatis.", false))
+    } else if rules.duplicates && duplicate {
+        Some((
+            "duplikat",
+            "Salinan identik; satu salinan tetap dipertahankan.",
+            true,
+        ))
+    } else if rules.screenshots
+        && item.mime_type.starts_with("image/")
+        && segments.any(|s| s.eq_ignore_ascii_case("Screenshots"))
+        && old(rules.screenshot_days)
+    {
+        Some((
+            "screenshot",
+            "Screenshot lebih lama dari batas tanggal perubahan yang Anda pilih.",
+            true,
+        ))
+    } else if rules.whatsapp_sent && sent {
+        Some((
+            "whatsapp",
+            "Salinan di folder WhatsApp Sent; status penerimaan tidak diketahui.",
+            true,
+        ))
+    } else if rules.old_whatsapp_video
+        && whatsapp
+        && video
+        && item.favorite == Some(false)
+        && old(rules.video_days)
+    {
+        Some((
+            "saran",
+            "Video WhatsApp lama berdasarkan tanggal perubahan, bukan waktu terakhir dibuka.",
+            false,
+        ))
+    } else if rules.large_videos
+        && video
+        && item.favorite == Some(false)
+        && item.size > u64::from(rules.video_megabytes) * 1_000_000
+        && old(rules.video_days)
+    {
+        Some((
+            "saran",
+            "Video besar dan lama berdasarkan aturan Anda; tinjau sebelum memilih.",
+            false,
+        ))
+    } else {
+        None
+    }
+}
+
 /// A query observation, not a claim inferred from a dialog result.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaState {
@@ -349,6 +409,17 @@ pub struct Operation {
     pub started_at: i64,
     pub state: String,
     pub items: Vec<OperationItem>,
+    pub total_items: usize,
+    pub trashed_items: usize,
+    pub next_cursor: Option<i64>,
+    pub previous_cursor: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OperationPage {
+    pub items: Vec<Operation>,
+    pub next_cursor: Option<String>,
+    pub previous_cursor: Option<String>,
 }
 
 pub fn initialize_operations(conn: &Connection) -> Result<()> {
@@ -359,7 +430,8 @@ pub fn initialize_operations(conn: &Connection) -> Result<()> {
     ); CREATE TABLE IF NOT EXISTS mobile_items (
         id INTEGER PRIMARY KEY, operation_id TEXT NOT NULL REFERENCES mobile_operations(id),
         snapshot TEXT NOT NULL, state TEXT NOT NULL, expires_at INTEGER
-    ); CREATE INDEX IF NOT EXISTS mobile_items_operation ON mobile_items(operation_id);",
+    ); CREATE INDEX IF NOT EXISTS mobile_items_operation ON mobile_items(operation_id);
+    CREATE INDEX IF NOT EXISTS mobile_items_uri ON mobile_items(operation_id,json_extract(snapshot,'$.source.uri'));",
     )?;
     Ok(())
 }
@@ -396,65 +468,112 @@ pub fn prepare_operation(conn: &mut Connection, plan: &MediaPlan, revision: u64)
     Ok(id)
 }
 
-pub fn list_operations(conn: &Connection) -> Result<Vec<Operation>> {
-    let mut stmt = conn.prepare(
-        "SELECT id,started_at,state FROM mobile_operations ORDER BY started_at DESC,id DESC",
-    )?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)))?;
-    let mut operations = Vec::new();
-    for row in rows {
-        let (id, started_at, state) = row?;
-        let mut entries = conn.prepare("SELECT id,snapshot,state,expires_at FROM mobile_items WHERE operation_id=?1 ORDER BY id")?;
-        let mut items = Vec::new();
-        let entries = entries.query_map([&id], |r| {
-            Ok((r.get(0)?, r.get::<_, String>(1)?, r.get(2)?, r.get(3)?))
-        })?;
-        for entry in entries {
-            let (entry_id, snapshot, entry_state, expires_at) = entry?;
-            items.push(OperationItem {
-                id: entry_id,
-                item: serde_json::from_str(&snapshot)?,
-                state: entry_state,
-                expires_at,
-            });
-        }
-        operations.push(Operation {
-            id,
-            started_at,
-            state,
-            items,
-        });
+pub fn operations_page(conn: &Connection, after: Option<&str>) -> Result<OperationPage> {
+    let cursor = after
+        .map(str::parse::<i64>)
+        .transpose()
+        .map_err(|_| Error::ActionFailed("invalid-history-cursor".into()))?
+        .unwrap_or(i64::MAX);
+    let rows: Vec<(i64, String)> = conn
+        .prepare(
+            "SELECT rowid,id FROM mobile_operations WHERE rowid<?1 ORDER BY rowid DESC LIMIT 17",
+        )?
+        .query_map([cursor], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let next_cursor = (rows.len() > 16).then(|| rows[15].0.to_string());
+    let previous_cursor =
+        if after.is_some() {
+            conn.query_row(
+            "SELECT rowid FROM mobile_operations WHERE rowid>?1 ORDER BY rowid LIMIT 1 OFFSET 15",
+            [cursor], |r| r.get::<_,i64>(0),
+        ).optional()?.map(|id| id.to_string())
+        } else {
+            None
+        };
+    let mut items = Vec::with_capacity(16);
+    for (_, id) in rows.into_iter().take(16) {
+        items.push(operation_page(conn, &id, 0, 8)?);
     }
-    Ok(operations)
+    Ok(OperationPage {
+        items,
+        next_cursor,
+        previous_cursor,
+    })
 }
 
 pub fn get_operation(conn: &Connection, id: &str) -> Result<Operation> {
+    operation_page(conn, id, 0, crate::catalog::PAGE_SIZE)
+}
+
+pub fn operation_page(conn: &Connection, id: &str, after: i64, limit: usize) -> Result<Operation> {
+    let limit = limit.clamp(1, crate::catalog::PAGE_SIZE);
     let (started_at, state) = conn.query_row(
         "SELECT started_at,state FROM mobile_operations WHERE id=?1",
         [id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let mut stmt = conn.prepare(
-        "SELECT id,snapshot,state,expires_at FROM mobile_items WHERE operation_id=?1 ORDER BY id",
+    let (total_items, trashed_items) = conn.query_row(
+        "SELECT count(*),count(CASE WHEN state='trashed' THEN 1 END) FROM mobile_items WHERE operation_id=?1",
+        [id], |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let rows = stmt.query_map([id], |r| {
-        Ok((r.get(0)?, r.get::<_, String>(1)?, r.get(2)?, r.get(3)?))
-    })?;
-    let mut items = Vec::new();
-    for row in rows {
-        let (entry_id, snapshot, entry_state, expires_at) = row?;
-        items.push(OperationItem {
-            id: entry_id,
-            item: serde_json::from_str(&snapshot)?,
-            state: entry_state,
-            expires_at,
-        });
-    }
+    let crate::catalog::Page {
+        items,
+        next: next_cursor,
+    } = operation_rows(conn, id, after, limit)?;
+    let previous_cursor = if after > 0 {
+        Some(conn.query_row(
+            "SELECT id FROM mobile_items WHERE operation_id=?1 AND id<=?2 ORDER BY id DESC LIMIT 1 OFFSET ?3",
+            params![id,after,limit as i64], |r|r.get(0),
+        ).optional()?.unwrap_or(0))
+    } else {
+        None
+    };
     Ok(Operation {
-        id: id.to_string(),
+        id: id.into(),
         started_at,
         state,
         items,
+        total_items,
+        trashed_items,
+        next_cursor,
+        previous_cursor,
+    })
+}
+
+/// Internal processing pages omit whole-operation aggregates so streaming
+/// reconciliation stays linear rather than recounting the journal per batch.
+pub fn operation_rows(
+    conn: &Connection,
+    id: &str,
+    after: i64,
+    limit: usize,
+) -> Result<crate::catalog::Page<OperationItem>> {
+    let limit = limit.clamp(1, crate::catalog::PAGE_SIZE);
+    let mut stmt = conn.prepare(
+        "SELECT id,snapshot,state,expires_at FROM mobile_items WHERE operation_id=?1 AND id>?2 ORDER BY id LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(params![id, after, limit as i64], |r| {
+        Ok((r.get(0)?, r.get::<_, String>(1)?, r.get(2)?, r.get(3)?))
+    })?;
+    let mut items = Vec::with_capacity(limit);
+    for row in rows {
+        let (id, snapshot, state, expires_at) = row?;
+        items.push(OperationItem {
+            id,
+            item: serde_json::from_str(&snapshot)?,
+            state,
+            expires_at,
+        });
+    }
+    let last = items.last().map(|item| item.id).unwrap_or(after);
+    let more: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM mobile_items WHERE operation_id=?1 AND id>?2)",
+        params![id, last],
+        |r| r.get(0),
+    )?;
+    Ok(crate::catalog::Page {
+        items,
+        next: more.then_some(last),
     })
 }
 
@@ -502,22 +621,24 @@ pub fn awaiting_consent(
 }
 
 /// Only provider state determines success. Inaccessible is unknown, not missing.
-pub fn reconcile(
+pub fn reconcile_observations(
     conn: &mut Connection,
     id: &str,
     observations: &[MediaState],
-) -> Result<Operation> {
-    let operation = get_operation(conn, id)?;
-    let observed: HashMap<_, _> = observations.iter().map(|s| (s.uri.as_str(), s)).collect();
+) -> Result<()> {
+    if observations.len() > crate::catalog::PAGE_SIZE {
+        return Err(Error::ActionFailed("oversized-observation-page".into()));
+    }
     let tx = conn.transaction()?;
-    for entry in &operation.items {
-        let SourceId::MediaStore { uri, .. } = &entry.item.source else {
+    for actual in observations {
+        let row: Option<(i64, String)> = tx.query_row(
+            "SELECT id,state FROM mobile_items WHERE operation_id=?1 AND json_extract(snapshot,'$.source.uri')=?2",
+            params![id,actual.uri], |r| Ok((r.get(0)?,r.get(1)?)),
+        ).optional()?;
+        let Some((entry_id, previous)) = row else {
             continue;
         };
-        let Some(actual) = observed.get(uri.as_str()) else {
-            continue;
-        };
-        let state = match (entry.state.as_str(), actual.state.as_str()) {
+        let state = match (previous.as_str(), actual.state.as_str()) {
             ("not_applied", _) => "not_applied",
             ("trash_pending" | "trash_unknown" | "prepared" | "trashed", "trashed") => "trashed",
             ("trash_pending" | "trash_unknown" | "prepared", "active") => "not_applied",
@@ -533,9 +654,20 @@ pub fn reconcile(
         };
         tx.execute(
             "UPDATE mobile_items SET state=?1,expires_at=?2 WHERE id=?3 AND operation_id=?4",
-            params![state, actual.expires_at, entry.id, id],
+            params![state, actual.expires_at, entry_id, id],
         )?;
     }
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn reconcile(
+    conn: &mut Connection,
+    id: &str,
+    observations: &[MediaState],
+) -> Result<Operation> {
+    reconcile_observations(conn, id, observations)?;
+    let tx = conn.transaction()?;
     let pending: i64 = tx.query_row("SELECT COUNT(*) FROM mobile_items WHERE operation_id=?1 AND state IN ('prepared','trash_pending','restore_pending','unknown','trash_unknown','restore_unknown')", [id], |r| r.get(0))?;
     let trashed: i64 = tx.query_row(
         "SELECT COUNT(*) FROM mobile_items WHERE operation_id=?1 AND state='trashed'",
@@ -639,7 +771,7 @@ mod tests {
         let mut p = plan();
         p.items[1].hash = None;
         assert!(prepare_operation(&mut conn, &p, p.revision).is_err());
-        assert!(list_operations(&conn).unwrap().is_empty());
+        assert!(operations_page(&conn, None).unwrap().items.is_empty());
         p.items[1].hash = Some("a".repeat(64));
         assert!(prepare_operation(&mut conn, &p, p.revision + 1).is_err());
         let id = prepare_operation(&mut conn, &p, p.revision).unwrap();

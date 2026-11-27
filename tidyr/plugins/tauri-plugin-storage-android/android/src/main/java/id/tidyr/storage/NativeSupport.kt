@@ -54,7 +54,7 @@ internal fun page(items: JSONArray, next: Int?, access: JSObject): JSObject = js
 )
 
 /** Activity-owned, bounded workers. No descriptor is detached before its response is delivered. */
-internal class StorageWork(private val settled: (Invoke) -> Unit) {
+internal class StorageWork(profile: DeviceProfile, private val settled: (Invoke) -> Unit) {
     private data class Pending(val invoke: Invoke, val signal: CancellationSignal)
 
     private val lock = Any()
@@ -62,7 +62,8 @@ internal class StorageWork(private val settled: (Invoke) -> Unit) {
     private val pending = mutableMapOf<Long, Pending>()
     private val handler = Handler(Looper.getMainLooper())
     private val executor = ThreadPoolExecutor(
-        2, 2, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue<Runnable>(16),
+        profile.storageThreads, profile.storageThreads, 0L, TimeUnit.MILLISECONDS,
+        ArrayBlockingQueue<Runnable>(profile.storageThreads * 2),
         { task -> Thread(task, "tidyr-storage").apply { isDaemon = true } },
     )
 

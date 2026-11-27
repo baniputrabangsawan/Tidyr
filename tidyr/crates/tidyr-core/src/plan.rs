@@ -204,21 +204,8 @@ impl Plan {
                 continue;
             }
             n += 1;
-            self.actions.push(PlanAction {
-                id: format!("{group_id}-q{n}"),
-                action: Action::Quarantine {
-                    path: f.path.clone(),
-                    reason: format!("Duplikat dari {}", g.files[keeper].path.display()),
-                },
-                category: Category::Duplikat,
-                reason: format!(
-                    "File kembar; yang dipertahankan: {}",
-                    g.files[keeper].path.display()
-                ),
-                bytes_affected: f.size,
-                enabled: true,
-                group_id: Some(group_id.to_string()),
-            });
+            self.actions
+                .push(duplicate_action(group_id, n, f, &g.files[keeper]));
         }
         self.refresh_summary_counts();
         Ok(())
@@ -294,21 +281,8 @@ pub fn build_plan(
                 continue;
             }
             n += 1;
-            plan.actions.push(PlanAction {
-                id: format!("{gid}-q{n}"),
-                action: Action::Quarantine {
-                    path: f.path.clone(),
-                    reason: format!("Duplikat dari {}", g.files[keeper].path.display()),
-                },
-                category: Category::Duplikat,
-                reason: format!(
-                    "File kembar; yang dipertahankan: {}",
-                    g.files[keeper].path.display()
-                ),
-                bytes_affected: f.size,
-                enabled: true,
-                group_id: Some(gid.clone()),
-            });
+            plan.actions
+                .push(duplicate_action(&gid, n, f, &g.files[keeper]));
         }
     }
     keeper::validate_keepers(groups, &keepers)?;
@@ -328,43 +302,10 @@ pub fn build_plan(
         if quarantined.contains(&f.path) {
             continue;
         }
-        let Some(dest_dir) = rules::destination_for(f, mode, rules, now_secs) else {
-            continue;
-        };
-        if rules::already_organized(f, root, &dest_dir) {
-            continue;
+        if let Some(action) = organization_action(root, f, mode, rules, now_secs, move_n + 1) {
+            move_n += 1;
+            plan.actions.push(action);
         }
-        let file_name = match f.path.file_name().and_then(|n| n.to_str()) {
-            Some(n) => n.to_string(),
-            None => continue,
-        };
-        let to = root.join(&dest_dir).join(&file_name);
-        if to == f.path {
-            continue;
-        }
-        move_n += 1;
-        let is_installer = crate::classify::is_installer(&f.path);
-        let category = if is_installer && dest_dir == Path::new("Installer lama") {
-            Category::Installer
-        } else {
-            Category::Rapikan
-        };
-        plan.actions.push(PlanAction {
-            id: format!("move-{move_n}"),
-            action: Action::Move {
-                from: f.path.clone(),
-                to,
-            },
-            category,
-            reason: if category == Category::Installer {
-                "Installer lama, diarsipkan (tidak dihapus)".to_string()
-            } else {
-                format!("Dirapikan ke folder {}", dest_dir.display())
-            },
-            bytes_affected: f.size,
-            enabled: true,
-            group_id: None,
-        });
     }
 
     // Empty dirs: any dir under root left without files after enabled moves.
@@ -471,6 +412,68 @@ pub fn build_plan(
         enabled_actions: plan.actions.len(),
     };
     Ok(plan)
+}
+
+/// Shared policy used by both the in-memory test helper and paged catalog.
+pub(crate) fn duplicate_action(
+    group_id: &str,
+    ordinal: usize,
+    file: &FileEntry,
+    keeper: &FileEntry,
+) -> PlanAction {
+    PlanAction {
+        id: format!("{group_id}-q{ordinal}"),
+        action: Action::Quarantine {
+            path: file.path.clone(),
+            reason: format!("Duplikat dari {}", keeper.path.display()),
+        },
+        category: Category::Duplikat,
+        reason: format!("File kembar; yang dipertahankan: {}", keeper.path.display()),
+        bytes_affected: file.size,
+        enabled: true,
+        group_id: Some(group_id.to_string()),
+    }
+}
+
+pub(crate) fn organization_action(
+    root: &Path,
+    file: &FileEntry,
+    mode: OrganizeMode,
+    config: &RulesConfig,
+    now: i64,
+    ordinal: usize,
+) -> Option<PlanAction> {
+    let dest_dir = rules::destination_for(file, mode, config, now)?;
+    if rules::already_organized(file, root, &dest_dir) {
+        return None;
+    }
+    let name = file.path.file_name()?.to_str()?;
+    let to = root.join(&dest_dir).join(name);
+    if to == file.path {
+        return None;
+    }
+    let category =
+        if crate::classify::is_installer(&file.path) && dest_dir == Path::new("Installer lama") {
+            Category::Installer
+        } else {
+            Category::Rapikan
+        };
+    Some(PlanAction {
+        id: format!("move-{ordinal}"),
+        action: Action::Move {
+            from: file.path.clone(),
+            to,
+        },
+        category,
+        reason: if category == Category::Installer {
+            "Installer lama, diarsipkan (tidak dihapus)".to_string()
+        } else {
+            format!("Dirapikan ke folder {}", dest_dir.display())
+        },
+        bytes_affected: file.size,
+        enabled: true,
+        group_id: None,
+    })
 }
 
 /// Before/after preview tree: maps each directory to (before_count, after_count).

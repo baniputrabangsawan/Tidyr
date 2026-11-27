@@ -12,14 +12,38 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tidyr_core::backend::FsBackend;
-use tidyr_core::scan::{self, scan_folder, CancelFlag, ScanProgress};
-use tidyr_core::{apply, cache, dedupe, detect, journal, keeper, plan, quarantine, rules, safety};
+use tidyr_core::scan::{CancelFlag, ScanProgress};
+use tidyr_core::{apply, catalog, detect, journal, keeper, plan, quarantine, rules, safety};
 
 /// Shared handles for cooperative cancellation of background tasks.
 #[derive(Default)]
 pub struct TaskState {
     pub scan_cancel: Mutex<Option<CancelFlag>>,
     pub apply_cancel: Mutex<Option<CancelFlag>>,
+    busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct TaskLease(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl TaskLease {
+    fn acquire(state: &TaskState) -> Result<Self, String> {
+        state
+            .busy
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .map_err(|_| "task-busy".to_string())?;
+        Ok(Self(state.busy.clone()))
+    }
+}
+
+impl Drop for TaskLease {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Resolve the app data dir via Tauri's path API (mockable in tests).
@@ -29,15 +53,15 @@ fn app_data_dir(app: &AppHandle) -> Result<PathBuf, String> {
         .map_err(|e| format!("Tidak bisa membuka folder data aplikasi: {e}"))
 }
 
-/// ScanOutcome returned by `scan_folder_cmd` (the plan is cached server-side
-/// in a temp file and re-loaded by id for apply; the full plan also goes to
-/// the frontend for the Rencana screen).
+/// Scan response contains the complete summary and the first bounded action
+/// page. Remaining actions and duplicate members are loaded by cursor.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanOutcome {
     pub plan: plan::Plan,
     pub unreadable_count: usize,
     pub symlink_count: usize,
     pub empty_count: usize,
+    pub next: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,6 +147,7 @@ async fn scan_folder_cmd(
     path: String,
     mode: String,
 ) -> Result<ScanOutcome, String> {
+    let _lease = TaskLease::acquire(&state)?;
     let dir = app_data_dir(&app)?;
     let root = safety::check_scan_root(std::path::Path::new(&path), &dir)
         .map_err(|_| "Folder ini dilindungi sistem dan tidak bisa dirapikan.".to_string())?;
@@ -152,73 +177,88 @@ async fn scan_folder_cmd(
     };
     let app_for_events = app.clone();
     let settings_path = dir.join("settings.json");
-    let excluded: Vec<PathBuf> = FsBackend::read_to_string(&settings_path)
+    let mut excluded: Vec<PathBuf> = FsBackend::read_to_string(&settings_path)
         .ok()
         .and_then(|d| serde_json::from_str::<Settings>(&d).ok())
         .map(|s| s.excluded_folders.into_iter().map(PathBuf::from).collect())
         .unwrap_or_default();
+    excluded.push(dir.clone());
     let handle = tokio::task::spawn_blocking(move || {
-        let scanned = scan_folder(&root, &excluded, &progress, &cancel);
-        let _ = app_for_events.emit(
-            "tidyr://scan-progress",
-            ProgressPayload {
-                files: scanned.files.len() as u64,
-                bytes: scanned.files.iter().map(|f| f.size).sum(),
-                phase: "memindai".to_string(),
-            },
-        );
-        let cache_conn = cache::open(&dir.join("cache.db")).map_err(|e| e.to_string())?;
-        let _ = app_for_events.emit(
-            "tidyr://scan-progress",
-            ProgressPayload {
-                files: scanned.files.len() as u64,
-                bytes: 0,
-                phase: "mencari-duplikat".to_string(),
-            },
-        );
+        let profile = FsBackend.device_profile();
+        let policy = profile.resource_policy();
+        policy.ensure_scan_admitted().map_err(|e| e.to_string())?;
+        let mut store =
+            catalog::PlanStore::open(&dir.join("cache.db")).map_err(|e| e.to_string())?;
+        store.set_resource_policy(policy);
+        let source = tidyr_core::source::SourceId::from(root.clone());
+        let counts = store
+            .scan(
+                &FsBackend,
+                tidyr_core::backend::ListingRoot::Directory(&source),
+                &excluded,
+                &progress,
+                &cancel,
+            )
+            .map_err(|e| {
+                if cancel.is_cancelled() {
+                    SCAN_CANCELLED.into()
+                } else {
+                    e.to_string()
+                }
+            })?;
         let app_for_hash = app_for_events.clone();
-        let groups = dedupe::find_duplicates_with_progress(
-            &scanned.files,
-            Some(&cache_conn),
-            &cancel,
-            &move |done: u64, total: u64| {
+        store
+            .dedupe(&FsBackend, &cancel, &move |done, total| {
                 let _ = app_for_hash.emit(
                     "tidyr://hash-progress",
                     ProgressPayload {
                         files: done,
                         bytes: total,
-                        phase: "mencari-duplikat".to_string(),
+                        phase: "mencari-duplikat".into(),
                     },
                 );
-            },
-        );
-        // A cancelled run must not build (or persist) a plan from partial data:
-        // the user asked to stop, and a half-scanned plan would look complete.
-        if cancel.is_cancelled() {
-            return Err(SCAN_CANCELLED.to_string());
-        }
-        let now = quarantine::now_secs();
-        let built = plan::build_plan(
-            &scanned.root,
-            &scanned.files,
-            &scanned.empty_files,
-            &scanned.dirs,
-            &groups,
-            organize_mode,
-            &rules::RulesConfig::default(),
-            &keeper::KeeperConfig::default(),
-            now,
-        )
-        .map_err(|e| e.to_string())?;
+            })
+            .map_err(|e| {
+                if cancel.is_cancelled() {
+                    SCAN_CANCELLED.into()
+                } else {
+                    e.to_string()
+                }
+            })?;
+        store
+            .build_plan(
+                &root,
+                organize_mode,
+                &rules::RulesConfig::default(),
+                &keeper::KeeperConfig::default(),
+                quarantine::now_secs(),
+                &cancel,
+            )
+            .map_err(|e| {
+                if cancel.is_cancelled() {
+                    SCAN_CANCELLED.into()
+                } else {
+                    e.to_string()
+                }
+            })?;
+        let page = store
+            .page(0, catalog::PAGE_SIZE)
+            .map_err(|e| e.to_string())?;
         let outcome = ScanOutcome {
-            plan: built,
-            unreadable_count: scanned.unreadable.len(),
-            symlink_count: scanned.symlinks.len(),
-            empty_count: scanned.empty_files.len(),
+            plan: page.plan,
+            next: page.next,
+            unreadable_count: counts.unreadable,
+            symlink_count: counts.symlinks,
+            empty_count: counts.empty,
         };
         FsBackend::write(
             dir.join("last-plan.json"),
-            serde_json::to_string(&outcome.plan).map_err(|e| e.to_string())?,
+            serde_json::to_string(
+                &store
+                    .manifest(&dir.join("cache.db"))
+                    .map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
         Ok::<_, String>(outcome)
@@ -255,48 +295,50 @@ async fn cancel_apply(state: State<'_, TaskState>) -> Result<(), String> {
 #[tauri::command]
 async fn set_action_enabled(
     app: AppHandle,
+    state: State<'_, TaskState>,
     id: String,
     enabled: bool,
 ) -> Result<plan::PlanSummary, String> {
-    let dir = app_data_dir(&app)?;
-    let mut stored: plan::Plan = read_plan(&dir)?;
-    stored.set_enabled(&id, enabled);
-    write_plan(&dir, &stored)?;
-    Ok(stored.summary)
+    let _lease = TaskLease::acquire(&state)?;
+    read_store(&app_data_dir(&app)?)?
+        .set_enabled(&id, enabled)
+        .map_err(|e| e.to_string())
 }
 
 /// Toggle all actions of a category (None = all categories).
 #[tauri::command]
 async fn set_all_enabled(
     app: AppHandle,
+    state: State<'_, TaskState>,
     category: Option<plan::Category>,
     enabled: bool,
 ) -> Result<plan::PlanSummary, String> {
-    let dir = app_data_dir(&app)?;
-    let mut stored: plan::Plan = read_plan(&dir)?;
-    stored.set_all_enabled(category, enabled);
-    write_plan(&dir, &stored)?;
-    Ok(stored.summary)
+    let _lease = TaskLease::acquire(&state)?;
+    read_store(&app_data_dir(&app)?)?
+        .set_all_enabled(category, enabled)
+        .map_err(|e| e.to_string())
 }
 
 /// Change the keeper of a duplicate group.
 #[tauri::command]
-async fn set_keeper(app: AppHandle, group_id: String, keeper: usize) -> Result<plan::Plan, String> {
-    let dir = app_data_dir(&app)?;
-    let mut stored: plan::Plan = read_plan(&dir)?;
-    stored
+async fn set_keeper(
+    app: AppHandle,
+    state: State<'_, TaskState>,
+    group_id: String,
+    keeper: i64,
+) -> Result<plan::PlanSummary, String> {
+    let _lease = TaskLease::acquire(&state)?;
+    read_store(&app_data_dir(&app)?)?
         .set_keeper(&group_id, keeper)
-        .map_err(|_| "Grup duplikat tidak valid.".to_string())?;
-    write_plan(&dir, &stored)?;
-    Ok(stored)
+        .map_err(|e| e.to_string())
 }
 
 /// Whether the current plan needs the big-batch confirmation dialog.
 #[tauri::command]
 async fn plan_needs_confirmation(app: AppHandle) -> Result<bool, String> {
-    let dir = app_data_dir(&app)?;
-    let stored: plan::Plan = read_plan(&dir)?;
-    Ok(plan::needs_confirmation(&stored))
+    read_store(&app_data_dir(&app)?)?
+        .needs_confirmation()
+        .map_err(|e| e.to_string())
 }
 
 /// Before/after preview for the current plan, recomputed from the last scan.
@@ -305,21 +347,14 @@ async fn plan_needs_confirmation(app: AppHandle) -> Result<bool, String> {
 /// reflected) and the fingerprint map from the scan, which is all
 /// `preview_tree` needs: it counts files per directory and simulates actions.
 #[tauri::command]
-async fn preview_tree_cmd(app: AppHandle) -> Result<plan::PreviewTree, String> {
-    let dir = app_data_dir(&app)?;
-    let stored: plan::Plan = read_plan(&dir)?;
-    let files: Vec<scan::FileEntry> = stored
-        .fingerprints
-        .iter()
-        .map(|(path, snapshot)| scan::FileEntry {
-            path: path.clone(),
-            size: snapshot.size,
-            mtime: snapshot.mtime,
-            is_readonly: false,
-            file_id: None,
-        })
-        .collect();
-    Ok(plan::preview_tree(&stored.root, &files, &stored))
+async fn preview_tree_cmd(
+    app: AppHandle,
+    after: Option<i64>,
+    limit: Option<usize>,
+) -> Result<catalog::PreviewPage, String> {
+    read_store(&app_data_dir(&app)?)?
+        .preview_page(after.unwrap_or(0), limit.unwrap_or(catalog::PAGE_SIZE))
+        .map_err(|e| e.to_string())
 }
 
 /// Apply the persisted plan in a background task with progress events.
@@ -329,8 +364,9 @@ async fn apply_plan_cmd(
     state: State<'_, TaskState>,
     confirmed_large_batch: bool,
 ) -> Result<apply::ApplyResult, String> {
+    let _lease = TaskLease::acquire(&state)?;
     let dir = app_data_dir(&app)?;
-    let stored: plan::Plan = read_plan(&dir)?;
+    let stored = read_store(&dir)?;
     let cancel = CancelFlag::new();
     *state
         .apply_cancel
@@ -361,16 +397,15 @@ async fn apply_plan_cmd(
             ..Default::default()
         };
         let res =
-            apply::apply_plan(&stored, &ctx, &progress, &cancel).map_err(|e| e.to_string())?;
+            apply::apply_store(&stored, &ctx, &progress, &cancel).map_err(|e| e.to_string())?;
         Ok::<_, String>(res)
     });
-    let res = handle
-        .await
-        .map_err(|e| format!("Penerapan gagal: {e}"))??;
+    let res = handle.await.map_err(|e| format!("Penerapan gagal: {e}"));
     *state
         .apply_cancel
         .lock()
         .map_err(|_| "state-race".to_string())? = None;
+    let res = res??;
     let _ = app.emit("tidyr://apply-done", &res.session_id);
     Ok(res)
 }
@@ -387,23 +422,15 @@ async fn list_sessions(app: AppHandle) -> Result<Vec<journal::SessionInfo>, Stri
 #[tauri::command]
 async fn undo_session_cmd(
     app: AppHandle,
+    state: State<'_, TaskState>,
     session_id: String,
-) -> Result<Vec<apply::ActionOutcome>, String> {
+) -> Result<apply::UndoResult, String> {
+    let _lease = TaskLease::acquire(&state)?;
     let dir = app_data_dir(&app)?;
     let conn = journal::open(&dir.join("journal.db")).map_err(|e| e.to_string())?;
     let q = quarantine::Quarantine::open(&dir).map_err(|e| e.to_string())?;
-    // Distinguish "no such session" from a storage failure so the UI can say
-    // something true. Per-file restore problems are reported inside the
-    // returned outcomes, not as an error.
-    let entries = match journal::session_entries(&conn, &session_id) {
-        Ok(e) => e,
-        Err(_) => return Err("Sesi tidak ditemukan.".to_string()),
-    };
-    if entries.iter().all(|e| !e.done) {
-        return Err("Sesi ini tidak memiliki aksi yang bisa diurungkan.".to_string());
-    }
-    apply::undo_session(&conn, &q, &session_id)
-        .map_err(|_| "Gagal mengurungkan sesi ini.".to_string())
+    let store = read_store(&dir)?;
+    apply::undo_session_store(&conn, &q, &session_id, &store).map_err(|e| e.to_string())
 }
 
 /// Sessions interrupted by a crash/kill (offer rollback-or-finish on startup).
@@ -445,18 +472,96 @@ async fn purge_quarantine(
         .map_err(|e| e.to_string())
 }
 
-fn read_plan(dir: &std::path::Path) -> Result<plan::Plan, String> {
-    let data = FsBackend::read_to_string(dir.join("last-plan.json"))
-        .map_err(|_| "Rencana tidak ditemukan. Jalankan Analisis dulu.".to_string())?;
-    serde_json::from_str(&data).map_err(|_| "Rencana rusak.".to_string())
+fn read_store(dir: &std::path::Path) -> Result<catalog::PlanStore, String> {
+    catalog::PlanStore::open(&dir.join("cache.db")).map_err(|e| e.to_string())
 }
 
-fn write_plan(dir: &std::path::Path, stored: &plan::Plan) -> Result<(), String> {
-    FsBackend::write(
-        dir.join("last-plan.json"),
-        serde_json::to_string(stored).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())
+#[tauri::command]
+async fn plan_page(
+    app: AppHandle,
+    after: Option<i64>,
+    limit: Option<usize>,
+    category: Option<plan::Category>,
+) -> Result<catalog::PlanPage, String> {
+    read_store(&app_data_dir(&app)?)?
+        .page_filtered(
+            after.unwrap_or(0),
+            limit.unwrap_or(catalog::PAGE_SIZE),
+            category,
+        )
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn duplicate_groups_page(
+    app: AppHandle,
+    after: Option<i64>,
+    limit: Option<usize>,
+) -> Result<catalog::Page<catalog::GroupHeader>, String> {
+    read_store(&app_data_dir(&app)?)?
+        .groups_page(after.unwrap_or(0), limit.unwrap_or(catalog::PAGE_SIZE))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn duplicate_members_page(
+    app: AppHandle,
+    group_id: String,
+    after: Option<i64>,
+    limit: Option<usize>,
+) -> Result<catalog::Page<catalog::CatalogMember>, String> {
+    read_store(&app_data_dir(&app)?)?
+        .members_page(
+            &group_id,
+            after.unwrap_or(0),
+            limit.unwrap_or(catalog::PAGE_SIZE),
+        )
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_group_enabled(
+    app: AppHandle,
+    state: State<'_, TaskState>,
+    group_id: String,
+    enabled: bool,
+) -> Result<plan::PlanSummary, String> {
+    let _lease = TaskLease::acquire(&state)?;
+    read_store(&app_data_dir(&app)?)?
+        .set_group_enabled(&group_id, enabled)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn apply_outcomes_page(
+    app: AppHandle,
+    session_id: String,
+    after: Option<i64>,
+    limit: Option<usize>,
+) -> Result<catalog::Page<apply::ActionOutcome>, String> {
+    read_store(&app_data_dir(&app)?)?
+        .outcomes_page(
+            &session_id,
+            after.unwrap_or(0),
+            limit.unwrap_or(catalog::PAGE_SIZE),
+        )
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn undo_outcomes_page(
+    app: AppHandle,
+    session_id: String,
+    after: Option<i64>,
+    limit: Option<usize>,
+) -> Result<catalog::Page<apply::ActionOutcome>, String> {
+    read_store(&app_data_dir(&app)?)?
+        .undo_outcomes_page(
+            &session_id,
+            after.unwrap_or(0),
+            limit.unwrap_or(catalog::PAGE_SIZE),
+        )
+        .map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -577,6 +682,12 @@ pub fn run() {
             set_action_enabled,
             set_all_enabled,
             set_keeper,
+            plan_page,
+            duplicate_groups_page,
+            duplicate_members_page,
+            set_group_enabled,
+            apply_outcomes_page,
+            undo_outcomes_page,
             plan_needs_confirmation,
             preview_tree_cmd,
             apply_plan_cmd,

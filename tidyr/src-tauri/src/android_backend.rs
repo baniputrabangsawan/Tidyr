@@ -154,6 +154,10 @@ impl SafBackend {
             .map_err(|error| io::Error::other(error.to_string()))
     }
 
+    pub(crate) fn device_profile(&self) -> io::Result<tidyr_core::device::DeviceProfile> {
+        self.call("deviceProfile", json!({}))
+    }
+
     pub(crate) fn access(&self, request: bool) -> io::Result<Access> {
         self.call(
             if request {

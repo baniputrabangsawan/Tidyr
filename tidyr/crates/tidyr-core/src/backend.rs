@@ -11,10 +11,11 @@ use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::device::{DeviceProfile, MAX_BUFFER_BYTES, MIN_BUFFER_BYTES};
 use crate::scan::{CancelFlag, FileEntry};
 use crate::source::{ContentReader, SourceId};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EntryKind {
     File,
     Directory,
@@ -24,7 +25,7 @@ pub enum EntryKind {
 
 /// Reuses the existing scan metadata. For URI sources `file.path` is display
 /// context only; all access must use `source`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BackendEntry {
     pub source: SourceId,
     pub file: FileEntry,
@@ -166,18 +167,62 @@ pub trait FileBackend: ContentReader {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FsBackend;
 
+impl FsBackend {
+    /// Best-effort current desktop facts. Linux reads at most 4 KiB of meminfo
+    /// through this backend. Other desktop platforms have no available-memory
+    /// API in the existing dependencies: zero denotes unknown and deliberately
+    /// selects conservative limits rather than inventing observed hardware.
+    pub fn device_profile(&self) -> DeviceProfile {
+        #[cfg(target_os = "linux")]
+        let available_ram_bytes = self
+            .open_read(&SourceId::Path {
+                path: PathBuf::from("/proc/meminfo"),
+            })
+            .ok()
+            .and_then(|mut reader| crate::device::linux_available_ram(reader.as_mut()))
+            .unwrap_or(0);
+        #[cfg(not(target_os = "linux"))]
+        let available_ram_bytes = 0;
+        DeviceProfile {
+            available_ram_bytes,
+            low_ram: available_ram_bytes <= 2 * 1024 * 1024 * 1024,
+            cores: std::thread::available_parallelism().map_or(1, |cores| cores.get()),
+            battery_percent: None,
+            charging: false,
+            mobile: false,
+        }
+    }
+}
+
 /// Copy and hash a stream without buffering the resource in memory.
 pub fn copy_stream(
     reader: &mut dyn Read,
     writer: &mut dyn Write,
     cancel: &CancelFlag,
 ) -> io::Result<(u64, String)> {
-    let mut buffer = [0; 64 * 1024];
+    let mut buffer = [0; MIN_BUFFER_BYTES];
+    copy_stream_with_buffer(reader, writer, cancel, &mut buffer)
+}
+
+/// Reuse a policy-sized caller-owned buffer across streams without another
+/// allocation. Bounds also limit cancellation latency between read chunks.
+pub fn copy_stream_with_buffer(
+    reader: &mut dyn Read,
+    writer: &mut dyn Write,
+    cancel: &CancelFlag,
+    buffer: &mut [u8],
+) -> io::Result<(u64, String)> {
+    if !(MIN_BUFFER_BYTES..=MAX_BUFFER_BYTES).contains(&buffer.len()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "stream buffer must contain 64 KiB to 1 MiB",
+        ));
+    }
     let mut hasher = blake3::Hasher::new();
     let mut total = 0u64;
     loop {
         check_cancel(cancel)?;
-        let count = match reader.read(&mut buffer) {
+        let count = match reader.read(buffer) {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             result => result?,
         };

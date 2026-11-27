@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, Context};
 
 use tidyr_core::backend::FsBackend;
-use tidyr_core::scan::{scan_folder, CancelFlag, ScanProgress};
-use tidyr_core::{apply, cache, dedupe, journal, keeper, plan, quarantine, rules, safety};
+use tidyr_core::scan::{CancelFlag, ScanProgress};
+use tidyr_core::{apply, catalog, journal, keeper, plan, quarantine, rules, safety};
 
 fn app_data_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("TIDYR_APP_DATA") {
@@ -98,35 +98,42 @@ fn cmd_scan(args: &[String]) -> anyhow::Result<()> {
 
     let progress = ScanProgress::default();
     let cancel = CancelFlag::new();
-    let scanned = scan_folder(&root, &[], &progress, &cancel);
-
-    let cache_conn = cache::open(&app_data.join("cache.db")).context("membuka cache")?;
-    let groups = dedupe::find_duplicates(&scanned.files, Some(&cache_conn));
-    let now = chrono_now();
-    let plan = plan::build_plan(
+    let policy = FsBackend.device_profile().resource_policy();
+    policy.ensure_scan_admitted()?;
+    let catalog_path = app_data.join("cache.db");
+    let mut store = catalog::PlanStore::open(&catalog_path).context("membuka cache")?;
+    store.set_resource_policy(policy);
+    let source = tidyr_core::source::SourceId::from(root.clone());
+    let scanned = store.scan(
+        &FsBackend,
+        tidyr_core::backend::ListingRoot::Directory(&source),
+        std::slice::from_ref(&app_data),
+        &progress,
+        &cancel,
+    )?;
+    store.dedupe(&FsBackend, &cancel, &|_, _| {})?;
+    store.build_plan(
         &root,
-        &scanned.files,
-        &scanned.empty_files,
-        &scanned.dirs,
-        &groups,
         mode,
         &rules::RulesConfig::default(),
         &keeper::KeeperConfig::default(),
-        now,
+        chrono_now(),
+        &cancel,
     )?;
-    // Save the plan next to the app data for `tidyr apply`.
+    let summary = store.summary()?;
     let plan_path = app_data.join("last-plan.json");
-    FsBackend::write(&plan_path, serde_json::to_string_pretty(&plan)?)?;
+    FsBackend::write(
+        &plan_path,
+        serde_json::to_string_pretty(&store.manifest(&catalog_path)?)?,
+    )?;
     if json_out {
-        println!("{}", serde_json::to_string(&plan.summary)?);
+        println!("{}", serde_json::to_string(&summary)?);
     } else {
-        println!("{}", plan.summary.sentence_id());
+        println!("{}", summary.sentence_id());
         println!("Rencana disimpan di {}", plan_path.display());
         println!(
             "Tidak bisa dibaca: {}, symlink: {}, file kosong: {}",
-            scanned.unreadable.len(),
-            scanned.symlinks.len(),
-            scanned.empty_files.len()
+            scanned.unreadable, scanned.symlinks, scanned.empty
         );
     }
     Ok(())
@@ -142,9 +149,32 @@ fn cmd_apply(args: &[String]) -> anyhow::Result<()> {
         }
     }
     let data = FsBackend::read_to_string(plan_path)?;
-    let plan: plan::Plan = serde_json::from_str(&data)?;
     let app_data = app_data_dir();
-    safety::check_scan_root(&plan.root, &app_data).map_err(|e| anyhow!("folder ditolak: {e}"))?;
+    let value: serde_json::Value = serde_json::from_str(&data)?;
+    let store;
+    let legacy;
+    let reviewed = if value.get("catalog_path").is_some() {
+        let manifest: catalog::PlanManifest = serde_json::from_value(value)?;
+        store = Some(catalog::PlanStore::open(&manifest.catalog_path)?);
+        store
+            .as_ref()
+            .ok_or_else(|| anyhow!("catalog unavailable"))?
+            .validate_manifest(&manifest)?;
+        legacy = None;
+        store
+            .as_ref()
+            .ok_or_else(|| anyhow!("catalog unavailable"))?
+            .root()?
+    } else {
+        legacy = Some(serde_json::from_value::<plan::Plan>(value)?);
+        store = None;
+        legacy
+            .as_ref()
+            .ok_or_else(|| anyhow!("plan unavailable"))?
+            .root
+            .clone()
+    };
+    safety::check_scan_root(&reviewed, &app_data).map_err(|e| anyhow!("folder ditolak: {e}"))?;
     let journal_conn = journal::open(&app_data.join("journal.db"))?;
     let q = quarantine::Quarantine::open(&app_data)?;
     let ctx = apply::ApplyContext {
@@ -153,12 +183,21 @@ fn cmd_apply(args: &[String]) -> anyhow::Result<()> {
         app_data_dir: &app_data,
         large_batch_approved: confirmed_large_batch,
     };
-    let res = apply::apply_plan(
-        &plan,
-        &ctx,
-        &apply::ApplyProgress::default(),
-        &CancelFlag::new(),
-    )?;
+    let res = if let Some(store) = &store {
+        apply::apply_store(
+            store,
+            &ctx,
+            &apply::ApplyProgress::default(),
+            &CancelFlag::new(),
+        )?
+    } else {
+        apply::apply_plan(
+            legacy.as_ref().ok_or_else(|| anyhow!("plan unavailable"))?,
+            &ctx,
+            &apply::ApplyProgress::default(),
+            &CancelFlag::new(),
+        )?
+    };
     println!(
         "Selesai: {} dipindah, {} dikarantina (sesi {})",
         res.files_moved, res.files_quarantined, res.session_id
@@ -166,6 +205,18 @@ fn cmd_apply(args: &[String]) -> anyhow::Result<()> {
     for o in &res.outcomes {
         if o.status != apply::ActionStatus::Done {
             println!("- {} ({}): {}", o.path, o.note, o.action_id);
+        }
+    }
+    if let Some(store) = &store {
+        let mut next = res.outcome_next;
+        while let Some(after) = next {
+            let page = store.outcomes_page(&res.session_id, after, catalog::PAGE_SIZE)?;
+            for o in page.items {
+                if o.status != apply::ActionStatus::Done {
+                    println!("- {} ({}): {}", o.path, o.note, o.action_id);
+                }
+            }
+            next = page.next;
         }
     }
     Ok(())
@@ -176,20 +227,31 @@ fn cmd_undo(args: &[String]) -> anyhow::Result<()> {
     let app_data = app_data_dir();
     let journal_conn = journal::open(&app_data.join("journal.db"))?;
     let q = quarantine::Quarantine::open(&app_data)?;
-    let outcomes = apply::undo_session(&journal_conn, &q, session)?;
-    // Count restorations, not attempts: a failed entry used to be reported as
-    // "dipulihkan" too, which is the opposite of what happened.
-    let restored = outcomes
-        .iter()
-        .filter(|o| o.status == apply::ActionStatus::Done)
-        .count();
-    let failed: Vec<_> = outcomes
-        .iter()
-        .filter(|o| o.status != apply::ActionStatus::Done)
-        .collect();
-    println!("Urungkan sesi {session}: {restored} aksi dipulihkan");
-    for o in failed {
-        println!("- {} : {}", o.path, o.note);
+    let store = catalog::PlanStore::open(&app_data.join("cache.db"))?;
+    let outcome = apply::undo_session_store(&journal_conn, &q, session, &store)?;
+    let total: usize = journal_conn.query_row(
+        "SELECT count(*) FROM entries WHERE session_id=?1",
+        [session],
+        |r| r.get(0),
+    )?;
+    println!(
+        "Urungkan sesi {session}: {} aksi dipulihkan",
+        total.saturating_sub(outcome.failed_count)
+    );
+    for o in outcome.outcomes {
+        if o.status != apply::ActionStatus::Done {
+            println!("- {} : {}", o.path, o.note);
+        }
+    }
+    let mut next = outcome.next;
+    while let Some(after) = next {
+        let page = store.undo_outcomes_page(session, after, catalog::PAGE_SIZE)?;
+        for o in page.items {
+            if o.status != apply::ActionStatus::Done {
+                println!("- {} : {}", o.path, o.note);
+            }
+        }
+        next = page.next;
     }
     Ok(())
 }

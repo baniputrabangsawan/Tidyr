@@ -1,22 +1,100 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { api, formatBytes } from "../api";
-  import type { Category, PlanDupGroup, PreviewTree } from "../api";
+  import type { CatalogMember, Category, PlanDupGroup, PreviewTree } from "../api";
   import { id } from "../i18n/id";
   import { screen, plan, largeBatchApproved } from "../store";
 
   let tab: Category | "semua" = "semua";
   let confirming = false;
   let error = "";
+  let paging = false;
+  let actionAfter = 0;
+  let actionPrevious: number[] = [];
+  let groupAfter = 0;
+  let groupNext: number | null = null;
+  let groupPrevious: number[] = [];
+
+  async function memberWindow(g: PlanDupGroup, after: number, previous: number[]): Promise<PlanDupGroup> {
+    const page = await api.duplicateMembersPage(g.id, after);
+    const keeper = g.keeper_member!;
+    const members: CatalogMember[] = page.items.some((m) => m.id === keeper.id)
+      ? page.items : [...page.items, keeper];
+    return { ...g, files: members.map((m) => m.file), member_ids: members.map((m) => m.id),
+      keeper: members.findIndex((m) => m.id === keeper.id), member_next: page.next,
+      member_after: after, member_previous: previous };
+  }
+
+  async function refreshPages() {
+    if (!$plan?.catalog) return;
+    paging = true;
+    try {
+      const [actions, groups] = await Promise.all([
+        api.planPage(actionAfter, tab === "semua" ? null : tab),
+        api.duplicateGroupsPage(groupAfter),
+      ]);
+      const cards = await Promise.all(groups.items.map((g) => memberWindow({
+        id: g.id, hash: g.hash, files: [], keeper: 0, keeper_member: g.keeper_member,
+        reason: g.reason, reclaimable_bytes: g.reclaimable_bytes,
+        member_count: g.count, enabled: g.enabled,
+      }, 0, [])));
+      plan.set({ ...actions.plan, catalog: true, action_next: actions.next, dup_groups: cards });
+      groupNext = groups.next;
+      actionsScrollTop = 0;
+      groupsScrollTop = 0;
+    } catch (e) { error = String(e); }
+    finally { paging = false; }
+  }
+
+  async function actionPage(next: boolean) {
+    if (next) {
+      if ($plan?.action_next == null) return;
+      actionPrevious = [...actionPrevious, actionAfter];
+      actionAfter = $plan.action_next;
+    } else { actionAfter = actionPrevious.at(-1) ?? 0; actionPrevious = actionPrevious.slice(0, -1); }
+    await refreshPages();
+  }
+
+  async function groupPage(next: boolean) {
+    if (next) {
+      if (groupNext == null) return;
+      groupPrevious = [...groupPrevious, groupAfter];
+      groupAfter = groupNext;
+    } else { groupAfter = groupPrevious.at(-1) ?? 0; groupPrevious = groupPrevious.slice(0, -1); }
+    await refreshPages();
+  }
+
+  async function memberPage(g: PlanDupGroup, next: boolean) {
+    paging = true;
+    try {
+      const previous = g.member_previous ?? [];
+      const after = next ? g.member_next! : previous.at(-1) ?? 0;
+      const updated = await memberWindow(g, after, next
+        ? [...previous, g.member_after ?? 0] : previous.slice(0, -1));
+      plan.update((p) => p ? { ...p, dup_groups: p.dup_groups.map((v) => v.id === g.id ? updated : v) } : p);
+    } catch (e) { error = String(e); }
+    finally { paging = false; }
+  }
 
   // Before/after preview. Recomputed after every toggle so the numbers always
   // match what "Terapkan" would actually do.
   let preview: PreviewTree | null = null;
   let previewRows: Array<{ dir: string; before: number; after: number; changed: boolean }> = [];
+  let previewAfter = 0;
+  let previewPrevious: number[] = [];
+
+  async function previewPage(next: boolean) {
+    if (next) {
+      if (preview?.next == null) return;
+      previewPrevious = [...previewPrevious, previewAfter];
+      previewAfter = preview.next;
+    } else { previewAfter = previewPrevious.at(-1) ?? 0; previewPrevious = previewPrevious.slice(0, -1); }
+    await refreshPreview();
+  }
 
   async function refreshPreview() {
     try {
-      const tree = await api.previewTree();
+      const tree = await api.previewTree(previewAfter);
       preview = tree;
       // Show changed directories first, then unchanged context, deepest path
       // last so parents read before children.
@@ -37,7 +115,7 @@
     }
   }
 
-  onMount(refreshPreview);
+  onMount(async () => { await refreshPages(); await refreshPreview(); });
 
   /** Show the last two path segments: full paths are too long for one row. */
   function shortDir(dir: string): string {
@@ -158,12 +236,20 @@
 
   function isGroupEnabled(groupId: string): boolean {
     if (!$plan) return false;
+    if ($plan.dup_groups.find((g) => g.id === groupId)?.enabled !== undefined) {
+      return $plan.dup_groups.find((g) => g.id === groupId)!.enabled!;
+    }
     const groupActions = $plan.actions.filter((a) => a.group_id === groupId);
     return groupActions.length > 0 && groupActions.every((a) => a.enabled);
   }
 
   async function toggleGroup(groupId: string, enabled: boolean) {
     if (!$plan) return;
+    if ($plan.catalog) {
+      try { await api.setGroupEnabled(groupId, enabled); await refreshPages(); await refreshPreview(); }
+      catch (e) { error = String(e); }
+      return;
+    }
     const groupActions = $plan.actions.filter((a) => a.group_id === groupId);
     for (const a of groupActions) {
       await toggle(a.id, enabled);
@@ -181,6 +267,7 @@
         );
         return { ...p, actions };
       });
+      await refreshPages();
       await refreshPreview();
     } catch (e) {
       error = String(e);
@@ -200,6 +287,7 @@
         );
         return { ...p, actions, summary };
       });
+      await refreshPages();
       await refreshPreview();
     } catch (e) {
       error = String(e);
@@ -208,8 +296,11 @@
 
   async function chooseKeeper(groupId: string, idx: number) {
     try {
-      const updated = await api.setKeeper(groupId, idx);
-      plan.set(updated);
+      const group = $plan?.dup_groups.find((g) => g.id === groupId);
+      const summary = await api.setKeeper(groupId, group?.member_ids?.[idx] ?? idx);
+      plan.update((p) => p ? { ...p, summary,
+        dup_groups: p.dup_groups.map((g) => g.id === groupId ? { ...g, keeper: idx } : g) } : p);
+      await refreshPages();
       await refreshPreview();
     } catch (e) {
       error = String(e);
@@ -279,17 +370,30 @@
           +{previewRows.length - PREVIEW_MAX_ROWS} {id.plan.previewMore}
         </p>
       {/if}
+      {#if preview?.next != null || previewPrevious.length > 0}
+        <div class="row" aria-label={id.plan.previewTitle}>
+          <button class="ghost" disabled={previewPrevious.length === 0} on:click={() => previewPage(false)}>{id.plan.previousPage}</button>
+          <button class="ghost" disabled={preview?.next == null} on:click={() => previewPage(true)}>{id.plan.nextPage}</button>
+          <span class="muted">{previewRows.length} / {preview?.total_dirs}</span>
+        </div>
+      {/if}
     </div>
   {/if}
 
   {#if dupGroups.length > 0 && (tab === "semua" || tab === "duplikat")}
     <div class="card">
       <div class="row" style="justify-content: space-between; align-items: center; margin-bottom: 8px;">
-        <h2>{id.plan.tabs.duplikat} ({dupGroups.length})</h2>
+        <h2>{id.plan.tabs.duplikat} ({$plan.summary.duplicate_groups})</h2>
         <span class="muted">
           {id.plan.showing} {renderedGroups.length} {id.plan.of} {dupGroups.length} {id.plan.groupsTotal}
         </span>
       </div>
+      {#if $plan.catalog}
+        <div class="row" aria-label={id.plan.groupPages}>
+          <button class="ghost" disabled={paging || groupPrevious.length === 0} on:click={() => groupPage(false)}>{id.plan.previousPage}</button>
+          <button class="ghost" disabled={paging || groupNext === null} on:click={() => groupPage(true)}>{id.plan.nextPage}</button>
+        </div>
+      {/if}
 
       <div
         class="virtual-groups-viewport"
@@ -333,10 +437,16 @@
                   {/if}
                 </div>
               {/each}
-              {#if g.files.length > MAX_ROWS_PER_GROUP}
+              {#if (g.member_count ?? g.files.length) > MAX_ROWS_PER_GROUP}
                 <p class="muted" style="margin: 2px 0 0; font-size: 0.84rem;">
-                  +{g.files.length - MAX_ROWS_PER_GROUP} {id.plan.moreFiles}
+                  +{(g.member_count ?? g.files.length) - g.files.length} {id.plan.moreFiles}
                 </p>
+              {/if}
+              {#if g.member_ids}
+                <div class="row" aria-label={id.plan.memberPages}>
+                  <button class="ghost" disabled={paging || !g.member_previous?.length} on:click={() => memberPage(g, false)}>{id.plan.previousPage}</button>
+                  <button class="ghost" disabled={paging || g.member_next == null} on:click={() => memberPage(g, true)}>{id.plan.nextPage}</button>
+                </div>
               {/if}
             </div>
           </div>
@@ -351,9 +461,13 @@
     {#each tabDefs as t}
       <button
         aria-current={tab === t.id ? "page" : undefined}
-        on:click={() => {
+        disabled={paging}
+        on:click={async () => {
           tab = t.id;
           actionsScrollTop = 0;
+          actionAfter = 0;
+          actionPrevious = [];
+          await refreshPages();
         }}
       >
         {t.label}
@@ -373,6 +487,12 @@
         </span>
       {/if}
     </div>
+    {#if $plan.catalog}
+      <div class="row" aria-label={id.plan.actionPages}>
+        <button class="ghost" disabled={paging || actionPrevious.length === 0} on:click={() => actionPage(false)}>{id.plan.previousPage}</button>
+        <button class="ghost" disabled={paging || $plan.action_next == null} on:click={() => actionPage(true)}>{id.plan.nextPage}</button>
+      </div>
+    {/if}
 
     {#if visibleActions.length === 0}
       <p class="muted">{id.plan.empty}</p>

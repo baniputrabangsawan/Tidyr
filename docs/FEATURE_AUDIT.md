@@ -259,3 +259,63 @@ Optional detectors remain disabled by default. This does not authorize cloud,
 telemetry, broad storage access, or new application network calls. Package
 downloads, if needed, remain a separate tooling/network decision.
 
+The user subsequently approved build/test package downloads from crates.io,
+npm, Google Maven/Maven Central, and the RustSec advisory database. This is
+tooling-only permission, not permission for new application network behavior.
+
+
+### Dependency security gate result
+
+The newly installed `cargo audit --deny warnings` and
+`cargo deny --locked check advisories --hide-inclusion-graph` both fail on the
+current locked dependency graph. These are real failures, not waived warnings.
+The audit reports 15 vulnerability entries affecting `cookie 0.18.2`,
+`libsqlite3-sys 0.30.1`, `rustls 0.23.45`, `rustls-webpki 0.103.15`,
+`url 2.5.8`, `webpki-root-certs 1.0.9`, and `zip 4.6.1`, plus five
+unmaintained/unsound warnings (`chrono`, `proc-macro-error`, `glib`, `rustix`,
+`tokio`). Advisory presence is not proof of a reachable exploit in Tidyr.
+No unrelated dependency upgrade or advisory suppression was performed.
+The CI advisory gate therefore remains red until the dependency graph is
+remediated; successful compilation must not be reported as security approval.
+
+### Bounded processing foundation checkpoint
+
+Production desktop/CLI, MediaStore, and SAF scans now use the shared
+SQLite-backed catalog with bounded metadata/hash batches, stable cursor review
+pages, persisted reviewed snapshots, and paged mutation/recovery results.
+Partial hashing is size + first/last 16 KiB with a versioned cache format.
+Device limits and scan-only low-battery cancellation do not block recovery.
+Unused core `anyhow`, `tracing`, and `tracing-subscriber` dependencies were
+removed after `cargo udeps` identified them; the repeated focused dependency
+check then reported no unused dependencies.
+
+Executed proof:
+
+- Core/CLI tests: 168 passing across unit, acceptance, backend, catalog,
+  resource, mobile catalog, and SAF catalog targets; one existing ignored
+  benchmark. SAF folder creation was corrected to require a frozen indexed
+  review in the same granted tree.
+- Core/CLI all-target clippy `-D warnings` and format check passed.
+- UI check: zero errors, two inherited tsconfig warnings; four compiled
+  component regressions passed without opening websocket listeners.
+- UI production build and real browser review/keeper rendering passed.
+  Browser preview uses explicitly labeled simulated data, not native storage.
+- Disposable CLI scan → reviewed manifest → apply → undo restored exact
+  original paths and SHA-256 contents.
+- Android arm64 debug and release APK builds passed. Measured release artifact:
+  **8,416,753 bytes**, +137,728 bytes from the earlier 8,279,025-byte checkpoint;
+  the explicit 12 MiB arm64-only gate passed. This artifact was measured before
+  the subsequent unused-core-dependency removal; no size delta is claimed for
+  that manifest-only cleanup.
+- Criterion 110-file warm catalog scan/dedupe/plan interval:
+  **19.313–22.130 ms** (estimate 20.932 ms), measured on this host. This is
+  neither a 50k-file result nor a physical low-end-device guarantee.
+- `cargo-bloat` CLI release attribution ran; LTO/stripping left 43% of `.text`
+  unattributed, so per-crate estimates are not exact Android size deltas.
+- Release-size gate regressions: three passed. CI YAML parsed successfully.
+
+Native runtime limit: the updated APK installed and launched, but the emulator
+again exited before the accessibility-tree/screenshot capture completed.
+Current native paging/low-battery UI is therefore compiled and core-tested,
+not claimed to have passed on-device end-to-end verification.
+Feature phases F1–F22 remain separate from this foundation checkpoint.

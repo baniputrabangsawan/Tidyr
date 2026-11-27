@@ -1,9 +1,8 @@
 //! Android shell: ContentResolver bridge, worker lifecycle, and consent coordination.
 //! Cleanup decisions and durable operation records stay in tidyr-core.
 
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::android_backend::{Access, SafBackend};
 use serde::Serialize;
@@ -12,22 +11,30 @@ use tauri::{AppHandle, Emitter, Manager};
 use tidyr_core::backend::{
     FileBackend, ListingRoot, MutationSource, QuarantineReceipt, QuarantineTarget,
 };
-use tidyr_core::dedupe::{self, SourceFile};
-use tidyr_core::mobile::{self, CleanupRules, MediaItem, MediaPlan, MediaState, Operation};
-use tidyr_core::scan::{CancelFlag, FileEntry};
-use tidyr_core::source::SourceId;
+use tidyr_core::catalog::{PlanStore, PAGE_SIZE};
+use tidyr_core::dedupe;
+use tidyr_core::mobile::{
+    self, CleanupRules, MediaItem, MediaPlan, MediaState, Operation, OperationPage,
+};
+use tidyr_core::mobile_catalog::MediaCatalog;
+use tidyr_core::scan::{CancelFlag, ScanProgress};
+use tidyr_core::source::{ContentReader, SourceId};
 
 #[derive(Default)]
 pub struct MobileTasks {
     busy: AtomicBool,
     cancel: Mutex<CancelFlag>,
-    plan: Mutex<Option<MediaPlan>>,
 }
 
-pub(crate) fn hash_pool() -> Result<&'static rayon::ThreadPool, String> {
-    static POOL: std::sync::LazyLock<Result<rayon::ThreadPool, rayon::ThreadPoolBuildError>> =
-        std::sync::LazyLock::new(|| rayon::ThreadPoolBuilder::new().num_threads(2).build());
-    POOL.as_ref().map_err(|e| e.to_string())
+pub(crate) fn scan_policy(app: &AppHandle) -> Result<tidyr_core::device::ResourcePolicy, String> {
+    let profile = SafBackend(app.clone())
+        .device_profile()
+        .map_err(|e| e.to_string())?;
+    let policy = profile.resource_policy();
+    policy
+        .ensure_scan_admitted()
+        .map_err(|_| "scan-low-battery".to_owned())?;
+    Ok(policy)
 }
 
 struct Busy<'a>(&'a AtomicBool);
@@ -81,6 +88,150 @@ pub(crate) fn database(app: &AppHandle) -> Result<rusqlite::Connection, String> 
     Ok(conn)
 }
 
+fn catalog_store(app: &AppHandle) -> Result<PlanStore, String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    PlanStore::open(&dir.join("media-catalog.db")).map_err(|e| e.to_string())
+}
+
+/// Check admission while each hash stream is consumed, not merely between
+/// files. Never emit more than ten progress events per second.
+struct ScanGuard {
+    app: AppHandle,
+    cancel: CancelFlag,
+    last: Mutex<std::time::Instant>,
+    low_battery: AtomicBool,
+}
+
+impl ScanGuard {
+    fn check(&self) -> std::io::Result<()> {
+        if self.cancel.is_cancelled() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "cancelled",
+            ));
+        }
+        let mut last = self
+            .last
+            .lock()
+            .map_err(|_| std::io::Error::other("scan-state-unavailable"))?;
+        if last.elapsed() >= std::time::Duration::from_millis(100) {
+            *last = std::time::Instant::now();
+            if let Err(error) = scan_policy(&self.app) {
+                self.low_battery
+                    .store(error.contains("scan-low-battery"), Ordering::Relaxed);
+                self.cancel.cancel();
+                return Err(std::io::Error::other(error));
+            }
+        }
+        Ok(())
+    }
+
+    fn error(&self, error: impl std::fmt::Display) -> String {
+        if self.low_battery.load(Ordering::Relaxed) {
+            "scan-low-battery".into()
+        } else if self.cancel.is_cancelled() {
+            super::SCAN_CANCELLED.into()
+        } else {
+            error.to_string()
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct GuardedReader(Arc<ScanGuard>);
+
+impl GuardedReader {
+    pub(crate) fn new(app: &AppHandle, cancel: &CancelFlag) -> Self {
+        Self(Arc::new(ScanGuard {
+            app: app.clone(),
+            cancel: cancel.clone(),
+            last: Mutex::new(std::time::Instant::now()),
+            low_battery: AtomicBool::new(false),
+        }))
+    }
+
+    pub(crate) fn check(&self) -> std::io::Result<()> {
+        self.0.check()
+    }
+
+    pub(crate) fn error(&self, error: impl std::fmt::Display) -> String {
+        self.0.error(error)
+    }
+}
+
+struct GuardedStream {
+    stream: Box<dyn std::io::Read + Send>,
+    guard: Arc<ScanGuard>,
+}
+
+impl std::io::Read for GuardedStream {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.guard.check()?;
+        self.stream.read(buffer)
+    }
+}
+
+struct GuardedSeekStream {
+    stream: Box<dyn tidyr_core::source::ReadSeek + Send>,
+    guard: Arc<ScanGuard>,
+}
+
+impl std::io::Read for GuardedSeekStream {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.guard.check()?;
+        self.stream.read(buffer)
+    }
+}
+
+impl std::io::Seek for GuardedSeekStream {
+    fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.guard.check()?;
+        self.stream.seek(position)
+    }
+}
+
+impl ContentReader for GuardedReader {
+    fn open_read(&self, source: &SourceId) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+        self.0.check()?;
+        Ok(Box::new(GuardedStream {
+            stream: SafBackend(self.0.app.clone()).open_read(source)?,
+            guard: self.0.clone(),
+        }))
+    }
+
+    fn open_seekable(
+        &self,
+        source: &SourceId,
+    ) -> std::io::Result<Option<Box<dyn tidyr_core::source::ReadSeek + Send>>> {
+        self.0.check()?;
+        Ok(SafBackend(self.0.app.clone())
+            .open_seekable(source)?
+            .map(|stream| {
+                Box::new(GuardedSeekStream {
+                    stream,
+                    guard: self.0.clone(),
+                }) as Box<dyn tidyr_core::source::ReadSeek + Send>
+            }))
+    }
+}
+
+fn emit_progress(
+    app: &AppHandle,
+    last: &Mutex<std::time::Instant>,
+    phase: &str,
+    done: u64,
+    total: u64,
+) {
+    let Ok(mut last) = last.lock() else { return };
+    if last.elapsed() >= std::time::Duration::from_millis(100) {
+        *last = std::time::Instant::now();
+        let _ = app.emit(
+            "tidyr://mobile-progress",
+            json!({"phase":phase,"done":done,"total":total}),
+        );
+    }
+}
+
 fn inspect<'a>(
     app: &AppHandle,
     items: impl IntoIterator<Item = &'a MediaItem>,
@@ -96,26 +247,47 @@ fn reconcile_operation(
     operation: &Operation,
     cancel: &CancelFlag,
 ) -> Result<Operation, String> {
-    let mut states = inspect(app, operation.items.iter().map(|entry| &entry.item))?;
-    let reader = SafBackend(app.clone());
-    for entry in &operation.items {
-        let SourceId::MediaStore { uri, .. } = &entry.item.source else {
-            continue;
-        };
-        if let Some(state) = states
-            .iter_mut()
-            .find(|s| s.uri == *uri && matches!(s.state.as_str(), "active" | "trashed"))
-        {
-            let hash = dedupe::full_hash_with_cancellable(&reader, &entry.item.source, cancel);
-            if hash.ok().as_ref() != entry.item.hash.as_ref()
-                || state.provider_version != entry.item.provider_version
-                || state.size != Some(entry.item.size)
+    let mut after = 0;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(super::SCAN_CANCELLED.into());
+        }
+        let page = mobile::operation_rows(conn, &operation.id, after, PAGE_SIZE)
+            .map_err(|e| e.to_string())?;
+        if page.items.is_empty() {
+            break;
+        }
+        after = page.items.last().map(|entry| entry.id).unwrap_or(after);
+        let candidates: Vec<_> = page
+            .items
+            .iter()
+            .filter(|entry| !matches!(entry.state.as_str(), "not_applied" | "missing"))
+            .collect();
+        let mut states = inspect(app, candidates.iter().map(|entry| &entry.item))?;
+        let reader = SafBackend(app.clone());
+        for entry in candidates {
+            let SourceId::MediaStore { uri, .. } = &entry.item.source else {
+                continue;
+            };
+            if let Some(state) = states
+                .iter_mut()
+                .find(|s| s.uri == *uri && matches!(s.state.as_str(), "active" | "trashed"))
             {
-                state.state = "inaccessible".into();
+                let hash = dedupe::full_hash_with_cancellable(&reader, &entry.item.source, cancel);
+                if hash.ok().as_ref() != entry.item.hash.as_ref()
+                    || state.provider_version != entry.item.provider_version
+                    || state.size != Some(entry.item.size)
+                {
+                    state.state = "inaccessible".into();
+                }
             }
         }
+        mobile::reconcile_observations(conn, &operation.id, &states).map_err(|e| e.to_string())?;
+        if page.next.is_none() {
+            break;
+        }
     }
-    mobile::reconcile(conn, &operation.id, &states).map_err(|e| e.to_string())
+    mobile::reconcile(conn, &operation.id, &[]).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -134,112 +306,62 @@ pub async fn mobile_scan(
     rules: CleanupRules,
     scope: String,
 ) -> Result<ScanResult, String> {
-    worker(app, move |app, tasks, cancel| {
+    worker(app, move |app, _, cancel| {
         if !matches!(scope.as_str(), "media" | "whatsapp" | "screenshots") {
             return Err("Sumber pindaian tidak valid.".into());
         }
-        // Invalidate the previous approvable plan before scanning new sources.
-        *tasks.plan.lock().map_err(|_| "Gagal mengakses rencana.")? = None;
-        let mut items = Vec::new();
+        let mut store = catalog_store(app)?;
+        store.set_resource_policy(scan_policy(app)?);
+        let catalog = MediaCatalog::new(&store).map_err(|e| e.to_string())?;
+        catalog.invalidate().map_err(|e| e.to_string())?;
+        let guard = GuardedReader::new(app, cancel);
+        let reader = guard.clone();
+        let last = Arc::new(Mutex::new(std::time::Instant::now()));
+        let tick_guard = guard.clone();
+        let tick_app = app.clone();
+        let tick_last = last.clone();
+        let progress = ScanProgress {
+            on_tick: Some(Box::new(move |done, _| {
+                let _ = tick_guard.check();
+                emit_progress(&tick_app, &tick_last, "memindai", done, 0);
+            })),
+            ..Default::default()
+        };
         let backend = SafBackend(app.clone());
-        let mut identities = HashSet::new();
-        for entry in backend
-            .list(ListingRoot::MediaStore, cancel)
-            .map_err(|e| e.to_string())?
-        {
-            let row = entry.map_err(|e| e.to_string())?;
-            let source = row.source;
-            if !identities.insert(source.clone()) {
-                return Err("Galeri berubah selama pindaian. Pindai ulang.".into());
-            }
-            let in_scope = match scope.as_str() {
-                "whatsapp" => mobile::is_whatsapp_path(&row.relative_path),
-                "screenshots" => row
-                    .relative_path
-                    .split('/')
-                    .any(|segment| segment.eq_ignore_ascii_case("Screenshots")),
-                _ => true,
-            };
-            if in_scope && row.file.size > 0 {
-                let display_name = row
-                    .file
-                    .path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .ok_or("Nama media tidak tersedia.")?
-                    .to_owned();
-                items.push(MediaItem {
-                    source,
-                    display_name,
-                    relative_path: row.relative_path,
-                    size: row.file.size,
-                    mtime: row.file.mtime,
-                    original_verified: row.mime_type.starts_with("video/"),
-                    mime_type: row.mime_type,
-                    favorite: row.favorite,
-                    generation: row.generation,
-                    provider_version: row.provider_version,
-                    hash: None,
-                });
-            }
-            let _ = app.emit(
-                "tidyr://mobile-progress",
-                json!({"phase":"memindai","done":items.len(),"total":0}),
-            );
-        }
-        let access = backend.access(false).map_err(|e| e.to_string())?;
-        let sources: Vec<_> = items
-            .iter()
-            .map(|item| SourceFile {
-                source: item.source.clone(),
-                metadata: FileEntry {
-                    path: std::path::PathBuf::from(&item.relative_path).join(&item.display_name),
-                    size: item.size,
-                    mtime: item.mtime,
-                    is_readonly: false,
-                    file_id: None,
+        store
+            .scan_filtered(
+                &backend,
+                ListingRoot::MediaStore,
+                &[],
+                &progress,
+                cancel,
+                &|entry| {
+                    entry.file.size > 0
+                        && match scope.as_str() {
+                            "whatsapp" => mobile::is_whatsapp_path(&entry.relative_path),
+                            "screenshots" => entry
+                                .relative_path
+                                .split('/')
+                                .any(|s| s.eq_ignore_ascii_case("Screenshots")),
+                            _ => true,
+                        }
                 },
+            )
+            .map_err(|e| guard.error(e))?;
+        store
+            .dedupe(&reader, cancel, &|done, total| {
+                let _ = guard.check();
+                emit_progress(app, &last, "mencari-duplikat", done, total);
             })
-            .collect();
-        let reader = backend;
-        let groups = hash_pool()?
-            .install(|| {
-                dedupe::find_source_duplicates(&sources, &reader, None, cancel, &|done, total| {
-                    let _ = app.emit(
-                        "tidyr://mobile-progress",
-                        json!({"phase":"mencari-duplikat","done":done,"total":total}),
-                    );
-                })
-            })
-            .map_err(|e| {
-                if cancel.is_cancelled() {
-                    super::SCAN_CANCELLED.into()
-                } else {
-                    format!("Media tidak bisa dibaca. Pindai ulang: {e}")
-                }
-            })?;
-        for group in &groups {
-            for &index in &group.indices {
-                items[index].hash = Some(group.hash.clone());
-            }
-        }
-        let mut plan =
-            mobile::build_plan(items, &groups, rules, tidyr_core::quarantine::now_secs())
-                .map_err(|e| e.to_string())?;
-        // Nonduplicate rule candidates also need a content snapshot before review.
-        for action in &plan.actions {
-            if cancel.is_cancelled() {
-                return Err(super::SCAN_CANCELLED.into());
-            }
-            let item = &mut plan.items[action.index];
-            if item.hash.is_none() {
-                item.hash = Some(
-                    dedupe::full_hash_with_cancellable(&reader, &item.source, cancel)
-                        .map_err(|e| e.to_string())?,
-                );
-            }
-        }
-        *tasks.plan.lock().map_err(|_| "Gagal menyimpan rencana.")? = Some(plan.clone());
+            .map_err(|e| guard.error(e))?;
+        let id = catalog
+            .build(rules, tidyr_core::quarantine::now_secs(), cancel)
+            .map_err(|e| guard.error(e))?;
+        catalog
+            .hash_candidates(&reader, cancel)
+            .map_err(|e| guard.error(e))?;
+        let plan = catalog.page(&id, 1, 0, None).map_err(|e| e.to_string())?;
+        let access = backend.access(false).map_err(|e| e.to_string())?;
         Ok(ScanResult { plan, access })
     })
     .await
@@ -259,12 +381,50 @@ pub async fn mobile_cancel(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn mobile_select(app: AppHandle, id: String, enabled: bool) -> Result<MediaPlan, String> {
-    worker(app, move |_, tasks, _| {
-        let mut stored = tasks.plan.lock().map_err(|_| "Gagal mengakses rencana.")?;
-        let plan = stored.as_mut().ok_or("Pindai media terlebih dahulu.")?;
-        plan.set_enabled(&id, enabled).map_err(|e| e.to_string())?;
-        Ok(plan.clone())
+pub async fn media_plan_page(
+    app: AppHandle,
+    plan_id: Option<String>,
+    revision: Option<u64>,
+    after: Option<i64>,
+    category: Option<String>,
+) -> Result<Option<MediaPlan>, String> {
+    worker(app, move |app, _, _| {
+        let store = catalog_store(app)?;
+        let catalog = MediaCatalog::new(&store).map_err(|e| e.to_string())?;
+        let descriptor = match (plan_id, revision) {
+            (Some(id), Some(revision)) => Some((id, revision)),
+            (None, None) => catalog.descriptor().map_err(|e| e.to_string())?,
+            _ => return Err("stale-plan".into()),
+        };
+        descriptor
+            .map(|(id, revision)| {
+                catalog.page(&id, revision, after.unwrap_or(0), category.as_deref())
+            })
+            .transpose()
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn mobile_select(
+    app: AppHandle,
+    plan_id: String,
+    revision: u64,
+    id: String,
+    enabled: bool,
+    after: Option<i64>,
+    category: Option<String>,
+) -> Result<MediaPlan, String> {
+    worker(app, move |app, _, _| {
+        let store = catalog_store(app)?;
+        let catalog = MediaCatalog::new(&store).map_err(|e| e.to_string())?;
+        let revision = catalog
+            .select(&plan_id, revision, &id, enabled)
+            .map_err(|e| e.to_string())?;
+        catalog
+            .page(&plan_id, revision, after.unwrap_or(0), category.as_deref())
+            .map_err(|e| e.to_string())
     })
     .await
 }
@@ -272,15 +432,21 @@ pub async fn mobile_select(app: AppHandle, id: String, enabled: bool) -> Result<
 #[tauri::command]
 pub async fn mobile_select_all(
     app: AppHandle,
+    plan_id: String,
+    revision: u64,
     category: String,
     enabled: bool,
+    after: Option<i64>,
 ) -> Result<MediaPlan, String> {
-    worker(app, move |_, tasks, _| {
-        let mut stored = tasks.plan.lock().map_err(|_| "Gagal mengakses rencana.")?;
-        let plan = stored.as_mut().ok_or("Pindai media terlebih dahulu.")?;
-        plan.set_all_enabled(&category, enabled)
+    worker(app, move |app, _, _| {
+        let store = catalog_store(app)?;
+        let catalog = MediaCatalog::new(&store).map_err(|e| e.to_string())?;
+        let revision = catalog
+            .select_all(&plan_id, revision, &category, enabled)
             .map_err(|e| e.to_string())?;
-        Ok(plan.clone())
+        catalog
+            .page(&plan_id, revision, after.unwrap_or(0), Some(&category))
+            .map_err(|e| e.to_string())
     })
     .await
 }
@@ -288,61 +454,66 @@ pub async fn mobile_select_all(
 #[tauri::command]
 pub async fn mobile_keeper(
     app: AppHandle,
+    plan_id: String,
+    revision: u64,
     group_id: String,
-    index: usize,
+    item_id: i64,
+    after: Option<i64>,
+    category: Option<String>,
 ) -> Result<MediaPlan, String> {
-    worker(app, move |app, tasks, cancel| {
-        let mut stored = tasks.plan.lock().map_err(|_| "Gagal mengakses rencana.")?;
-        let plan = stored.as_mut().ok_or("Pindai media terlebih dahulu.")?;
-        plan.set_keeper(&group_id, index)
+    worker(app, move |app, _, _| {
+        let store = catalog_store(app)?;
+        let catalog = MediaCatalog::new(&store).map_err(|e| e.to_string())?;
+        let revision = catalog
+            .keeper(&plan_id, revision, &group_id, item_id)
             .map_err(|e| e.to_string())?;
-        // A former keeper can become a cleanup candidate after this change.
-        let reader = SafBackend(app.clone());
-        for action in &plan.actions {
-            let item = &mut plan.items[action.index];
-            if item.hash.is_none() {
-                item.hash = Some(
-                    dedupe::full_hash_with_cancellable(&reader, &item.source, cancel)
-                        .map_err(|e| e.to_string())?,
-                );
-            }
-        }
-        Ok(plan.clone())
+        catalog
+            .page(&plan_id, revision, after.unwrap_or(0), category.as_deref())
+            .map_err(|e| e.to_string())
     })
     .await
 }
 
-fn revalidate(app: &AppHandle, plan: &MediaPlan, cancel: &CancelFlag) -> Result<(), String> {
-    let selected: HashSet<_> = plan
-        .actions
-        .iter()
-        .filter(|a| a.enabled)
-        .map(|a| a.index)
-        .chain(plan.groups.iter().map(|g| g.keeper))
-        .collect();
-    let items: Vec<_> = selected.iter().map(|&i| plan.items[i].clone()).collect();
-    let states = inspect(app, &items)?;
+fn revalidate(
+    app: &AppHandle,
+    catalog: &MediaCatalog<'_>,
+    cancel: &CancelFlag,
+) -> Result<(), String> {
+    let mut after = 0;
     let reader = SafBackend(app.clone());
-    for item in &items {
-        let SourceId::MediaStore { uri, .. } = &item.source else {
-            return Err("Sumber media tidak valid.".into());
-        };
-        let state = states
-            .iter()
-            .find(|s| s.uri == *uri)
-            .ok_or("Media tidak dapat diperiksa kembali.")?;
-        if state.state != "active"
-            || state.size != Some(item.size)
-            || state.mtime != Some(item.mtime)
-            || item.generation.is_some() && state.generation != item.generation
-            || state.provider_version != item.provider_version
-        {
-            return Err("Media berubah atau izin dicabut. Pindai ulang sebelum menerapkan.".into());
+    loop {
+        if cancel.is_cancelled() {
+            return Err(super::SCAN_CANCELLED.into());
         }
-        let hash = dedupe::full_hash_with_cancellable(&reader, &item.source, cancel)
-            .map_err(|e| e.to_string())?;
-        if item.hash.as_ref() != Some(&hash) {
-            return Err("Isi media berubah sejak dipindai. Pindai ulang.".into());
+        let rows = catalog.rows(after, None, true).map_err(|e| e.to_string())?;
+        if rows.is_empty() {
+            break;
+        }
+        let states = inspect(app, rows.iter().map(|(_, item)| item))?;
+        for (id, item) in rows {
+            after = id;
+            let SourceId::MediaStore { uri, .. } = &item.source else {
+                return Err("Sumber media tidak valid.".into());
+            };
+            let state = states
+                .iter()
+                .find(|s| s.uri == *uri)
+                .ok_or("Media tidak dapat diperiksa kembali.")?;
+            if state.state != "active"
+                || state.size != Some(item.size)
+                || state.mtime != Some(item.mtime)
+                || item.generation.is_some() && state.generation != item.generation
+                || state.provider_version != item.provider_version
+            {
+                return Err(
+                    "Media berubah atau izin dicabut. Pindai ulang sebelum menerapkan.".into(),
+                );
+            }
+            let hash = dedupe::full_hash_with_cancellable(&reader, &item.source, cancel)
+                .map_err(|e| e.to_string())?;
+            if item.hash.as_ref() != Some(&hash) {
+                return Err("Isi media berubah sejak dipindai. Pindai ulang.".into());
+            }
         }
     }
     Ok(())
@@ -355,79 +526,116 @@ pub async fn mobile_apply(
     revision: u64,
     confirmed_large_batch: bool,
 ) -> Result<Operation, String> {
-    worker(app, move |app, tasks, cancel| {
-        let mut plan = tasks
-            .plan
-            .lock()
-            .map_err(|_| "Gagal mengakses rencana.")?
-            .take()
-            .ok_or("Pindai media terlebih dahulu.")?;
-        plan.validate().map_err(|e| e.to_string())?;
-        if plan.id != plan_id || plan.revision != revision {
-            return Err("Rencana telah berubah. Tinjau ulang.".into());
-        }
-        let selected = plan.actions.iter().filter(|action| action.enabled);
-        let (count, bytes) = selected.fold((0usize, 0u64), |(count, bytes), action| {
-            (
-                count + 1,
-                bytes.saturating_add(plan.items[action.index].size),
-            )
-        });
-        if tidyr_core::plan::batch_needs_confirmation(count, bytes) && !confirmed_large_batch {
+    worker(app, move |app, _, cancel| {
+        let store = catalog_store(app)?;
+        let catalog = MediaCatalog::new(&store).map_err(|e| e.to_string())?;
+        catalog
+            .require(&plan_id, revision)
+            .map_err(|e| e.to_string())?;
+        let totals = catalog.totals().map_err(|e| e.to_string())?;
+        if tidyr_core::plan::batch_needs_confirmation(totals.selected, totals.selected_bytes)
+            && !confirmed_large_batch
+        {
             return Err("large-batch-confirmation-required".into());
         }
-        // Every keeper needs the same hash proof as its nonkeeper members.
-        let reader = SafBackend(app.clone());
-        for group in &plan.groups {
-            let item = &mut plan.items[group.keeper];
-            if item.hash.is_none() {
-                item.hash = Some(
-                    dedupe::full_hash_with_cancellable(&reader, &item.source, cancel)
-                        .map_err(|e| e.to_string())?,
-                );
-            }
-        }
-        revalidate(app, &plan, cancel)?;
+        revalidate(app, &catalog, cancel)?;
         let mut conn = database(app)?;
-        let id =
-            mobile::prepare_operation(&mut conn, &plan, revision).map_err(|e| e.to_string())?;
-        let operation = mobile::get_operation(&conn, &id).map_err(|e| e.to_string())?;
-        for batch in operation.items.chunks(2000) {
-            if cancel.is_cancelled() {
-                break;
-            }
-            let ids: Vec<_> = batch.iter().map(|i| i.id).collect();
-            mobile::awaiting_consent(&mut conn, &id, &ids, false).map_err(|e| e.to_string())?;
+        let id = catalog
+            .prepare_operation(&mut conn, &plan_id, revision)
+            .map_err(|e| e.to_string())?;
+        mutate_operation(app, &mut conn, &id, false, cancel)
+    })
+    .await
+}
+
+/// Both directions operate on bounded journal pages; the 2,000 URI Android
+/// limit is an upper bound, never a reason to retain all operation metadata.
+fn mutate_operation(
+    app: &AppHandle,
+    conn: &mut rusqlite::Connection,
+    id: &str,
+    restore: bool,
+    cancel: &CancelFlag,
+) -> Result<Operation, String> {
+    let backend = SafBackend(app.clone());
+    let mut after = 0;
+    loop {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let page = mobile::operation_rows(conn, id, after, PAGE_SIZE).map_err(|e| e.to_string())?;
+        if page.items.is_empty() {
+            break;
+        }
+        after = page.items.last().map(|entry| entry.id).unwrap_or(after);
+        let batch: Vec<_> = page
+            .items
+            .iter()
+            .filter(|entry| entry.state == if restore { "trashed" } else { "prepared" })
+            .collect();
+        if !batch.is_empty() {
+            let ids: Vec<_> = batch.iter().map(|entry| entry.id).collect();
+            mobile::awaiting_consent(conn, id, &ids, restore).map_err(|e| e.to_string())?;
             let sources: Vec<_> = batch
                 .iter()
-                .map(|item| MutationSource {
-                    id: &item.item.source,
+                .map(|entry| MutationSource {
+                    id: &entry.item.source,
                     parent: None,
                 })
                 .collect();
-            let consent = reader.quarantine(&sources, QuarantineTarget::SystemTrash, cancel);
-            if let Ok(QuarantineReceipt::Consent { approved }) = consent {
-                if !approved {
-                    break;
-                }
+            let result = if restore {
+                backend.restore(&sources, QuarantineTarget::SystemTrash, cancel)
             } else {
+                backend.quarantine(&sources, QuarantineTarget::SystemTrash, cancel)
+            };
+            // Dialog result alone never certifies a mutation.
+            let observed = inspect(app, batch.iter().map(|entry| &entry.item));
+            if let Ok(states) = observed {
+                mobile::reconcile_observations(conn, id, &states).map_err(|e| e.to_string())?;
+            }
+            if !matches!(result, Ok(QuarantineReceipt::Consent { approved: true })) {
                 break;
             }
         }
-        reconcile_operation(app, &mut conn, &operation, &CancelFlag::new())
+        if page.next.is_none() {
+            break;
+        }
+    }
+    // Rows never submitted to Android are definitively not applied.
+    conn.execute(
+        "UPDATE mobile_items SET state='not_applied' WHERE operation_id=?1 AND state='prepared'",
+        [id],
+    )
+    .map_err(|e| e.to_string())?;
+    mobile::reconcile(conn, id, &[]).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn mobile_history(
+    app: AppHandle,
+    after: Option<String>,
+) -> Result<OperationPage, String> {
+    worker(app, move |app, _, cancel| {
+        let mut conn = database(app)?;
+        let page = mobile::operations_page(&conn, after.as_deref()).map_err(|e| e.to_string())?;
+        for operation in &page.items {
+            reconcile_operation(app, &mut conn, operation, cancel)?;
+        }
+        mobile::operations_page(&conn, after.as_deref()).map_err(|e| e.to_string())
     })
     .await
 }
 
 #[tauri::command]
-pub async fn mobile_history(app: AppHandle) -> Result<Vec<Operation>, String> {
-    worker(app, |app, _, cancel| {
-        let mut conn = database(app)?;
-        let operations = mobile::list_operations(&conn).map_err(|e| e.to_string())?;
-        for operation in &operations {
-            reconcile_operation(app, &mut conn, operation, cancel)?;
-        }
-        mobile::list_operations(&conn).map_err(|e| e.to_string())
+pub async fn media_operation_page(
+    app: AppHandle,
+    operation_id: String,
+    after: Option<i64>,
+) -> Result<Operation, String> {
+    worker(app, move |app, _, _| {
+        let conn = database(app)?;
+        mobile::operation_page(&conn, &operation_id, after.unwrap_or(0), PAGE_SIZE)
+            .map_err(|e| e.to_string())
     })
     .await
 }
@@ -437,35 +645,8 @@ pub async fn mobile_undo(app: AppHandle, operation_id: String) -> Result<Operati
     worker(app, move |app, _, cancel| {
         let mut conn = database(app)?;
         let operation = mobile::get_operation(&conn, &operation_id).map_err(|e| e.to_string())?;
-        let operation = reconcile_operation(app, &mut conn, &operation, cancel)?;
-        let selected: Vec<_> = operation
-            .items
-            .iter()
-            .filter(|i| i.state == "trashed")
-            .collect();
-        for batch in selected.chunks(2000) {
-            if cancel.is_cancelled() {
-                break;
-            }
-            let ids: Vec<_> = batch.iter().map(|i| i.id).collect();
-            mobile::awaiting_consent(&mut conn, &operation_id, &ids, true)
-                .map_err(|e| e.to_string())?;
-            let sources: Vec<_> = batch
-                .iter()
-                .map(|item| MutationSource {
-                    id: &item.item.source,
-                    parent: None,
-                })
-                .collect();
-            let result =
-                SafBackend(app.clone()).restore(&sources, QuarantineTarget::SystemTrash, cancel);
-            match result {
-                Ok(QuarantineReceipt::Consent { approved: true }) => {}
-                _ => break,
-            }
-        }
-        let operation = mobile::get_operation(&conn, &operation_id).map_err(|e| e.to_string())?;
-        reconcile_operation(app, &mut conn, &operation, &CancelFlag::new())
+        reconcile_operation(app, &mut conn, &operation, cancel)?;
+        mutate_operation(app, &mut conn, &operation_id, true, cancel)
     })
     .await
 }

@@ -19,25 +19,30 @@
   };
   let plan: MediaPlan | null = null;
   let operations: Operation[] = [];
+  let historyAfter: string | null = null;
+  let historyNext: string | null = null;
+  let historyPrevious: string | null = null;
+  let operationAfter: Record<string, number> = {};
   let progress: Progress = { phase: "memindai", done: 0, total: 0 };
   let category: "duplikat" | "screenshot" | "whatsapp" | "saran" = "duplikat";
-  let limit = 40;
   let picked: string[] = [];
   let safTree: string | null = null;
   let safParents: string[] = [];
   let safPlan: SafPlan | null = null;
   let safOps: SafOperation[] = [];
   let safMode = false;
+  let safAfter: number | null = null;
+  let safOpsNext: number | null = null;
   const categories = [
     { key: "duplikat" as const, label: t.duplicateTab },
     { key: "screenshot" as const, label: t.screenshotTab },
     { key: "whatsapp" as const, label: t.whatsappTab },
     { key: "saran" as const, label: t.suggestionTab },
   ];
-  $: selected = plan?.actions.filter((a) => a.enabled) ?? [];
-  $: selectedBytes = selected.reduce((sum, a) => sum + (plan?.items[a.index].size ?? 0), 0);
+  $: selected = plan?.totals.selected ?? 0;
+  $: selectedBytes = plan?.totals.selected_bytes ?? 0;
   $: visible = plan?.actions.filter((a) => a.category === category) ?? [];
-  $: safSelected = safPlan ? safPlan.actions.filter((a) => a.selected).length : 0;
+  $: safSelected = safPlan?.selected_count ?? 0;
   const states = t.operationStates as Record<string, string>;
   const stateLabel = (state: string) => states[state] ?? t.operationStates.unknown;
 
@@ -47,8 +52,13 @@
     async function initialize() {
       try {
         access = await android.permissions();
-        operations = await android.history();
-        safOps = await saf.operations();
+        await loadMediaHistory();
+        plan = await android.savedPlan();
+        if (plan) {
+          category = categories.find((c) => plan?.actions.some((a) => a.category === c.key))?.key ?? "duplikat";
+          plan = await android.page(plan, 0, category);
+        }
+        await loadSafHistory();
         try {
           const saved = localStorage.getItem("tidyr-android-rules");
           if (saved) rules = { ...rules, ...JSON.parse(saved) };
@@ -67,7 +77,8 @@
     catch (e) {
       const message = String(e);
       if (!message.includes(SCAN_CANCELLED)) {
-        error = message.includes("large-batch-confirmation-required") ? id.plan.confirmBody : message;
+        error = message.includes("scan-low-battery") ? t.lowBattery
+          : message.includes("large-batch-confirmation-required") ? id.plan.confirmBody : message;
       }
     }
     finally { busy = false; }
@@ -83,15 +94,15 @@
       plan = result.plan;
       access = result.access;
       category = categories.find((c) => plan?.actions.some((a) => a.category === c.key))?.key ?? "duplikat";
-      limit = 40;
+      plan = await android.page(plan, 0, category);
       view = "plan";
     });
     if (view === "scan") view = "home";
   }
   async function refresh() {
     await work(async () => {
-      operations = await android.history();
-      safOps = await saf.operations();
+      await loadMediaHistory();
+      await loadSafHistory();
       access = await android.permissions();
       view = "history";
     });
@@ -103,10 +114,32 @@
     await work(async () => {
       await android.apply(planId, revision, true);
       plan = null;
-      operations = await android.history();
+      await loadMediaHistory();
       view = "history";
     });
     if (view === "applying") view = "home";
+  }
+  async function loadMediaHistory(after: string | null = null) {
+    const page = await android.history(after);
+    operations = page.items;
+    historyAfter = after;
+    historyNext = page.next_cursor;
+    historyPrevious = page.previous_cursor;
+    operationAfter = {};
+  }
+  async function mediaPage(after: number, nextCategory = category) {
+    if (!plan) return;
+    await work(async () => {
+      plan = await android.page(plan!, after, nextCategory);
+      category = nextCategory;
+    });
+  }
+  async function operationPage(operation: Operation, after: number) {
+    await work(async () => {
+      const page = await android.operationPage(operation.id, after);
+      operations = operations.map((entry) => entry.id === page.id ? page : entry);
+      operationAfter = { ...operationAfter, [operation.id]: after };
+    });
   }
   async function pick(tree: boolean) {
     await work(async () => {
@@ -118,13 +151,26 @@
       }
     });
   }
+  async function loadSafHistory(before: number | null = null) {
+    const page = await saf.operations(before);
+    safOps = page.items;
+    safOpsNext = page.next;
+  }
+  async function safPage(after: number | null) {
+    if (!safPlan) return;
+    await work(async () => {
+      safPlan = await saf.page(safPlan!.id, safPlan!.revision, after);
+      safAfter = after;
+    });
+  }
   async function safScan() {
     if (!safTree) return;
     view = "scan";
     await work(async () => {
       safPlan = await saf.scan(safTree, safParents, safMode);
+      safAfter = null;
       plan = null;
-      safOps = await saf.operations();
+      await loadSafHistory();
       view = "plan";
     });
     if (view === "scan") view = "home";
@@ -132,7 +178,7 @@
   async function safToggle(index: number, selected: boolean) {
     if (!safPlan) return;
     await work(async () => {
-      safPlan = await saf.setSelection(safPlan!.id, safPlan!.revision, index, selected);
+      safPlan = await saf.setSelection(safPlan!.id, safPlan!.revision, index, selected, safAfter);
     });
   }
   async function safApply() {
@@ -141,7 +187,7 @@
     view = "applying";
     await work(async () => {
       await saf.apply(planId, revision, true);
-      safOps = await saf.operations();
+      await loadSafHistory();
       safPlan = null;
       safMode = false;
       view = "history";
@@ -151,13 +197,13 @@
   async function safUndo(operationId: number) {
     await work(async () => {
       await saf.undo(operationId);
-      safOps = await saf.operations();
+      await loadSafHistory();
     });
   }
   async function purgeSaf(operationId: number) {
     await work(async () => {
       await saf.purge(operationId, 30);
-      safOps = await saf.operations();
+      await loadSafHistory();
     });
   }
 </script>
@@ -224,27 +270,30 @@
       </section>
     {:else if view === "plan" && safPlan}
       <section><h1>{t.safPlanTitle}</h1>
-        <p>{safPlan.documents.length} {t.found} · {safSelected} {t.selected}</p>
+        <p>{safPlan.files_found} {t.found} · {safSelected} {t.selected} · {formatBytes(safPlan.selected_bytes)}</p>
         <p class="muted">{t.safJournaled}</p>
         <p class="muted">{t.retention}</p>
       </section>
-      {#each safPlan.actions.slice(0, limit) as action, index (safPlan.id + "-" + index)}
+      {#each safPlan.actions as action (safPlan.id + "-" + action.index)}
         {@const document = safPlan.documents[action.document_index]}
         <section><label class="media-row">
-          <input type="checkbox" checked={action.selected} disabled={busy} on:change={(event) => safToggle(index, event.currentTarget.checked)} />
+          <input type="checkbox" checked={action.selected} disabled={busy} on:change={(event) => safToggle(action.index, event.currentTarget.checked)} />
           <span><strong>{document.display_name}</strong>
             <small>{action.kind === "quarantine" ? t.safQuarantine : t.safOrganizeTo} {action.destination_by_type ?? ""}</small>
             <small>{formatBytes(document.size)}</small></span>
         </label></section>
       {/each}
-      {#if safPlan.actions.length > limit}<button on:click={() => limit += 40}>{t.more}</button>{/if}
+      <div class="buttons">
+        {#if safAfter !== null}<button disabled={busy} on:click={() => safPage(null)}>{t.back}</button>{/if}
+        {#if safPlan.next !== null}<button disabled={busy} on:click={() => safPage(safPlan!.next)}>{t.more}</button>{/if}
+      </div>
       <div class="buttons sticky">
         <button disabled={busy} on:click={() => { safPlan = null; safMode = false; view = "home"; }}>{t.back}</button>
         <button class="primary" disabled={busy || safSelected === 0} on:click={() => view = "confirm"}>{t.confirm} {safSelected}</button>
       </div>
     {:else if view === "confirm" && safPlan}
       <section><h1>{t.confirm}</h1>
-        <p>{safSelected} {t.selected}</p>
+        <p>{safSelected} {t.selected} · {formatBytes(safPlan.selected_bytes)}</p>
         <p>{t.safJournaled}</p><p>{id.plan.confirmBody}</p>
         <div class="buttons">
           <button disabled={busy} on:click={() => view = "plan"}>{t.back}</button>
@@ -252,32 +301,33 @@
         </div>
       </section>
     {:else if view === "plan" && plan}
-      <section><h1>{t.plan}</h1><p>{plan.items.length} {t.found} · {selected.length} {t.selected} · {formatBytes(selectedBytes)}</p><p class="muted">{t.retention}</p><p class="muted">{t.photoProof}</p></section>
+      <section><h1>{t.plan}</h1><p>{plan.totals.items} {t.found} · {selected} {t.selected} · {formatBytes(selectedBytes)}</p><p class="muted">{t.retention}</p><p class="muted">{t.photoProof}</p></section>
       <div class="category-tabs" role="group" aria-label={t.plan}>
-        {#each categories as c}<button aria-pressed={category === c.key} on:click={() => { category = c.key; limit = 40; }}>{c.label}</button>{/each}
+        {#each categories as c}<button disabled={busy} aria-pressed={category === c.key} on:click={() => mediaPage(0, c.key)}>{c.label}</button>{/each}
       </div>
       {#if !plan.actions.length}<section><p>{t.empty}</p></section>{/if}
-      <div class="buttons"><button disabled={busy} on:click={() => work(async () => { plan = await android.selectAll(category, true); })}>{t.selectCategory}</button><button disabled={busy} on:click={() => work(async () => { plan = await android.selectAll(category, false); })}>{t.clearCategory}</button></div>
-      {#if category === "duplikat" || category === "saran"}
-        {#each plan.groups.filter((g) => g.exact === (category === "duplikat")).slice(0, limit) as group (group.id)}
+      <div class="buttons"><button disabled={busy} on:click={() => work(async () => { plan = await android.selectAll(plan!, category, true); })}>{t.selectCategory}</button><button disabled={busy} on:click={() => work(async () => { plan = await android.selectAll(plan!, category, false); })}>{t.clearCategory}</button></div>
+        {#each plan.groups as group (group.id)}
           <section>
             <p>{group.reason}</p>
-            {#each (group.indices.includes(group.keeper) ? [group.keeper, ...group.indices.filter((i) => i !== group.keeper).slice(0, limit - 1)] : []) as index}
+            {#each [group.keeper, ...group.indices.filter((i) => i !== group.keeper)] as index}
               {@const item = plan.items[index]}
               <div class="media-row"><div><strong>{item.display_name}</strong><small>{item.relative_path} · {formatBytes(item.size)}</small></div>
-              {#if index === group.keeper}<span class="kept">{t.keeper}</span>{:else}<button disabled={busy} on:click={() => work(async () => { plan = await android.keeper(group.id, index); })}>{t.keepThis}</button>{/if}</div>
+              {#if index === group.keeper}<span class="kept">{t.keeper}</span>{:else}<button disabled={busy} on:click={() => work(async () => { plan = await android.keeper(plan!, group.id, plan!.item_ids[index]); })}>{t.keepThis}</button>{/if}</div>
             {/each}
           </section>
         {/each}
-      {/if}
-      {#each visible.slice(0, limit) as action (action.id)}
+      {#each visible as action (action.id)}
         {@const item = plan.items[action.index]}
-        <section><label class="media-row"><input type="checkbox" checked={action.enabled} disabled={busy} on:change={(event) => work(async () => { plan = await android.select(action.id, event.currentTarget.checked); })} /><span><strong>{item.display_name}</strong><small>{item.relative_path} · {formatBytes(item.size)}</small><small>{action.reason}</small></span></label></section>
+        <section><label class="media-row"><input type="checkbox" checked={action.enabled} disabled={busy} on:change={(event) => work(async () => { plan = await android.select(plan!, action.id, event.currentTarget.checked); })} /><span><strong>{item.display_name}</strong><small>{item.relative_path} · {formatBytes(item.size)}</small><small>{action.reason}</small></span></label></section>
       {/each}
-      {#if visible.length > limit || plan.groups.some((g) => g.indices.length > limit) || plan.groups.length > limit}<button on:click={() => limit += 40}>{t.more}</button>{/if}
-      <div class="buttons sticky"><button disabled={busy} on:click={() => view = "home"}>{t.newScan}</button><button class="primary" disabled={busy || selected.length === 0} on:click={() => view = "confirm"}>{t.review} {selected.length}</button></div>
+      <div class="buttons">
+        {#if plan.previous_cursor !== null}<button disabled={busy} on:click={() => mediaPage(plan!.previous_cursor!)}>{t.back}</button>{/if}
+        {#if plan.next_cursor !== null}<button disabled={busy} on:click={() => mediaPage(plan!.next_cursor!)}>{t.more}</button>{/if}
+      </div>
+      <div class="buttons sticky"><button disabled={busy} on:click={() => view = "home"}>{t.newScan}</button><button class="primary" disabled={busy || selected === 0} on:click={() => view = "confirm"}>{t.review} {selected}</button></div>
     {:else if view === "confirm" && plan}
-      <section><h1>{t.confirm}</h1><p>{selected.length} {t.selected} · {formatBytes(selectedBytes)}</p><p>{t.consentNote}</p><p>{Math.ceil(selected.length / 2000)} {t.dialogs}</p><p>{t.retention}</p>
+      <section><h1>{t.confirm}</h1><p>{selected} {t.selected} · {formatBytes(selectedBytes)}</p><p>{t.consentNote}</p><p>{Math.ceil(selected / 128)} {t.dialogs}</p><p>{t.retention}</p>
         <div class="buttons"><button disabled={busy} on:click={() => view = "plan"}>{t.back}</button><button class="primary" disabled={busy} on:click={apply}>{t.continue}</button></div>
       </section>
     {:else if view === "history"}
@@ -285,13 +335,19 @@
       {#if !operations.length}<section><p>{t.emptyHistory}</p></section>{/if}
       {#each operations as operation (operation.id)}
         <section><h2>{stateLabel(operation.state)}</h2><p>{new Date(operation.started_at * 1000).toLocaleString("id-ID")}</p>
-          {#each operation.items.slice(0, limit) as entry (entry.id)}
+          {#each operation.items as entry (entry.id)}
             <div class="media-row"><div><strong>{entry.item.display_name}</strong><small>{stateLabel(entry.state)}</small>{#if entry.expires_at}<small>{t.expires}: {new Date(entry.expires_at * 1000).toLocaleDateString("id-ID")}</small>{/if}</div></div>
           {/each}
-          {#if operation.items.length > limit}<button on:click={() => limit += 40}>{t.more}</button>{/if}
-          {#if operation.items.some((entry) => entry.state === "trashed")}<button disabled={busy} on:click={() => work(async () => { await android.undo(operation.id); operations = await android.history(); })}>{t.undo}</button>{/if}
+          <p>{operation.total_items} {t.found}</p>
+          {#if operationAfter[operation.id]}<button disabled={busy} on:click={() => operationPage(operation, operation.previous_cursor ?? 0)}>{t.back}</button>{/if}
+          {#if operation.next_cursor !== null}<button disabled={busy} on:click={() => operationPage(operation, operation.next_cursor!)}>{t.more}</button>{/if}
+          {#if operation.trashed_items > 0}<button disabled={busy} on:click={() => work(async () => { await android.undo(operation.id); await loadMediaHistory(historyAfter); })}>{t.undo}</button>{/if}
         </section>
       {/each}
+      <div class="buttons">
+        {#if historyAfter !== null}<button disabled={busy} on:click={() => work(() => loadMediaHistory(historyPrevious))}>{t.back}</button>{/if}
+        {#if historyNext !== null}<button disabled={busy} on:click={() => work(() => loadMediaHistory(historyNext))}>{t.more}</button>{/if}
+      </div>
       {#if safOps.length}
         <section><h2>{t.safHistory}</h2><p class="muted">{t.safJournaled}</p></section>
         {#each safOps as operation (operation.id)}
@@ -308,6 +364,7 @@
             </div>
           </section>
         {/each}
+        {#if safOpsNext !== null}<button disabled={busy} on:click={() => work(() => loadSafHistory(safOpsNext))}>{t.more}</button>{/if}
       {/if}
     {/if}
   </main>

@@ -28,9 +28,17 @@ import java.util.concurrent.atomic.AtomicReference
 ])
 class StoragePlugin(private val activity: Activity) : Plugin(activity) {
     private val dialog = AtomicReference<Invoke?>(null)
-    private val work = StorageWork { invoke -> dialog.compareAndSet(invoke, null) }
+    private val work = StorageWork(DeviceProfile.capture(activity)) { invoke ->
+        dialog.compareAndSet(invoke, null)
+    }
     private val media = MediaBridge(activity)
     private val documents = SafBridge(activity, media)
+
+    @Command
+    fun deviceProfile(invoke: Invoke) {
+        // Capture each request: battery recovery must not require restarting the activity.
+        work.run(invoke) { NativeResult(DeviceProfile.capture(activity).json()) }
+    }
 
     @Command
     fun permissions(invoke: Invoke) {

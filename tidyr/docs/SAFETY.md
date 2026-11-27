@@ -168,3 +168,16 @@ Tauri shell and the CLI inherit them automatically.
 - `tests/backend_contract.rs` covers real no-overwrite copy, move/restore,
   cancellation without creating an output, symlink identity, URI rejection,
   quarantine-root purge containment, and streaming short reads/writes.
+
+## Bounded catalog review
+
+- Catalog pages use stable row IDs; a displayed index is never a provider or
+  keeper identity. Selection totals and failure counts cover the full plan,
+  not only the current page.
+- `tests/saf_catalog.rs` exercises an off-page retained keeper, stale review
+  revisions, persisted selection, metadata-only suggestions, and uncertain
+  mutation recovery without replay.
+- `tests/device_profile.rs` exercises low-memory/single-core limits, battery
+  admission and recovery, and exact hashes through reusable bounded buffers.
+- Frontend `tests/catalog-view.test.mjs` covers off-page keeper identity and
+  failures that occur beyond the first result page.

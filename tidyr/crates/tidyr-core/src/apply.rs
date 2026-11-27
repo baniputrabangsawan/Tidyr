@@ -95,6 +95,11 @@ pub struct ApplyResult {
     pub files_moved: usize,
     pub files_quarantined: usize,
     pub cancelled: bool,
+    /// Cursor for the persisted result stream; never silently truncate outcomes.
+    #[serde(default)]
+    pub outcome_next: Option<i64>,
+    #[serde(default)]
+    pub not_applied_count: usize,
 }
 
 /// Context needed to execute a plan.
@@ -163,6 +168,7 @@ pub fn apply_plan(
             }
             ActionStatus::Skipped | ActionStatus::Failed => {
                 progress.skipped.fetch_add(1, Ordering::Relaxed);
+                result.not_applied_count += 1;
             }
         }
         progress.emit();
@@ -175,6 +181,92 @@ pub fn apply_plan(
         result.files_moved,
         result.files_quarantined,
     )?;
+    Ok(result)
+}
+
+/// Execute a reviewed catalog in bounded pages using the same inverse-first
+/// executor as the in-memory policy tests. Survivor lookup and moved paths are
+/// persisted, so neither action count nor duplicate bucket size grows memory.
+pub fn apply_store(
+    store: &crate::catalog::PlanStore,
+    ctx: &ApplyContext<'_>,
+    progress: &ApplyProgress,
+    cancel: &crate::scan::CancelFlag,
+) -> Result<ApplyResult> {
+    if store.needs_confirmation()? && !ctx.large_batch_approved {
+        return Err(Error::ActionFailed(
+            "large-batch-requires-explicit-confirmation".into(),
+        ));
+    }
+    let summary = store.summary()?;
+    progress
+        .total
+        .store(summary.enabled_actions as u64, Ordering::Relaxed);
+    let session_id = journal::begin_session(
+        ctx.journal_conn,
+        &format!(
+            "{} aksi di {}",
+            summary.enabled_actions,
+            store.root()?.display()
+        ),
+    )?;
+    let mut result = ApplyResult {
+        session_id: session_id.clone(),
+        ..Default::default()
+    };
+    let mut after = 0;
+    'actions: loop {
+        let page = store.action_rows(after, crate::catalog::PAGE_SIZE, true)?;
+        if page.is_empty() {
+            break;
+        }
+        for (seq, action) in page {
+            after = seq;
+            if cancel.is_cancelled() {
+                result.cancelled = true;
+                break 'actions;
+            }
+            let reviewed = store.execution_plan(&action)?;
+            let mut moved = BTreeMap::new();
+            let outcome = execute_one(
+                &session_id,
+                &action,
+                &reviewed,
+                ctx,
+                &mut moved,
+                &BTreeSet::new(),
+            )?;
+            for (from, to) in moved {
+                store.record_current_path(&from, &to)?;
+            }
+            match outcome.status {
+                ActionStatus::Done => {
+                    if matches!(action.action, Action::Move { .. } | Action::Rename { .. }) {
+                        result.files_moved += 1;
+                    }
+                    if matches!(action.action, Action::Quarantine { .. }) {
+                        result.files_quarantined += 1;
+                    }
+                    progress.done.fetch_add(1, Ordering::Relaxed);
+                }
+                ActionStatus::Skipped | ActionStatus::Failed => {
+                    progress.skipped.fetch_add(1, Ordering::Relaxed);
+                    result.not_applied_count += 1;
+                }
+            }
+            store.record_outcome(&session_id, &outcome)?;
+            progress.emit();
+        }
+    }
+    journal::finish_session(
+        ctx.journal_conn,
+        &session_id,
+        result.files_moved,
+        result.files_quarantined,
+    )?;
+    let outcomes = store.outcomes_page(&session_id, 0, crate::catalog::PAGE_SIZE)?;
+    result.outcomes = outcomes.items;
+    result.outcome_next = outcomes.next;
     Ok(result)
 }
 
@@ -497,6 +589,76 @@ pub fn undo_session(
     };
     journal::set_session_status(journal_conn, session_id, final_status)?;
     Ok(outcomes)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UndoResult {
+    pub outcomes: Vec<ActionOutcome>,
+    pub failed_count: usize,
+    pub next: Option<i64>,
+}
+
+/// Recover every journal entry in reverse order, persisting the outcome stream.
+/// The existing per-entry identity reconciliation remains the sole undo engine.
+pub fn undo_session_store(
+    journal_conn: &rusqlite::Connection,
+    quarantine: &Quarantine,
+    session_id: &str,
+    store: &crate::catalog::PlanStore,
+) -> Result<UndoResult> {
+    let mut after = i64::MAX;
+    let mut failed_count = 0;
+    store.clear_undo_outcomes(session_id)?;
+    loop {
+        let entries = journal::entries_page(
+            journal_conn,
+            session_id,
+            after,
+            crate::catalog::PAGE_SIZE,
+            true,
+        )?;
+        if entries.is_empty() {
+            break;
+        }
+        for entry in entries {
+            after = entry.id;
+            let (status, note) = match undo_one(journal_conn, quarantine, session_id, &entry) {
+                Ok(result) => result,
+                Err(error @ Error::Journal(_)) => return Err(error),
+                Err(error) => (
+                    ActionStatus::Failed,
+                    format!("Gagal dikembalikan: {}", short_err(&error.to_string())),
+                ),
+            };
+            if status != ActionStatus::Done {
+                failed_count += 1;
+            }
+            store.record_undo_outcome(
+                session_id,
+                &ActionOutcome {
+                    action_id: format!("entry-{}", entry.id),
+                    path: entry.action.display_target(),
+                    status,
+                    note,
+                },
+            )?;
+        }
+    }
+    journal::set_session_status(
+        journal_conn,
+        session_id,
+        if failed_count == 0 {
+            journal::SessionStatus::Undone
+        } else {
+            journal::SessionStatus::InProgress
+        },
+    )?;
+    let page = store.undo_outcomes_page(session_id, 0, crate::catalog::PAGE_SIZE)?;
+    Ok(UndoResult {
+        outcomes: page.items,
+        failed_count,
+        next: page.next,
+    })
 }
 
 /// Undo one journaled entry.

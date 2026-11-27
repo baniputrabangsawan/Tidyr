@@ -303,6 +303,35 @@ pub fn session_entries(conn: &Connection, session_id: &str) -> Result<Vec<Journa
     Ok(out)
 }
 
+/// Bounded keyset cursor in forward or recovery order. The initial reverse
+/// cursor is i64::MAX; subsequent cursors are the last returned entry ID.
+pub fn entries_page(
+    conn: &Connection,
+    session_id: &str,
+    after: i64,
+    limit: usize,
+    descending: bool,
+) -> Result<Vec<JournalEntry>> {
+    let sql = if descending {
+        "SELECT id,action,category,undo_data,done FROM entries WHERE session_id=?1 AND id<?2 ORDER BY id DESC LIMIT ?3"
+    } else {
+        "SELECT id,action,category,undo_data,done FROM entries WHERE session_id=?1 AND id>?2 ORDER BY id LIMIT ?3"
+    };
+    let mut stmt = conn.prepare_cached(sql)?;
+    let mut rows = stmt.query(params![session_id, after, limit.clamp(1, 128) as i64])?;
+    let mut entries = Vec::with_capacity(limit.clamp(1, 128));
+    while let Some(row) = rows.next()? {
+        entries.push(JournalEntry {
+            id: row.get(0)?,
+            action: serde_json::from_str(&row.get::<_, String>(1)?)?,
+            category: serde_json::from_str(&row.get::<_, String>(2)?)?,
+            undo_data: serde_json::from_str(&row.get::<_, String>(3)?)?,
+            done: row.get(4)?,
+        });
+    }
+    Ok(entries)
+}
+
 fn rand_suffix() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let n = SystemTime::now()

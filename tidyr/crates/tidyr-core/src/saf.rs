@@ -152,7 +152,7 @@ fn identity(uri: &str) -> Result<(String, Option<String>)> {
     }
 }
 
-fn source_identity(source: &SourceId) -> Result<(String, String)> {
+pub(crate) fn source_identity(source: &SourceId) -> Result<(String, String)> {
     let SourceId::Saf { uri, tree_uri } = source else {
         return Err(reject("Expected a SAF document"));
     };
@@ -191,7 +191,7 @@ fn same_document(left: &str, right: &str) -> Result<bool> {
     Ok(left_id.is_some() && left_id == right_id)
 }
 
-fn validate_document(document: &Document) -> Result<()> {
+fn validate_document_metadata(document: &Document) -> Result<()> {
     let (tree, _) = source_identity(&document.source)?;
     let (parent_tree, parent) = identity(&document.parent_uri)?;
     // Name the failing document and field so an unsupported provider is
@@ -227,12 +227,37 @@ fn validate_document(document: &Document) -> Result<()> {
     if document.size > i64::MAX as u64 {
         return Err(reject(format!("{who}: size exceeds the supported range")));
     }
+    Ok(())
+}
+
+fn validate_document(document: &Document) -> Result<()> {
+    validate_document_metadata(document)?;
+    let who = document.display_name.as_str();
     if document.hash.len() != 64 || !document.hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(reject(format!(
             "{who}: content hash is not a BLAKE3 hex digest"
         )));
     }
     Ok(())
+}
+
+/// Unselected organization suggestions need metadata only. Selection must
+/// materialize the exact full hash before it can become mutation authority.
+pub(crate) fn organization_action(document: &Document, selected: bool) -> Result<SafAction> {
+    validate_document_metadata(document)?;
+    if selected {
+        validate_document(document)?;
+    }
+    Ok(SafAction {
+        document_index: 0,
+        kind: ActionKind::Organize,
+        selected,
+        destination_by_type: Some(
+            classify_by_extension(Path::new(&document.display_name))
+                .folder_name()
+                .to_owned(),
+        ),
+    })
 }
 
 /// Groups must contain distinct, verified, byte-identical documents. The first
@@ -458,7 +483,11 @@ pub fn record_folder_intent(
         |row| row.get(0),
     )?;
     if !exists {
-        return Err(reject("Folder intent requires a saved plan"));
+        let root = crate::saf_catalog::frozen_root(conn, plan_id)?
+            .ok_or_else(|| reject("Folder intent requires a saved plan"))?;
+        if identity(&root)?.0 != identity(parent_uri)?.0 {
+            return Err(reject("Folder intent is outside the reviewed tree"));
+        }
     }
     conn.execute(
         "INSERT OR IGNORE INTO saf_folders(plan_id,parent_uri,name) VALUES (?1,?2,?3)",
@@ -507,7 +536,7 @@ pub fn list_folders(conn: &Connection, plan_id: &str) -> Result<Vec<FolderIntent
         .map_err(Error::from)
 }
 
-fn validate_target(
+pub(crate) fn validate_target(
     conn: &Connection,
     plan: &SafPlan,
     action: &SafAction,
@@ -563,9 +592,24 @@ pub fn prepare_move(
     if now < 0 || load_plan(conn, &plan.id, plan.revision)? != *plan {
         return Err(reject("Plan revision or snapshot no longer matches"));
     }
+    prepare_reviewed_move(conn, plan, action_index, action_index, target_parent, now)
+}
+
+/// Shared write-ahead transition for a validated, durable reviewed action.
+pub(crate) fn prepare_reviewed_move(
+    conn: &Connection,
+    plan: &SafPlan,
+    local_index: usize,
+    action_index: usize,
+    target_parent: &str,
+    now: i64,
+) -> Result<MoveRecord> {
+    if now < 0 {
+        return Err(reject("Invalid operation time"));
+    }
     let action = plan
         .actions
-        .get(action_index)
+        .get(local_index)
         .ok_or_else(|| reject("Invalid action index"))?;
     if !action.selected {
         return Err(reject("Action is not selected"));
@@ -574,14 +618,22 @@ pub fn prepare_move(
     let original = plan.documents[action.document_index].clone();
     // Prevent moving the same provider identity under a newer plan/revision while
     // any old operation remains unresolved. Restored operations are safe to scan anew.
-    for record in list_all_operations(conn)? {
-        if source_identity(&record.original.source)?.1 == source_identity(&original.source)?.1
-            && !matches!(
-                record.state,
-                OperationState::Restored | OperationState::NotApplied
-            )
-        {
-            return Err(reject("Document already has a journaled operation"));
+    let mut after = 0;
+    loop {
+        let page = operations_page(conn, after, false, None)?;
+        if page.items.is_empty() {
+            break;
+        }
+        for record in page.items {
+            after = record.id;
+            if source_identity(&record.original.source)?.1 == source_identity(&original.source)?.1
+                && !matches!(
+                    record.state,
+                    OperationState::Restored | OperationState::NotApplied
+                )
+            {
+                return Err(reject("Document already has a journaled operation"));
+            }
         }
     }
     let mut record = MoveRecord {
@@ -642,6 +694,32 @@ pub fn list_operations(conn: &Connection, plan_id: &str) -> Result<Vec<MoveRecor
     Ok(records)
 }
 
+/// Keyset-paged history and recovery; never materialize the entire journal.
+pub fn operations_page(
+    conn: &Connection,
+    cursor: i64,
+    descending: bool,
+    plan_id: Option<&str>,
+) -> Result<crate::catalog::Page<MoveRecord>> {
+    let sql = if descending {
+        "SELECT payload FROM saf_operations WHERE (?1=0 OR id<?1) AND (?2 IS NULL OR plan_id=?2) ORDER BY id DESC LIMIT 128"
+    } else {
+        "SELECT payload FROM saf_operations WHERE id>?1 AND (?2 IS NULL OR plan_id=?2) ORDER BY id LIMIT 128"
+    };
+    let mut statement = conn.prepare_cached(sql)?;
+    let rows = statement.query_map(params![cursor, plan_id], |row| row.get::<_, String>(0))?;
+    let mut items = Vec::new();
+    for row in rows {
+        items.push(serde_json::from_str::<MoveRecord>(&row?)?);
+    }
+    let next = if items.len() == crate::catalog::PAGE_SIZE {
+        items.last().map(|record| record.id)
+    } else {
+        None
+    };
+    Ok(crate::catalog::Page { items, next })
+}
+
 fn state_name(state: OperationState) -> &'static str {
     match state {
         OperationState::Prepared => "prepared",
@@ -690,16 +768,26 @@ pub fn mark_moving(
         return Err(reject("Destination exists; refusing to overwrite"));
     }
     if record.kind == ActionKind::Quarantine {
-        let plan = load_plan(conn, &record.plan_id, record.revision)?;
-        let action = plan
-            .actions
-            .get(record.action_index)
-            .ok_or(Error::EmptyKeeper)?;
         let keeper = live_keeper.ok_or(Error::EmptyKeeper)?;
-        if !keeper_candidates(&plan, action.document_index)
-            .any(|expected| verify_snapshot(expected, keeper).is_ok())
-        {
-            return Err(Error::EmptyKeeper);
+        if crate::saf_catalog::is_indexed(conn, &record.plan_id)? {
+            crate::saf_catalog::verify_keeper(
+                conn,
+                &record.plan_id,
+                record.revision,
+                record.action_index,
+                keeper,
+            )?;
+        } else {
+            let plan = load_plan(conn, &record.plan_id, record.revision)?;
+            let action = plan
+                .actions
+                .get(record.action_index)
+                .ok_or(Error::EmptyKeeper)?;
+            if !keeper_candidates(&plan, action.document_index)
+                .any(|expected| verify_snapshot(expected, keeper).is_ok())
+            {
+                return Err(Error::EmptyKeeper);
+            }
         }
     }
     record.state = OperationState::Moving;

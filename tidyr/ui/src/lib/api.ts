@@ -42,6 +42,13 @@ export interface PlanDupGroup {
   keeper: number;
   reason: string;
   reclaimable_bytes: number;
+  member_ids?: number[];
+  member_count?: number;
+  member_next?: number | null;
+  member_after?: number;
+  member_previous?: number[];
+  keeper_member?: CatalogMember;
+  enabled?: boolean;
 }
 
 export interface PlanSummary {
@@ -62,6 +69,8 @@ export interface Plan {
   actions: PlanAction[];
   dup_groups: PlanDupGroup[];
   summary: PlanSummary;
+  catalog?: boolean;
+  action_next?: number | null;
 }
 
 export interface DirPreview {
@@ -74,6 +83,8 @@ export interface PreviewTree {
   root: string;
   /** Keyed by absolute directory path (serialized from a Rust BTreeMap). */
   dirs: Record<string, DirPreview>;
+  next?: number | null;
+  total_dirs?: number;
 }
 
 export interface DetectedFolder {
@@ -92,6 +103,26 @@ export interface ScanOutcome {
   symlink_count: number;
   empty_count: number;
 }
+export interface CatalogPage<T> { items: T[]; next: number | null }
+export interface CatalogMember {
+  id: number;
+  source: SourceId;
+  file: FileEntry;
+  snapshot: { size: number; mtime: number; hash: string | null };
+}
+export interface CatalogGroupHeader {
+  cursor: number;
+  id: string;
+  hash: string;
+  count: number;
+  keeper: number;
+  keeper_member: CatalogMember;
+  enabled: boolean;
+  reason: string;
+  reclaimable_bytes: number;
+}
+export interface PlanPage { plan: Plan; next: number | null }
+export interface UndoResult { outcomes: ActionOutcome[]; failed_count: number; next: number | null }
 
 export interface ActionOutcome {
   action_id: string;
@@ -106,6 +137,8 @@ export interface ApplyResult {
   files_moved: number;
   files_quarantined: number;
   cancelled: boolean;
+  outcome_next?: number | null;
+  not_applied_count?: number;
 }
 
 export type SessionStatus = "in_progress" | "done" | "undone" | "rolled_back";
@@ -392,7 +425,10 @@ export const api = {
     return path;
   },
   scanFolder: async (path: string, mode: string): Promise<ScanOutcome> => {
-    if (isTauri()) return invoke<ScanOutcome>("scan_folder_cmd", { path, mode });
+    if (isTauri()) {
+      const result = await invoke<ScanOutcome & { next: number | null }>("scan_folder_cmd", { path, mode });
+      return { ...result, plan: { ...result.plan, catalog: true, action_next: result.next } };
+    }
     await delay(600);
     mockPlan = createSamplePlan(path);
     return {
@@ -453,22 +489,32 @@ export const api = {
       enabled_actions: 0,
     };
   },
-  setKeeper: async (groupId: string, keeper: number): Promise<Plan> => {
-    if (isTauri()) return invoke<Plan>("set_keeper", { groupId, keeper });
+  setKeeper: async (groupId: string, keeper: number): Promise<PlanSummary> => {
+    if (isTauri()) return invoke<PlanSummary>("set_keeper", { groupId, keeper });
     if (mockPlan) {
       const g = mockPlan.dup_groups.find((grp) => grp.id === groupId);
       if (g) g.keeper = keeper;
-      return mockPlan;
+      return mockPlan.summary;
     }
     throw new Error("No mock plan");
   },
+  planPage: (after = 0, category: Category | null = null): Promise<PlanPage> =>
+    invoke<PlanPage>("plan_page", { after, limit: 128, category }),
+  duplicateGroupsPage: (after = 0): Promise<CatalogPage<CatalogGroupHeader>> =>
+    invoke<CatalogPage<CatalogGroupHeader>>("duplicate_groups_page", { after, limit: 8 }),
+  duplicateMembersPage: (groupId: string, after = 0): Promise<CatalogPage<CatalogMember>> =>
+    invoke<CatalogPage<CatalogMember>>("duplicate_members_page", { groupId, after, limit: 5 }),
+  setGroupEnabled: (groupId: string, enabled: boolean): Promise<PlanSummary> =>
+    invoke<PlanSummary>("set_group_enabled", { groupId, enabled }),
+  outcomesPage: (sessionId: string, after = 0): Promise<CatalogPage<ActionOutcome>> =>
+    invoke<CatalogPage<ActionOutcome>>("apply_outcomes_page", { sessionId, after, limit: 128 }),
   planNeedsConfirmation: async (): Promise<boolean> => {
     if (isTauri()) return invoke<boolean>("plan_needs_confirmation");
     return false;
   },
 
-  previewTree: async (): Promise<PreviewTree> => {
-    if (isTauri()) return invoke<PreviewTree>("preview_tree_cmd");
+  previewTree: async (after = 0): Promise<PreviewTree> => {
+    if (isTauri()) return invoke<PreviewTree>("preview_tree_cmd", { after, limit: 12 });
     // Web preview: derive the same before/after numbers the Rust engine would
     // produce from the plan currently on screen, so the demo cannot drift.
     const p = mockPlan;
@@ -566,17 +612,19 @@ export const api = {
       },
     ];
   },
-  undoSession: async (sessionId: string): Promise<ActionOutcome[]> => {
-    if (isTauri()) return invoke<ActionOutcome[]>("undo_session_cmd", { sessionId });
-    return [
+  undoSession: async (sessionId: string): Promise<UndoResult> => {
+    if (isTauri()) return invoke<UndoResult>("undo_session_cmd", { sessionId });
+    return { failed_count: 0, next: null, outcomes: [
       {
         action_id: "demo-1",
         path: "/home/user/Downloads/laporan.pdf",
         status: "done",
         note: "Dipulihkan kembali ke folder semula",
       },
-    ];
+    ] };
   },
+  undoOutcomesPage: (sessionId: string, after = 0): Promise<CatalogPage<ActionOutcome>> =>
+    invoke<CatalogPage<ActionOutcome>>("undo_outcomes_page", { sessionId, after, limit: 128 }),
   interruptedSessions: async (): Promise<SessionInfo[]> => {
     if (isTauri()) return invoke<SessionInfo[]>("interrupted_sessions");
     return [];

@@ -151,14 +151,37 @@ process death, not sudden power loss or storage failure.
 The expansion inventory and prerequisite decisions are recorded in
 [`docs/FEATURE_AUDIT.md`](docs/FEATURE_AUDIT.md).
 
+### Resource and artifact gates
+
+The scan catalog, hash buckets, and reviewed actions live in the existing WAL
+SQLite cache; review pages do not transfer the complete tree to the webview.
+Filesystem and Android provider identities remain distinct.
+
+`DeviceProfile` derives bounded worker/batch/buffer limits from available memory,
+CPU count, and low-RAM status. Unavailable desktop memory telemetry selects
+conservative limits, not a fabricated hardware estimate. Android scans pause
+below 15% battery unless charging; recovery remains available.
+
+The agreed arm64 lite **release APK** ceiling is 12 MiB, enforced in CI:
+
+```sh
+python3 tidyr/scripts/check_size.py RELEASE.apk --max-bytes 12582912 --arm64-only
+```
+
+Debug APKs and AAB uploads are separate metrics. The Windows NSIS 10 MiB target
+remains provisional until an actual Windows artifact is measured.
+Development microbenchmark: `cargo bench -p tidyr-core --bench catalog`.
+It uses a disposable 110-file fixture, not a claimed low-end-device benchmark.
+
+
 
 ## Dependencies (justified)
 
-`walkdir` (traversal), `rayon` (parallel hashing), `blake3` (hashing),
+`rayon` (bounded parallel hashing), `blake3` (hashing),
 `kamadak-exif` (EXIF dating), `chrono` (dates), `rusqlite/bundled` (cache +
 journal), `serde/serde_json`, `thiserror`, `anyhow`, `tracing`,
 `tracing-subscriber`, `filetime` (preserve timestamps on cross-volume moves),
-`tempfile` + `proptest` (dev only). Frontend: `svelte`, `vite`, `typescript`,
+`tempfile`, `proptest`, and `criterion` (dev only). Frontend: `svelte`, `vite`, `typescript`,
 `svelte-check`, `@tauri-apps/api`, `plugin-dialog`, `plugin-updater` — no UI
 frameworks, no CSS frameworks.
 

@@ -7,7 +7,7 @@ import { createServer } from "vite";
 test("a keeper beyond the duplicate-card cap retains its badge and identity", async () => {
   const server = await createServer({
     root: fileURLToPath(new URL("../", import.meta.url)),
-    server: { middlewareMode: true },
+    server: { middlewareMode: true, hmr: false, ws: false },
     appType: "custom",
   });
   let store;
@@ -51,7 +51,7 @@ test("a keeper beyond the duplicate-card cap retains its badge and identity", as
 test("English includes every message key and value shape used by Indonesian", async () => {
   const server = await createServer({
     root: fileURLToPath(new URL("../", import.meta.url)),
-    server: { middlewareMode: true },
+    server: { middlewareMode: true, hmr: false, ws: false },
     appType: "custom",
   });
   try {

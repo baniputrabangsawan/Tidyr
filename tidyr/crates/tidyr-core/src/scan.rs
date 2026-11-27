@@ -1,8 +1,11 @@
-//! Folder traversal: collect file metadata without touching file contents.
+//! In-memory traversal helper for policy tests and explicitly small callers.
 //!
 //! Skips by default: symlinks (recorded, never followed), hidden/system
 //! files, and anything under protected paths. Permission errors are
 //! collected per file into `unreadable` instead of aborting the scan.
+//!
+//! Production shells use `catalog::PlanStore::scan`, whose lazy backend
+//! iterator feeds a disk-backed directory queue and bounded metadata batches.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -79,7 +82,7 @@ impl ScanProgress {
     }
 }
 
-/// Full result of scanning one folder.
+/// In-memory scan result; production catalogs persist these rows instead.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ScanResult {
     pub root: PathBuf,
