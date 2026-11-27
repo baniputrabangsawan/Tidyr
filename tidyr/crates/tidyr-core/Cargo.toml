@@ -9,7 +9,6 @@ homepage.workspace = true
 description = "Logika inti Tidyr: pemindaian, deduplikasi, perencanaan, karantina, dan pemulihan (undo)"
 
 [dependencies]
-walkdir = "2"
 rayon = "1"
 blake3 = "1"
 kamadak-exif = "0.6"

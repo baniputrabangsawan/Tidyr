@@ -135,7 +135,10 @@ pub fn photo_date(path: &Path, mtime_secs: i64) -> (i32, u32, u32) {
 }
 
 fn exif_original_date(path: &Path) -> Option<(i32, u32, u32)> {
-    let file = std::fs::File::open(path).ok()?;
+    use crate::source::ContentReader;
+    let file = crate::backend::FsBackend
+        .open_seekable(&crate::source::SourceId::from(path.to_path_buf()))
+        .ok()??;
     let mut buf = std::io::BufReader::new(file);
     let exif = exif::Reader::new().read_from_container(&mut buf).ok()?;
     let field = exif.get_field(exif::Tag::DateTimeOriginal, exif::In::PRIMARY)?;

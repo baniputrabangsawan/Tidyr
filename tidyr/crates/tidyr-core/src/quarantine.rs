@@ -5,7 +5,6 @@
 //! across volumes). Each record stores the original path, hash, size,
 //! timestamps, and session id so it can be restored.
 
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -13,6 +12,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
+use crate::backend::{FileBackend, FsBackend};
+use crate::scan::CancelFlag;
+use crate::source::{ContentReader, SourceId};
 use crate::{Error, Result};
 
 /// One quarantined file.
@@ -59,7 +61,7 @@ impl Quarantine {
     /// Open (creating if needed) the quarantine store inside `app_data_dir`.
     pub fn open(app_data_dir: &Path) -> Result<Self> {
         let dir = app_data_dir.join("quarantine");
-        fs::create_dir_all(dir.join("files"))?;
+        FsBackend::create_dir_all(dir.join("files"))?;
         let conn = Connection::open(dir.join("quarantine.db"))?;
         // Match the journal's process-death contract, not power-loss durability.
         conn.execute_batch(
@@ -113,7 +115,7 @@ impl Quarantine {
         mtime: i64,
         session_id: &str,
     ) -> Result<QuarantineRecord> {
-        let meta = fs::symlink_metadata(path)?;
+        let meta = FsBackend::symlink_metadata(path)?;
         if !meta.is_file() || meta.len() != size {
             return Err(Error::ChangedSinceScan(path.to_path_buf()));
         }
@@ -150,7 +152,7 @@ impl Quarantine {
     pub(crate) fn execute_prepared(&self, rec: &QuarantineRecord) -> Result<()> {
         self.validate_record(rec)?;
         verify_file(&rec.original_path, rec.size, &rec.hash)?;
-        move_file(&rec.original_path, &rec.stored_path)?;
+        FsBackend::move_path(&rec.original_path, &rec.stored_path)?;
         verify_file(&rec.stored_path, rec.size, &rec.hash)
     }
 
@@ -175,11 +177,11 @@ impl Quarantine {
         )?;
         let dest = if let Some(path) = saved {
             PathBuf::from(path)
-        } else if rec.original_path.try_exists()?
+        } else if FsBackend::try_exists(&rec.original_path)?
             && verify_file(&rec.original_path, rec.size, &rec.hash).is_ok()
         {
             rec.original_path.clone()
-        } else if rec.original_path.try_exists()? {
+        } else if FsBackend::try_exists(&rec.original_path)? {
             let parent = rec.original_path.parent().unwrap_or_else(|| Path::new("."));
             let name = rec
                 .original_path
@@ -195,15 +197,15 @@ impl Quarantine {
             "UPDATE records SET restore_path = ?1 WHERE id = ?2",
             params![dest.to_string_lossy(), rec.id],
         )?;
-        if dest.try_exists()? {
+        if FsBackend::try_exists(&dest)? {
             verify_file(&dest, rec.size, &rec.hash)?;
-            if rec.stored_path.try_exists()? {
+            if FsBackend::try_exists(&rec.stored_path)? {
                 verify_file(&rec.stored_path, rec.size, &rec.hash)?;
-                fs::remove_file(&rec.stored_path)?;
+                FsBackend::remove_verified_file(&rec.stored_path)?;
             }
         } else {
             verify_file(&rec.stored_path, rec.size, &rec.hash)?;
-            move_file(&rec.stored_path, &dest)?;
+            FsBackend::move_path(&rec.stored_path, &dest)?;
             verify_file(&dest, rec.size, &rec.hash)?;
         }
         let suffixed = dest != rec.original_path;
@@ -262,14 +264,18 @@ impl Quarantine {
         for rec in expired {
             self.validate_record(&rec)?;
             // Unknown/replaced content is never permanently deleted.
-            if rec.stored_path.try_exists()? {
+            if FsBackend::try_exists(&rec.stored_path)? {
                 verify_file(&rec.stored_path, rec.size, &rec.hash)?;
             } else {
                 // Keep unknown/pending mappings recoverable; absence at both
                 // locations is not evidence that a file was purged.
                 continue;
             }
-            match fs::remove_file(&rec.stored_path) {
+            match FsBackend.purge(
+                &SourceId::from(rec.stored_path.clone()),
+                &SourceId::from(self.dir.clone()),
+                &CancelFlag::new(),
+            ) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(Error::Io(e)),
@@ -335,7 +341,7 @@ impl Quarantine {
                 None => format!("{clean}__{stamp:x}_{attempt}"),
             };
             let p = files_dir.join(candidate);
-            if !p.exists() {
+            if !FsBackend::exists(&p) {
                 return Ok(p);
             }
         }
@@ -356,115 +362,11 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<QuarantineRecord> 
     })
 }
 
-/// Move a file, same volume (rename) or across volumes (copy + verify +
-/// delete). Never overwrites: the copy fallback opens the destination with
-/// `create_new`, so a concurrent creation fails instead of being clobbered.
-pub fn move_file(from: &Path, to: &Path) -> Result<()> {
-    if let Some(parent) = to.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    // Check before link/copy
-    if to.exists() {
-        return Err(Error::WouldOverwrite(to.to_path_buf()));
-    }
-    // Atomic no-replace hard_link first: fails with AlreadyExists if `to` exists
-    // (closing the check-then-rename race condition on both Unix and Windows).
-    match fs::hard_link(from, to) {
-        Ok(()) => {
-            // Clear read-only on the source if set, so remove_file succeeds
-            if let Ok(meta) = fs::metadata(from) {
-                if meta.permissions().readonly() {
-                    let mut perms = meta.permissions();
-                    #[allow(clippy::permissions_set_readonly_false)]
-                    perms.set_readonly(false);
-                    let _ = fs::set_permissions(from, perms);
-                }
-            }
-            if let Err(e) = fs::remove_file(from) {
-                let _ = fs::remove_file(to);
-                return Err(Error::Io(e));
-            }
-            Ok(())
-        }
-        Err(link_err) => {
-            if link_err.kind() == io::ErrorKind::AlreadyExists {
-                return Err(Error::WouldOverwrite(to.to_path_buf()));
-            }
-            // Fallback for cross-volume moves or filesystems without hardlink support:
-            // copy_verify_delete uses create_new(true), guaranteeing atomic no-replace.
-            copy_verify_delete(from, to).map_err(|e| match e {
-                Error::WouldOverwrite(_) => e,
-                _ => Error::ActionFailed(format!("move-failed: {}", short_err(&e.to_string()))),
-            })
-        }
-    }
-}
-fn copy_verify_delete(from: &Path, to: &Path) -> Result<()> {
-    let src_meta = fs::metadata(from)?;
-    let src_hash = blake3_file(from)?;
-    // create_new: never overwrite an existing destination.
-    let mut src = fs::File::open(from)?;
-    let mut dst = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(to)
-        .map_err(|e| {
-            if e.kind() == io::ErrorKind::AlreadyExists {
-                Error::WouldOverwrite(to.to_path_buf())
-            } else {
-                Error::Io(e)
-            }
-        })?;
-    if let Err(e) = io::copy(&mut src, &mut dst) {
-        drop(dst);
-        let _ = fs::remove_file(to);
-        return Err(Error::Io(e));
-    }
-    dst.sync_all()?;
-    drop(dst);
-    let dst_hash = blake3_file(to)?;
-    if dst_hash != src_hash {
-        let _ = fs::remove_file(to);
-        return Err(Error::ActionFailed("copy-verify-mismatch".to_string()));
-    }
-    // Preserve timestamps (rename would have preserved them).
-    let mtime = filetime::FileTime::from_last_modification_time(&src_meta);
-    let atime = filetime::FileTime::from_last_access_time(&src_meta);
-    let _ = filetime::set_file_times(to, atime, mtime);
-
-    // A successful copy does not authorize deleting a source that changed
-    // during copying (or whose directory entry was replaced).
-    verify_file(from, src_meta.len(), &src_hash)?;
-
-    // Handle read-only source: clear read-only on the source before deleting it
-    if src_meta.permissions().readonly() {
-        let mut perms = src_meta.permissions();
-        #[allow(clippy::permissions_set_readonly_false)]
-        perms.set_readonly(false);
-        let _ = fs::set_permissions(from, perms);
-    }
-    if let Err(e) = fs::remove_file(from) {
-        let _ = fs::remove_file(to);
-        return Err(Error::Io(e));
-    }
-    Ok(())
-}
-
 /// Streaming BLAKE3 of a whole file (never holds it all in memory).
 pub fn blake3_file(path: &Path) -> Result<String> {
-    let mut file = fs::File::open(path)?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = io::Read::read(&mut file, &mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hasher.finalize().to_hex().to_string())
+    let mut file = FsBackend.open_read(&SourceId::from(path.to_path_buf()))?;
+    let (_, hash) = crate::backend::copy_stream(&mut file, &mut io::sink(), &CancelFlag::new())?;
+    Ok(hash)
 }
 
 /// The desktop/CLI contract permits 1 day through 10 years, inclusive.
@@ -479,7 +381,7 @@ pub fn validate_retention_days(days: i64) -> Result<()> {
 }
 
 pub(crate) fn verify_file(path: &Path, size: u64, hash: &str) -> Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
+    let metadata = FsBackend::symlink_metadata(path)?;
     if !metadata.is_file()
         || metadata.len() != size
         || hash.len() != 64
@@ -505,10 +407,6 @@ fn now_nanos() -> u128 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0)
-}
-
-fn short_err(msg: &str) -> String {
-    msg.chars().take(120).collect()
 }
 
 #[cfg(test)]
@@ -588,7 +486,7 @@ mod tests {
         let b = dir.path().join("b.txt");
         fs::write(&a, b"A").unwrap();
         fs::write(&b, b"B").unwrap();
-        let err = move_file(&a, &b).unwrap_err();
+        let err = FsBackend::move_path(&a, &b).unwrap_err();
         assert!(matches!(err, Error::WouldOverwrite(_)));
         assert_eq!(fs::read(&b).unwrap(), b"B");
     }
@@ -601,7 +499,7 @@ mod tests {
         fs::write(&a, b"Source data").unwrap();
         // Destination created right before move
         fs::write(&b, b"Pre-existing destination").unwrap();
-        let err = move_file(&a, &b).unwrap_err();
+        let err = FsBackend::move_path(&a, &b).unwrap_err();
         assert!(matches!(err, Error::WouldOverwrite(_)));
         assert_eq!(fs::read(&a).unwrap(), b"Source data");
         assert_eq!(fs::read(&b).unwrap(), b"Pre-existing destination");
@@ -618,8 +516,8 @@ mod tests {
         fs::set_permissions(&a, perms).unwrap();
         assert!(fs::metadata(&a).unwrap().permissions().readonly());
 
-        // move_file must clear read-only on source and move to destination cleanly
-        move_file(&a, &b).unwrap();
+        // The filesystem backend clears read-only before removing the source.
+        FsBackend::move_path(&a, &b).unwrap();
         assert!(!a.exists());
         assert!(b.exists());
         assert_eq!(fs::read(&b).unwrap(), b"Read only source data");
@@ -629,6 +527,7 @@ mod tests {
 #[cfg(test)]
 mod safety_regressions {
     use super::*;
+    use std::fs;
 
     #[test]
     fn safety_quarantine_mapping_is_durable_before_move_and_recovers_pending_states() {
@@ -756,22 +655,5 @@ mod safety_regressions {
         assert_eq!(fs::read(&source).unwrap(), b"original");
         assert!(q.list().unwrap().is_empty());
         assert_eq!(fs::read_dir(q.dir.join("files")).unwrap().count(), 0);
-    }
-}
-
-#[cfg(test)]
-mod cross_volume_safety {
-    use super::*;
-
-    #[test]
-    fn safety_copy_fallback_preserves_hash_identity() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("source");
-        let destination = dir.path().join("destination");
-        fs::write(&source, b"copied and verified bytes").unwrap();
-        let hash = blake3_file(&source).unwrap();
-        copy_verify_delete(&source, &destination).unwrap();
-        assert!(!source.exists());
-        assert_eq!(blake3_file(&destination).unwrap(), hash);
     }
 }

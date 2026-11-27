@@ -162,7 +162,7 @@ Paths: `tidyr/src-tauri/gen/android/app/build/outputs/apk/universal/{release/app
 
 No Windows NSIS installer or release AAB was found in the inspected local output locations. Do not report an installer/AAB size baseline or size delta without producing/measuring it.
 
-**Proposed, not yet agreed:** arm64 lite release APK ceiling **12 MiB**; Windows NSIS lite target **10 MiB**, provisional until the first local/CI Windows installer measurement. Optional-feature builds must report separate deltas and cannot silently consume the lite budget. Debug APKs, AAB upload sizes, and installed sizes are different metrics. Budget enforcement must name the artifact/configuration and fail when its agreed ceiling is exceeded.
+**Agreed Android budget:** arm64 lite release APK ceiling **12 MiB**. The user approved this limit after measuring 8,279,025 bytes. Windows NSIS lite target **10 MiB** remains provisional until the first local/CI Windows installer measurement. Optional-feature builds must report separate deltas and cannot silently consume the lite budget. Debug APKs, AAB upload sizes, and installed sizes are different metrics. Budget enforcement must name the artifact/configuration and fail when its agreed ceiling is exceeded.
 
 ### Configuration and dependency evidence
 
@@ -249,4 +249,13 @@ history-screen smoke check.
 
 English messages now mirror the Indonesian dictionary, including SAF recovery
 states; language switching and full removal of hardcoded prose remain F7.
+
+### Dependency approval
+
+The user explicitly approved these dependency families when their feature
+phases arrive: `notify`, AndroidX WorkManager, `image` (JPEG/PNG/WebP only,
+default features disabled), ZIP/deflate, and development-only Criterion.
+Optional detectors remain disabled by default. This does not authorize cloud,
+telemetry, broad storage access, or new application network calls. Package
+downloads, if needed, remain a separate tooling/network decision.
 

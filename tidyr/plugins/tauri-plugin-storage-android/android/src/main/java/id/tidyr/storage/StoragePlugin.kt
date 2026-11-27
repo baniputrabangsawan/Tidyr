@@ -2,6 +2,7 @@ package id.tidyr.storage
 
 import android.Manifest
 import android.app.Activity
+import android.content.ContentUris
 import android.net.Uri
 import android.os.Build
 import android.provider.DocumentsContract
@@ -80,11 +81,12 @@ class StoragePlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun openMedia(invoke: Invoke) {
         work.run(invoke) { signal ->
-            val value = invoke.getArgs().getString("uri")
+            val args = invoke.getArgs()
+            val value = args.getString("uri")
             val uri = if (Uri.parse(value).authority == MediaStore.AUTHORITY) {
-                MediaBridge.mediaUri(value)
+                checkedMediaUri(value, args.getLong("mediaId"))
             } else {
-                documents.readableUri(value).also {
+                documents.requireIdentity(value, args.getString("treeUri")).also {
                     if (!DocumentsContract.isDocumentUri(activity, it)) {
                         throw StorageFailure("Pilih URI dokumen, bukan URI folder.", "E_URI")
                     }
@@ -124,7 +126,7 @@ class StoragePlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun inspectMedia(invoke: Invoke) {
         work.run(invoke) { signal ->
-            NativeResult(media.inspect(uriStrings(invoke.getArgs()), signal))
+            NativeResult(media.inspect(checkedMediaValues(invoke.getArgs()), signal))
         }
     }
 
@@ -133,7 +135,7 @@ class StoragePlugin(private val activity: Activity) : Plugin(activity) {
         if (!reserveDialog(invoke)) return
         work.run(invoke) { signal ->
             val args = invoke.getArgs()
-            val values = uriStrings(args)
+            val values = checkedMediaValues(args)
             val trashed = requiredBoolean(args, "trashed")
             val uris = values.map { MediaBridge.mediaUri(it) }
             if (uris.toSet().size != uris.size) {
@@ -201,6 +203,7 @@ class StoragePlugin(private val activity: Activity) : Plugin(activity) {
         work.run(invoke) { signal ->
             val args = invoke.getArgs()
             val (offset, limit) = pageArgs(args)
+            documents.requireIdentity(args.getString("uri"), args.getString("treeUri"))
             NativeResult(documents.query(args.getString("uri"), offset, limit, signal))
         }
     }
@@ -208,7 +211,9 @@ class StoragePlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun inspectDocument(invoke: Invoke) {
         work.run(invoke) { signal ->
-            NativeResult(documents.inspect(invoke.getArgs().getString("uri"), signal))
+            val args = invoke.getArgs()
+            documents.requireIdentity(args.getString("uri"), args.getString("treeUri"))
+            NativeResult(documents.inspect(args.getString("uri"), signal))
         }
     }
 
@@ -216,6 +221,7 @@ class StoragePlugin(private val activity: Activity) : Plugin(activity) {
     fun createDirectory(invoke: Invoke) {
         work.run(invoke) { signal ->
             val args = invoke.getArgs()
+            documents.requireIdentity(args.getString("parentUri"), args.getString("treeUri"))
             NativeResult(documents.create(
                 args.getString("parentUri"), args.getString("name"),
                 DocumentsContract.Document.MIME_TYPE_DIR, signal,
@@ -227,6 +233,7 @@ class StoragePlugin(private val activity: Activity) : Plugin(activity) {
     fun createDocument(invoke: Invoke) {
         work.run(invoke) { signal ->
             val args = invoke.getArgs()
+            documents.requireIdentity(args.getString("parentUri"), args.getString("treeUri"))
             NativeResult(documents.create(
                 args.getString("parentUri"), args.getString("name"), args.getString("mimeType"), signal,
             ))
@@ -236,7 +243,9 @@ class StoragePlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun openDocumentWrite(invoke: Invoke) {
         work.run(invoke) { signal ->
-            NativeResult(json(), documents.openWrite(invoke.getArgs().getString("uri"), signal))
+            val args = invoke.getArgs()
+            documents.requireIdentity(args.getString("uri"), args.getString("treeUri"))
+            NativeResult(json(), documents.openWrite(args.getString("uri"), signal))
         }
     }
 
@@ -244,8 +253,25 @@ class StoragePlugin(private val activity: Activity) : Plugin(activity) {
     fun moveDocument(invoke: Invoke) {
         work.run(invoke) { signal ->
             val args = invoke.getArgs()
+            val tree = args.getString("treeUri")
+            documents.requireIdentity(args.getString("uri"), tree)
+            documents.requireIdentity(args.getString("sourceParentUri"), tree)
+            documents.requireIdentity(args.getString("targetParentUri"), tree)
             NativeResult(documents.move(
                 args.getString("uri"), args.getString("sourceParentUri"), args.getString("targetParentUri"), signal,
+            ))
+        }
+    }
+
+    @Command
+    fun renameDocument(invoke: Invoke) {
+        work.run(invoke) { signal ->
+            val args = invoke.getArgs()
+            val tree = args.getString("treeUri")
+            documents.requireIdentity(args.getString("uri"), tree)
+            documents.requireIdentity(args.getString("sourceParentUri"), tree)
+            NativeResult(documents.rename(
+                args.getString("uri"), args.getString("sourceParentUri"), args.getString("name"), signal,
             ))
         }
     }
@@ -255,8 +281,31 @@ class StoragePlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun deleteDocument(invoke: Invoke) {
         work.run(invoke) { signal ->
-            NativeResult(documents.deleteQuarantined(invoke.getArgs().getString("uri"), signal))
+            val args = invoke.getArgs()
+            val tree = args.getString("treeUri")
+            documents.requireIdentity(args.getString("uri"), tree)
+            documents.requireIdentity(args.getString("quarantineRootUri"), tree)
+            NativeResult(documents.deleteQuarantined(
+                args.getString("uri"), args.getString("quarantineRootUri"), signal,
+            ))
         }
+    }
+
+    private fun checkedMediaUri(value: String, expectedId: Long): Uri =
+        MediaBridge.mediaUri(value).also {
+            if (expectedId <= 0L || ContentUris.parseId(it) != expectedId) {
+                throw StorageFailure("Identitas baris media tidak cocok dengan URI sumber.", "E_URI")
+            }
+        }
+
+    private fun checkedMediaValues(args: app.tauri.plugin.JSObject): List<String> {
+        val values = uriStrings(args)
+        val ids = args.getJSONArray("mediaIds")
+        if (ids.length() != values.size) {
+            throw StorageFailure("Identitas baris media tidak lengkap.", "E_ARGUMENT")
+        }
+        values.forEachIndexed { index, value -> checkedMediaUri(value, ids.getLong(index)) }
+        return values
     }
 
     private fun reserveDialog(invoke: Invoke): Boolean {

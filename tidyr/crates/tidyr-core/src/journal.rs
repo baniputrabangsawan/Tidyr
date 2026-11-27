@@ -73,7 +73,7 @@ pub struct SessionInfo {
 ///   the coordinator submits a batch).
 pub fn open(db_path: &Path) -> Result<Connection> {
     if let Some(parent) = db_path.parent() {
-        std::fs::create_dir_all(parent)?;
+        crate::backend::FsBackend::create_dir_all(parent)?;
     }
     let mut conn = Connection::open(db_path)?;
     {

@@ -104,7 +104,7 @@ impl<T: std::io::Read + std::io::Seek> ReadSeek for T {}
 /// Opens content for reading as a byte stream.
 ///
 /// Implementations:
-/// - [`FileReader`]: desktop/CLI/tests, `std::fs::File` (unchanged behavior).
+/// - [`crate::backend::FsBackend`]: desktop/CLI/tests, `std::fs::File`.
 /// - Android bridge: wraps a ParcelFileDescriptor handed over JNI; the FD is
 ///   owned by the returned reader and closed on drop.
 ///
@@ -114,44 +114,13 @@ impl<T: std::io::Read + std::io::Seek> ReadSeek for T {}
 pub trait ContentReader: Send + Sync {
     /// Open the source for reading. Returns an error the caller can map to
     /// "unreadable/changed" without distinguishing why.
-    fn open(&self, id: &SourceId) -> std::io::Result<Box<dyn std::io::Read + Send>>;
+    fn open_read(&self, id: &SourceId) -> std::io::Result<Box<dyn std::io::Read + Send>>;
 
     /// Open a seekable stream when the provider supports it. `None` means the
-    /// caller must use `open` and consume sequentially; real access errors
+    /// caller must use `open_read` and consume sequentially; real access errors
     /// must be returned as errors, not disguised as unsupported seeking.
     fn open_seekable(&self, _id: &SourceId) -> std::io::Result<Option<Box<dyn ReadSeek + Send>>> {
         Ok(None)
-    }
-}
-
-/// Filesystem-backed reader: the desktop default.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct FileReader;
-
-impl ContentReader for FileReader {
-    fn open(&self, id: &SourceId) -> std::io::Result<Box<dyn std::io::Read + Send>> {
-        match id {
-            SourceId::Path { path } => {
-                std::fs::File::open(path).map(|f| Box::new(f) as Box<dyn std::io::Read + Send>)
-            }
-            // A URI is not a path. Opening it through the filesystem would
-            // silently hash the wrong bytes (or fail confusingly); refuse
-            // loudly instead.
-            _ => Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "non-path source requires a platform reader",
-            )),
-        }
-    }
-
-    fn open_seekable(&self, id: &SourceId) -> std::io::Result<Option<Box<dyn ReadSeek + Send>>> {
-        match id {
-            SourceId::Path { path } => Ok(Some(Box::new(std::fs::File::open(path)?))),
-            _ => Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "non-path source requires a platform reader",
-            )),
-        }
     }
 }
 
@@ -161,6 +130,7 @@ pub type SharedReader = Arc<dyn ContentReader>;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::FsBackend;
     use std::io::Read;
 
     #[test]
@@ -189,9 +159,9 @@ mod tests {
                 .to_string(),
         };
         assert!(!saf.is_path());
-        // FileReader refuses non-path ids instead of guessing.
-        let kind = FileReader
-            .open(&ms)
+        // FsBackend refuses non-path ids instead of guessing.
+        let kind = FsBackend
+            .open_read(&ms)
             .err()
             .map(|e| e.kind())
             .unwrap_or(std::io::ErrorKind::Other);
@@ -199,11 +169,11 @@ mod tests {
     }
 
     #[test]
-    fn file_reader_streams_real_file() {
+    fn filesystem_backend_streams_real_file() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("x.txt");
         std::fs::write(&p, b"hello").unwrap();
-        let mut r = FileReader.open(&SourceId::Path { path: p }).unwrap();
+        let mut r = FsBackend.open_read(&SourceId::Path { path: p }).unwrap();
         let mut buf = String::new();
         r.read_to_string(&mut buf).unwrap();
         assert_eq!(buf, "hello");

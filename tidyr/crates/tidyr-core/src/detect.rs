@@ -145,16 +145,16 @@ pub fn common_candidates(home: &Path) -> Vec<Candidate> {
 pub fn shallow_stats(dir: &Path, deadline: Instant) -> Option<(u64, u64)> {
     let mut files = 0u64;
     let mut bytes = 0u64;
-    let entries = std::fs::read_dir(dir).ok()?;
+    let cancel = crate::scan::CancelFlag::new();
+    let entries = crate::backend::FsBackend::list_directory(dir, &cancel).ok()?;
     for (seen, entry) in entries.enumerate() {
         if seen >= MAX_ENTRIES_PER_FOLDER || Instant::now() >= deadline {
             return None;
         }
         let Ok(entry) = entry else { continue };
-        let Ok(meta) = entry.metadata() else { continue };
-        if meta.is_file() {
+        if entry.kind == crate::backend::EntryKind::File {
             files += 1;
-            bytes += meta.len();
+            bytes += entry.file.size;
         }
     }
     Some((files, bytes))
@@ -175,7 +175,7 @@ pub fn detect_common_folders(
     let mut out = Vec::new();
 
     for cand in common_candidates(home) {
-        if !cand.path.is_dir() {
+        if !crate::backend::FsBackend::is_dir(&cand.path) {
             continue; // Not installed / not present: normal, not an error.
         }
         // Never offer something the engine would refuse to scan.
@@ -204,10 +204,10 @@ pub fn detect_common_folders(
 pub fn refusal_reason(path: &Path, app_data_dir: &Path) -> Option<String> {
     // Existence/shape first: `check_scan_root` tolerates a path that does not
     // exist, so testing it first would label "ghost folder" as "protected".
-    if !path.exists() {
+    if !crate::backend::FsBackend::exists(path) {
         return Some("Folder ini tidak ditemukan.".to_string());
     }
-    if !path.is_dir() {
+    if !crate::backend::FsBackend::is_dir(path) {
         return Some("Ini bukan folder. Pilih folder, bukan berkas.".to_string());
     }
     match safety::check_scan_root(path, app_data_dir) {

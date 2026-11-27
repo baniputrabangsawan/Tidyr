@@ -16,12 +16,31 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 use tidyr_core::apply::{self, ApplyContext};
+use tidyr_core::backend::{BackendDestination, FileBackend, FsBackend, MutationSource};
 use tidyr_core::journal;
 use tidyr_core::keeper::KeeperConfig;
 use tidyr_core::plan;
 use tidyr_core::quarantine::{self, Quarantine};
 use tidyr_core::rules::{OrganizeMode, RulesConfig};
 use tidyr_core::scan::{scan_folder, CancelFlag, ScanProgress};
+use tidyr_core::source::SourceId;
+
+fn move_fixture(from: &Path, to: &Path) {
+    FsBackend::create_dir_all(to.parent().unwrap()).unwrap();
+    FsBackend
+        .move_entry(
+            MutationSource {
+                id: &SourceId::from(from.to_path_buf()),
+                parent: None,
+            },
+            &BackendDestination {
+                parent: SourceId::from(to.parent().unwrap().to_path_buf()),
+                name: to.file_name().unwrap().to_str().unwrap().to_string(),
+            },
+            &CancelFlag::new(),
+        )
+        .unwrap();
+}
 
 /// Deterministic pseudo-random bytes (xorshift64) so fixtures are stable.
 struct Rng(u64);
@@ -340,7 +359,7 @@ fn crash_recovery_mid_apply_and_rollback() {
         plan::Action::Move { from, to } => {
             let hash = quarantine::blake3_file(from).unwrap();
             let size = fs::metadata(from).unwrap().len();
-            quarantine::move_file(from, to).unwrap();
+            move_fixture(from, to);
             serde_json::json!({ "actual_dest": to, "hash": hash, "size": size })
         }
         plan::Action::Quarantine { path, .. } => {
@@ -661,7 +680,7 @@ fn safety_pending_moves_reconcile_before_after_link_copy_and_partial_copy() {
         )
         .unwrap();
         match phase {
-            "moved" => quarantine::move_file(&source, &destination).unwrap(),
+            "moved" => move_fixture(&source, &destination),
             "linked" | "copied" | "partial" => {
                 fs::create_dir_all(destination.parent().unwrap()).unwrap();
                 match phase {
@@ -916,7 +935,7 @@ fn safety_undo_rejects_same_size_replacement_and_never_guesses_siblings() {
         &serde_json::json!({"actual_dest": destination, "hash": hash, "size": 8}),
     )
     .unwrap();
-    quarantine::move_file(&source, &destination).unwrap();
+    move_fixture(&source, &destination);
     journal::mark_done(&conn, id).unwrap();
     fs::write(&destination, b"impostor").unwrap();
     fs::write(root.join("sorted/doc (2).txt"), b"original").unwrap();

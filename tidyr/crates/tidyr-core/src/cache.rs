@@ -15,7 +15,7 @@ use crate::Result;
 /// Open (creating if needed) the cache database at `db_path`.
 pub fn open(db_path: &Path) -> Result<Connection> {
     if let Some(parent) = db_path.parent() {
-        std::fs::create_dir_all(parent)?;
+        crate::backend::FsBackend::create_dir_all(parent)?;
     }
     let conn = Connection::open(db_path)?;
     conn.execute_batch(

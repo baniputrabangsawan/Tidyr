@@ -11,6 +11,7 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
+use tidyr_core::backend::FsBackend;
 use tidyr_core::scan::{self, scan_folder, CancelFlag, ScanProgress};
 use tidyr_core::{apply, cache, dedupe, detect, journal, keeper, plan, quarantine, rules, safety};
 
@@ -102,7 +103,7 @@ async fn validate_folder(app: AppHandle, path: String) -> Result<String, String>
 #[tauri::command]
 async fn detect_folders(app: AppHandle) -> Result<Vec<detect::DetectedFolder>, String> {
     let dir = app_data_dir(&app)?;
-    let last: Option<PathBuf> = std::fs::read_to_string(dir.join("settings.json"))
+    let last: Option<PathBuf> = FsBackend::read_to_string(dir.join("settings.json"))
         .ok()
         .and_then(|d| serde_json::from_str::<Settings>(&d).ok())
         .and_then(|s| s.last_folder.map(PathBuf::from));
@@ -151,7 +152,7 @@ async fn scan_folder_cmd(
     };
     let app_for_events = app.clone();
     let settings_path = dir.join("settings.json");
-    let excluded: Vec<PathBuf> = std::fs::read_to_string(&settings_path)
+    let excluded: Vec<PathBuf> = FsBackend::read_to_string(&settings_path)
         .ok()
         .and_then(|d| serde_json::from_str::<Settings>(&d).ok())
         .map(|s| s.excluded_folders.into_iter().map(PathBuf::from).collect())
@@ -215,7 +216,7 @@ async fn scan_folder_cmd(
             symlink_count: scanned.symlinks.len(),
             empty_count: scanned.empty_files.len(),
         };
-        std::fs::write(
+        FsBackend::write(
             dir.join("last-plan.json"),
             serde_json::to_string(&outcome.plan).map_err(|e| e.to_string())?,
         )
@@ -445,13 +446,13 @@ async fn purge_quarantine(
 }
 
 fn read_plan(dir: &std::path::Path) -> Result<plan::Plan, String> {
-    let data = std::fs::read_to_string(dir.join("last-plan.json"))
+    let data = FsBackend::read_to_string(dir.join("last-plan.json"))
         .map_err(|_| "Rencana tidak ditemukan. Jalankan Analisis dulu.".to_string())?;
     serde_json::from_str(&data).map_err(|_| "Rencana rusak.".to_string())
 }
 
 fn write_plan(dir: &std::path::Path, stored: &plan::Plan) -> Result<(), String> {
-    std::fs::write(
+    FsBackend::write(
         dir.join("last-plan.json"),
         serde_json::to_string(stored).map_err(|e| e.to_string())?,
     )
@@ -483,7 +484,7 @@ async fn get_quarantine_info(app: AppHandle) -> Result<QuarantineInfo, String> {
 async fn open_quarantine_folder(app: AppHandle) -> Result<(), String> {
     let dir = app_data_dir(&app)?;
     let q_dir = dir.join("quarantine");
-    let _ = std::fs::create_dir_all(&q_dir);
+    let _ = FsBackend::create_dir_all(&q_dir);
 
     #[cfg(target_os = "windows")]
     {
@@ -536,7 +537,7 @@ impl Default for Settings {
 async fn get_settings(app: AppHandle) -> Result<Settings, String> {
     let dir = app_data_dir(&app)?;
     let path = dir.join("settings.json");
-    match std::fs::read_to_string(&path) {
+    match FsBackend::read_to_string(&path) {
         Ok(data) => {
             let settings: Settings =
                 serde_json::from_str(&data).map_err(|_| "Pengaturan rusak.".to_string())?;
@@ -552,8 +553,8 @@ async fn get_settings(app: AppHandle) -> Result<Settings, String> {
 async fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
     quarantine::validate_retention_days(settings.retention_days).map_err(|e| e.to_string())?;
     let dir = app_data_dir(&app)?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    std::fs::write(
+    FsBackend::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    FsBackend::write(
         dir.join("settings.json"),
         serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?,
     )

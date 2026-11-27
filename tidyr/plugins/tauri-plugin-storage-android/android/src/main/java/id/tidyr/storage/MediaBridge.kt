@@ -116,6 +116,11 @@ internal class MediaBridge(private val activity: Activity) {
                     } else {
                         json(
                             "uri" to uri.toString(),
+                            "media_id" to ContentUris.parseId(uri),
+                            "display_name" to it.getString(it.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)).orEmpty(),
+                            "relative_path" to it.getString(it.getColumnIndexOrThrow(MediaStore.MediaColumns.RELATIVE_PATH)).orEmpty(),
+                            "mime_type" to it.getString(it.getColumnIndexOrThrow(MediaStore.MediaColumns.MIME_TYPE)).orEmpty(),
+                            "favorite" to it.nullableLong(it.getColumnIndexOrThrow(MediaStore.MediaColumns.IS_FAVORITE))?.let { value -> value != 0L },
                             "state" to if (it.getInt(it.getColumnIndexOrThrow(MediaStore.MediaColumns.IS_TRASHED)) != 0) {
                                 "trashed"
                             } else {
@@ -180,6 +185,8 @@ internal class MediaBridge(private val activity: Activity) {
             MediaStore.MediaColumns.IS_TRASHED, MediaStore.MediaColumns.SIZE,
             MediaStore.MediaColumns.DATE_MODIFIED, MediaStore.MediaColumns.GENERATION_MODIFIED,
             MediaStore.MediaColumns.DATE_EXPIRES,
+            MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.RELATIVE_PATH,
+            MediaStore.MediaColumns.MIME_TYPE, MediaStore.MediaColumns.IS_FAVORITE,
         )
 
         fun mediaUri(value: String): Uri {

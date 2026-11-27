@@ -51,10 +51,10 @@ pub fn canonicalize_best_effort(path: &Path) -> PathBuf {
 /// Only genuinely missing entries may be resolved lexically. In particular,
 /// a dangling symlink exists but cannot be canonicalized: do not discard it.
 fn canonicalize_existing(path: &Path) -> std::io::Result<Option<PathBuf>> {
-    match path.canonicalize() {
+    match crate::backend::FsBackend::canonicalize(path) {
         Ok(canon) => Ok(Some(canon)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            match path.symlink_metadata() {
+            match crate::backend::FsBackend::symlink_metadata(path) {
                 Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => Ok(None),
                 Err(error) => Err(error),
                 Ok(_) => Err(error),

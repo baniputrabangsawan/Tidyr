@@ -2,21 +2,20 @@
 //! Cleanup decisions and durable operation records stay in tidyr-core.
 
 use std::collections::HashSet;
-use std::fs::File;
-use std::io::{self, Seek};
-use std::os::fd::FromRawFd;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-use serde::{Deserialize, Serialize};
+use crate::android_backend::{Access, SafBackend};
+use serde::Serialize;
 use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager};
-use tauri_plugin_storage_android::StorageExt;
+use tidyr_core::backend::{
+    FileBackend, ListingRoot, MutationSource, QuarantineReceipt, QuarantineTarget,
+};
 use tidyr_core::dedupe::{self, SourceFile};
 use tidyr_core::mobile::{self, CleanupRules, MediaItem, MediaPlan, MediaState, Operation};
 use tidyr_core::scan::{CancelFlag, FileEntry};
-use tidyr_core::source::{ContentReader, ReadSeek, SourceId};
+use tidyr_core::source::SourceId;
 
 #[derive(Default)]
 pub struct MobileTasks {
@@ -38,95 +37,10 @@ impl Drop for Busy<'_> {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Access {
-    images: bool,
-    videos: bool,
-    partial: bool,
-}
-
-#[derive(Deserialize)]
-struct Row {
-    uri: String,
-    media_id: i64,
-    display_name: String,
-    relative_path: String,
-    size: u64,
-    mtime: i64,
-    mime_type: String,
-    favorite: Option<bool>,
-    generation: Option<i64>,
-    provider_version: String,
-}
-#[derive(Deserialize)]
-struct Page {
-    items: Vec<Row>,
-    next_offset: Option<u64>,
-    access: Access,
-}
-#[derive(Deserialize)]
-struct States {
-    items: Vec<MediaState>,
-}
-#[derive(Deserialize)]
-struct Consent {
-    approved: bool,
-}
 #[derive(Serialize)]
 pub struct ScanResult {
     plan: MediaPlan,
     access: Access,
-}
-
-pub(crate) fn call<T: serde::de::DeserializeOwned>(
-    app: &AppHandle,
-    method: &str,
-    args: serde_json::Value,
-) -> Result<T, String> {
-    app.storage_android()
-        .call(method, args)
-        .map_err(|e| e.to_string())
-}
-
-#[derive(Clone)]
-pub(crate) struct NativeReader(pub(crate) AppHandle);
-impl NativeReader {
-    pub(crate) fn file(&self, source: &SourceId) -> io::Result<File> {
-        let uri = match source {
-            SourceId::MediaStore { uri, .. } | SourceId::Saf { uri, .. } => uri,
-            SourceId::Path { .. } => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "filesystem source in Android scan",
-                ))
-            }
-        };
-        #[derive(Deserialize)]
-        struct Descriptor {
-            fd: i32,
-        }
-        let descriptor: Descriptor =
-            call(&self.0, "openMedia", json!({"uri":uri})).map_err(io::Error::other)?;
-        if descriptor.fd < 0 {
-            return Err(io::Error::other("invalid native descriptor"));
-        }
-        // The Kotlin bridge calls detachFd: this is the sole owner, including
-        // every error/cancellation path, and File::drop closes the descriptor.
-        Ok(unsafe { File::from_raw_fd(descriptor.fd) })
-    }
-}
-impl ContentReader for NativeReader {
-    fn open(&self, source: &SourceId) -> io::Result<Box<dyn io::Read + Send>> {
-        Ok(Box::new(self.file(source)?))
-    }
-    fn open_seekable(&self, source: &SourceId) -> io::Result<Option<Box<dyn ReadSeek + Send>>> {
-        let mut file = self.file(source)?;
-        match file.stream_position() {
-            Ok(_) => Ok(Some(Box::new(file))),
-            Err(error) if error.raw_os_error() == Some(29) => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
 }
 
 pub(crate) async fn worker<T: Send + 'static>(
@@ -171,23 +85,9 @@ fn inspect<'a>(
     app: &AppHandle,
     items: impl IntoIterator<Item = &'a MediaItem>,
 ) -> Result<Vec<MediaState>, String> {
-    let mut states = Vec::new();
-    let mut uris = Vec::with_capacity(200);
-    for item in items {
-        if let SourceId::MediaStore { uri, .. } = &item.source {
-            uris.push(uri);
-        }
-        if uris.len() == 200 {
-            let result: States = call(app, "inspectMedia", json!({"uris":uris}))?;
-            states.extend(result.items);
-            uris.clear();
-        }
-    }
-    if !uris.is_empty() {
-        let result: States = call(app, "inspectMedia", json!({"uris":uris}))?;
-        states.extend(result.items);
-    }
-    Ok(states)
+    SafBackend(app.clone())
+        .inspect_media(items.into_iter().map(|item| &item.source))
+        .map_err(|error| error.to_string())
 }
 
 fn reconcile_operation(
@@ -197,7 +97,7 @@ fn reconcile_operation(
     cancel: &CancelFlag,
 ) -> Result<Operation, String> {
     let mut states = inspect(app, operation.items.iter().map(|entry| &entry.item))?;
-    let reader = NativeReader(app.clone());
+    let reader = SafBackend(app.clone());
     for entry in &operation.items {
         let SourceId::MediaStore { uri, .. } = &entry.item.source else {
             continue;
@@ -221,15 +121,9 @@ fn reconcile_operation(
 #[tauri::command]
 pub async fn mobile_permissions(app: AppHandle, request: bool) -> Result<Access, String> {
     worker(app, move |app, _, _| {
-        call(
-            app,
-            if request {
-                "requestAccess"
-            } else {
-                "permissions"
-            },
-            json!({}),
-        )
+        SafBackend(app.clone())
+            .access(request)
+            .map_err(|error| error.to_string())
     })
     .await
 }
@@ -246,62 +140,60 @@ pub async fn mobile_scan(
         }
         // Invalidate the previous approvable plan before scanning new sources.
         *tasks.plan.lock().map_err(|_| "Gagal mengakses rencana.")? = None;
-        let mut offset = 0;
         let mut items = Vec::new();
+        let backend = SafBackend(app.clone());
         let mut identities = HashSet::new();
-        let access = loop {
-            if cancel.is_cancelled() {
-                return Err(super::SCAN_CANCELLED.into());
+        for entry in backend
+            .list(ListingRoot::MediaStore, cancel)
+            .map_err(|e| e.to_string())?
+        {
+            let row = entry.map_err(|e| e.to_string())?;
+            let source = row.source;
+            if !identities.insert(source.clone()) {
+                return Err("Galeri berubah selama pindaian. Pindai ulang.".into());
             }
-            let page: Page = call(app, "queryMedia", json!({"offset":offset,"limit":200}))?;
-            for row in page.items {
-                let source = SourceId::MediaStore {
-                    uri: row.uri,
-                    media_id: row.media_id,
-                };
-                if !identities.insert(source.clone()) {
-                    return Err("Galeri berubah selama pindaian. Pindai ulang.".into());
-                }
-                let segments: Vec<_> = row.relative_path.split('/').collect();
-                let in_scope = match scope.as_str() {
-                    "whatsapp" => mobile::is_whatsapp_path(&row.relative_path),
-                    "screenshots" => segments
-                        .iter()
-                        .any(|s| s.eq_ignore_ascii_case("Screenshots")),
-                    _ => true,
-                };
-                if in_scope && row.size > 0 {
-                    items.push(MediaItem {
-                        source,
-                        display_name: row.display_name,
-                        relative_path: row.relative_path,
-                        size: row.size,
-                        mtime: row.mtime,
-                        original_verified: row.mime_type.starts_with("video/"),
-                        mime_type: row.mime_type,
-                        favorite: row.favorite,
-                        generation: row.generation,
-                        provider_version: Some(row.provider_version),
-                        hash: None,
-                    });
-                }
+            let in_scope = match scope.as_str() {
+                "whatsapp" => mobile::is_whatsapp_path(&row.relative_path),
+                "screenshots" => row
+                    .relative_path
+                    .split('/')
+                    .any(|segment| segment.eq_ignore_ascii_case("Screenshots")),
+                _ => true,
+            };
+            if in_scope && row.file.size > 0 {
+                let display_name = row
+                    .file
+                    .path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .ok_or("Nama media tidak tersedia.")?
+                    .to_owned();
+                items.push(MediaItem {
+                    source,
+                    display_name,
+                    relative_path: row.relative_path,
+                    size: row.file.size,
+                    mtime: row.file.mtime,
+                    original_verified: row.mime_type.starts_with("video/"),
+                    mime_type: row.mime_type,
+                    favorite: row.favorite,
+                    generation: row.generation,
+                    provider_version: row.provider_version,
+                    hash: None,
+                });
             }
             let _ = app.emit(
                 "tidyr://mobile-progress",
                 json!({"phase":"memindai","done":items.len(),"total":0}),
             );
-            match page.next_offset {
-                Some(next) if next > offset => offset = next,
-                Some(_) => return Err("Urutan pindaian tidak valid.".into()),
-                None => break page.access,
-            }
-        };
+        }
+        let access = backend.access(false).map_err(|e| e.to_string())?;
         let sources: Vec<_> = items
             .iter()
             .map(|item| SourceFile {
                 source: item.source.clone(),
                 metadata: FileEntry {
-                    path: PathBuf::from(&item.relative_path).join(&item.display_name),
+                    path: std::path::PathBuf::from(&item.relative_path).join(&item.display_name),
                     size: item.size,
                     mtime: item.mtime,
                     is_readonly: false,
@@ -309,7 +201,7 @@ pub async fn mobile_scan(
                 },
             })
             .collect();
-        let reader = NativeReader(app.clone());
+        let reader = backend;
         let groups = hash_pool()?
             .install(|| {
                 dedupe::find_source_duplicates(&sources, &reader, None, cancel, &|done, total| {
@@ -360,7 +252,7 @@ pub async fn mobile_cancel(app: AppHandle) -> Result<(), String> {
         .lock()
         .map_err(|_| "Gagal mengakses pekerjaan.")?
         .cancel();
-    tokio::task::spawn_blocking(move || call::<serde_json::Value>(&app, "cancelReads", json!({})))
+    tokio::task::spawn_blocking(move || SafBackend(app).cancel_reads().map_err(|e| e.to_string()))
         .await
         .map_err(|e| e.to_string())??;
     Ok(())
@@ -405,7 +297,7 @@ pub async fn mobile_keeper(
         plan.set_keeper(&group_id, index)
             .map_err(|e| e.to_string())?;
         // A former keeper can become a cleanup candidate after this change.
-        let reader = NativeReader(app.clone());
+        let reader = SafBackend(app.clone());
         for action in &plan.actions {
             let item = &mut plan.items[action.index];
             if item.hash.is_none() {
@@ -430,7 +322,7 @@ fn revalidate(app: &AppHandle, plan: &MediaPlan, cancel: &CancelFlag) -> Result<
         .collect();
     let items: Vec<_> = selected.iter().map(|&i| plan.items[i].clone()).collect();
     let states = inspect(app, &items)?;
-    let reader = NativeReader(app.clone());
+    let reader = SafBackend(app.clone());
     for item in &items {
         let SourceId::MediaStore { uri, .. } = &item.source else {
             return Err("Sumber media tidak valid.".into());
@@ -485,7 +377,7 @@ pub async fn mobile_apply(
             return Err("large-batch-confirmation-required".into());
         }
         // Every keeper needs the same hash proof as its nonkeeper members.
-        let reader = NativeReader(app.clone());
+        let reader = SafBackend(app.clone());
         for group in &plan.groups {
             let item = &mut plan.items[group.keeper];
             if item.hash.is_none() {
@@ -506,18 +398,16 @@ pub async fn mobile_apply(
             }
             let ids: Vec<_> = batch.iter().map(|i| i.id).collect();
             mobile::awaiting_consent(&mut conn, &id, &ids, false).map_err(|e| e.to_string())?;
-            let uris: Vec<_> = batch
+            let sources: Vec<_> = batch
                 .iter()
-                .filter_map(|i| match &i.item.source {
-                    SourceId::MediaStore { uri, .. } => Some(uri),
-                    _ => None,
+                .map(|item| MutationSource {
+                    id: &item.item.source,
+                    parent: None,
                 })
                 .collect();
-            let consent: Result<Consent, _> =
-                call(app, "trashMedia", json!({"uris":uris,"trashed":true}));
-            // A transport failure leaves durable pending state for recovery.
-            if let Ok(result) = consent {
-                if !result.approved {
+            let consent = reader.quarantine(&sources, QuarantineTarget::SystemTrash, cancel);
+            if let Ok(QuarantineReceipt::Consent { approved }) = consent {
+                if !approved {
                     break;
                 }
             } else {
@@ -560,17 +450,17 @@ pub async fn mobile_undo(app: AppHandle, operation_id: String) -> Result<Operati
             let ids: Vec<_> = batch.iter().map(|i| i.id).collect();
             mobile::awaiting_consent(&mut conn, &operation_id, &ids, true)
                 .map_err(|e| e.to_string())?;
-            let uris: Vec<_> = batch
+            let sources: Vec<_> = batch
                 .iter()
-                .filter_map(|i| match &i.item.source {
-                    SourceId::MediaStore { uri, .. } => Some(uri),
-                    _ => None,
+                .map(|item| MutationSource {
+                    id: &item.item.source,
+                    parent: None,
                 })
                 .collect();
-            let result: Result<Consent, _> =
-                call(app, "trashMedia", json!({"uris":uris,"trashed":false}));
+            let result =
+                SafBackend(app.clone()).restore(&sources, QuarantineTarget::SystemTrash, cancel);
             match result {
-                Ok(result) if result.approved => {}
+                Ok(QuarantineReceipt::Consent { approved: true }) => {}
                 _ => break,
             }
         }
@@ -586,7 +476,9 @@ pub async fn mobile_pick_documents(
     tree: bool,
 ) -> Result<serde_json::Value, String> {
     worker(app, move |app, _, _| {
-        call(app, "pickDocuments", json!({"tree":tree}))
+        SafBackend(app.clone())
+            .pick_documents(tree)
+            .map_err(|e| e.to_string())
     })
     .await
 }

@@ -88,7 +88,7 @@ pub fn already_organized(entry: &FileEntry, root: &Path, dest: &Path) -> bool {
 /// Never overwrites; purely lexical (checks the filesystem, no writes).
 pub fn suffixed_destination(dir: &Path, file_name: &str) -> PathBuf {
     let candidate = dir.join(file_name);
-    if !candidate.exists() {
+    if !crate::backend::FsBackend::exists(&candidate) {
         return candidate;
     }
     let (stem, ext) = split_name(file_name);
@@ -99,7 +99,7 @@ pub fn suffixed_destination(dir: &Path, file_name: &str) -> PathBuf {
             None => format!("{stem} ({n})"),
         };
         let p = dir.join(next);
-        if !p.exists() {
+        if !crate::backend::FsBackend::exists(&p) {
             return p;
         }
         n += 1;

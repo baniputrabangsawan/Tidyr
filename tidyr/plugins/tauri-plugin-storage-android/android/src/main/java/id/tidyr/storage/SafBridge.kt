@@ -71,6 +71,30 @@ internal class SafBridge(private val activity: Activity, private val media: Medi
 
     fun readableUri(value: String): Uri = localUri(value).also(::requirePersistedRead)
 
+    fun requireIdentity(value: String, treeValue: String): Uri {
+        val uri = readableUri(value)
+        val tree = readableUri(treeValue)
+        val sameGrant = uri.authority == tree.authority &&
+            if (DocumentsContract.isTreeUri(tree)) {
+                DocumentsContract.isTreeUri(uri) &&
+                    DocumentsContract.getTreeDocumentId(uri) == DocumentsContract.getTreeDocumentId(tree)
+            } else {
+                uri == tree
+            }
+        if (!sameGrant) throw StorageFailure("Identitas dokumen tidak cocok dengan izin sumber.", "E_SAF_GRANT")
+        if (uri.authority == EXTERNAL_STORAGE && DocumentsContract.isTreeUri(uri) &&
+            DocumentsContract.isDocumentUri(activity, uri)
+        ) {
+            val root = DocumentsContract.buildDocumentUriUsingTree(uri, DocumentsContract.getTreeDocumentId(uri))
+            if (DocumentsContract.getDocumentId(uri) != DocumentsContract.getTreeDocumentId(uri) &&
+                !DocumentsContract.isChildDocument(resolver, root, uri)
+            ) {
+                throw StorageFailure("Dokumen berada di luar izin sumber.", "E_SAF_GRANT")
+            }
+        }
+        return uri
+    }
+
     private fun localUri(value: String): Uri {
         val uri = Uri.parse(value)
         if (uri.scheme != ContentResolver.SCHEME_CONTENT || uri.authority !in LOCAL_AUTHORITIES ||
@@ -216,6 +240,12 @@ internal class SafBridge(private val activity: Activity, private val media: Medi
             val uri = writableDocument(created.toString())
             val info = metadata(uri, CancellationSignal())
                 ?: throw StorageFailure("Hasil pembuatan dokumen tidak dapat diverifikasi.", "E_UNKNOWN")
+            if (info.getString("display_name") != name ||
+                info.getString("mime_type") != mime
+            ) {
+                throw StorageFailure("Identitas hasil pembuatan berbeda dari tujuan jurnal.", "E_UNKNOWN")
+            }
+            requireImmediateChild(parent, uri, CancellationSignal())
             if (mime != DocumentsContract.Document.MIME_TYPE_DIR) unwrittenDocuments.add(uri.toString())
             json("uri" to uri.toString(), "display_name" to info.getString("display_name"))
         }
@@ -269,11 +299,51 @@ internal class SafBridge(private val activity: Activity, private val media: Medi
             val actual = writableDocument(moved.toString())
             val result = metadata(actual, CancellationSignal())
                 ?: throw StorageFailure("Hasil pemindahan tidak dapat diverifikasi; periksa jurnal.", "E_UNKNOWN")
+            if (result.getString("display_name") != info.getString("display_name")) {
+                throw StorageFailure("Nama hasil pemindahan berbeda dari tujuan jurnal.", "E_UNKNOWN")
+            }
+            requireImmediateChild(targetParent, actual, CancellationSignal())
+            json("uri" to actual.toString(), "display_name" to result.getString("display_name"))
+        }
+
+    fun rename(value: String, parentValue: String, name: String, signal: CancellationSignal): JSObject =
+        synchronized(MUTATION_LOCK) {
+            requireName(name)
+            val uri = writableDocument(value)
+            val parent = writableDocument(parentValue)
+            val sourceId = DocumentsContract.getDocumentId(uri)
+            val parentId = DocumentsContract.getDocumentId(parent)
+            if (!sourceId.contains(':') || !parentId.contains(':') ||
+                sourceId.substringBefore(':') != parentId.substringBefore(':')
+            ) {
+                throw StorageFailure("Penggantian nama memerlukan induk pada volume lokal yang sama.", "E_UNSUPPORTED")
+            }
+            val info = metadata(uri, signal)
+                ?: throw StorageFailure("Dokumen tidak ditemukan.", "E_NOT_FOUND")
+            if (info.getString("mime_type") == DocumentsContract.Document.MIME_TYPE_DIR ||
+                info.getLong("flags") and DocumentsContract.Document.FLAG_SUPPORTS_RENAME.toLong() == 0L
+            ) {
+                throw StorageFailure("Penyedia tidak mendukung penggantian nama dokumen.", "E_UNSUPPORTED")
+            }
+            requireDirectory(parent, signal)
+            requireImmediateChild(parent, uri, signal)
+            requireVacant(parent, name, signal)
+            signal.throwIfCanceled()
+            // Never move, overwrite, or copy/delete as a rename fallback.
+            val renamed = DocumentsContract.renameDocument(resolver, uri, name)
+                ?: throw StorageFailure("Hasil penggantian nama tidak diketahui; periksa jurnal.", "E_UNKNOWN")
+            val actual = writableDocument(renamed.toString())
+            val result = metadata(actual, CancellationSignal())
+                ?: throw StorageFailure("Hasil penggantian nama tidak dapat diverifikasi.", "E_UNKNOWN")
+            if (result.getString("display_name") != name) {
+                throw StorageFailure("Nama hasil berbeda dari tujuan jurnal.", "E_UNKNOWN")
+            }
+            requireImmediateChild(parent, actual, CancellationSignal())
             json("uri" to actual.toString(), "display_name" to result.getString("display_name"))
         }
 
     /** Called only by Rust after journal retention and full-content verification. */
-    fun deleteQuarantined(value: String, signal: CancellationSignal): JSObject =
+    fun deleteQuarantined(value: String, rootValue: String, signal: CancellationSignal): JSObject =
         synchronized(MUTATION_LOCK) {
             val uri = writableDocument(value)
             val info = metadata(uri, signal)
@@ -287,6 +357,11 @@ internal class SafBridge(private val activity: Activity, private val media: Medi
                 ?: throw StorageFailure("Lokasi karantina tidak dapat dibuktikan.", "E_UNSUPPORTED")
             // The file must be directly below a per-session quarantine directory.
             if (path.size < 4) throw StorageFailure("Dokumen bukan item karantina Tidyr.", "E_PROTECTED")
+            val root = writableDocument(rootValue)
+            if (DocumentsContract.getDocumentId(root) != path[path.size - 2]) {
+                throw StorageFailure("Folder karantina berbeda dari identitas jurnal.", "E_PROTECTED")
+            }
+            requireImmediateChild(root, uri, signal)
             val quarantine = DocumentsContract.buildDocumentUriUsingTree(uri, path[path.size - 3])
             val quarantineInfo = metadata(quarantine, signal)
             if (quarantineInfo?.getString("display_name") != ".Tidyr-quarantine" ||

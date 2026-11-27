@@ -14,10 +14,11 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::backend::FsBackend;
 use crate::dedupe::unchanged_since_scan;
 use crate::journal;
 use crate::plan::{Action, Plan, PlanAction};
-use crate::quarantine::{move_file, verify_file, Quarantine};
+use crate::quarantine::{verify_file, Quarantine};
 use crate::rules::suffixed_destination;
 use crate::safety;
 use crate::{Error, Result};
@@ -243,8 +244,12 @@ fn execute_one(
                 }), Some(rec)))
             }
             Action::DeleteEmptyDir { path } => {
-                let metadata = std::fs::symlink_metadata(path)?;
-                if !metadata.is_dir() || std::fs::read_dir(path)?.next().is_some() {
+                let metadata = FsBackend::symlink_metadata(path)?;
+                if !metadata.is_dir()
+                    || FsBackend::list_directory(path, &crate::scan::CancelFlag::new())?
+                        .next()
+                        .is_some()
+                {
                     return Err(Error::ChangedSinceScan(path.clone()));
                 }
                 Ok((serde_json::json!({"version": 1, "directory_existed": true}), None))
@@ -280,7 +285,7 @@ fn execute_one(
                     return Err(Error::ChangedSinceScan(from.clone()));
                 }
                 verify_file(from, snapshot.size, recorded_hash(&undo_data)?)?;
-                move_file(from, &dest)?;
+                FsBackend::move_path(from, &dest)?;
                 verify_file(
                     &dest,
                     undo_data["size"].as_u64().unwrap_or(0),
@@ -297,7 +302,7 @@ fn execute_one(
                     .ok_or_else(|| Error::ActionFailed("quarantine-mapping-missing".to_string()))?;
                 ctx.quarantine.execute_prepared(rec)
             }
-            Action::DeleteEmptyDir { path } => std::fs::remove_dir(path).map_err(Error::Io),
+            Action::DeleteEmptyDir { path } => FsBackend::remove_dir(path).map_err(Error::Io),
             Action::TrashMedia { .. } => unreachable!(),
         }
     })();
@@ -413,7 +418,7 @@ fn validate_surviving_keeper(
 }
 
 fn available_destination(path: &Path) -> PathBuf {
-    if path.exists() {
+    if FsBackend::exists(path) {
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
         suffixed_destination(parent, name)
@@ -529,7 +534,7 @@ fn undo_one(
             }
             restore_exact(conn, entry.id, &mut data, from, &current)?;
             for dir in created_dirs {
-                match std::fs::remove_dir(dir) {
+                match FsBackend::remove_dir(&dir) {
                     Ok(()) => {}
                     Err(error)
                         if matches!(
@@ -594,12 +599,12 @@ fn undo_one(
                     "directory-inverse-missing; recovery-requires-review".to_string(),
                 ));
             }
-            if path.try_exists()? {
-                if !std::fs::symlink_metadata(path)?.is_dir() {
+            if FsBackend::try_exists(path)? {
+                if !FsBackend::symlink_metadata(path)?.is_dir() {
                     return Err(Error::WouldOverwrite(path.clone()));
                 }
             } else {
-                std::fs::create_dir_all(path)?;
+                FsBackend::create_dir_all(path)?;
             }
             data["restored"] = serde_json::json!(true);
             journal::set_undo_data(conn, entry.id, &data)?;
@@ -636,7 +641,7 @@ fn restore_exact(
     let already_restored = data.get("restored").and_then(|v| v.as_bool()) == Some(true);
     let dest = if let Some(dest) = data.get("restore_dest").and_then(|v| v.as_str()) {
         PathBuf::from(dest)
-    } else if original.try_exists()? && verify_file(original, size, &hash).is_ok() {
+    } else if FsBackend::try_exists(original)? && verify_file(original, size, &hash).is_ok() {
         original.to_path_buf()
     } else {
         available_destination(original)
@@ -647,15 +652,15 @@ fn restore_exact(
     // The restore destination itself is write-ahead, including any suffix.
     data["restore_dest"] = serde_json::json!(dest);
     journal::set_undo_data(conn, entry_id, data)?;
-    if dest.try_exists()? {
+    if FsBackend::try_exists(&dest)? {
         verify_file(&dest, size, &hash)?;
-        if current.try_exists()? && current != dest {
+        if FsBackend::try_exists(current)? && current != dest {
             verify_file(current, size, &hash)?;
-            std::fs::remove_file(current)?;
+            FsBackend::remove_verified_file(current)?;
         }
     } else {
         verify_file(current, size, &hash)?;
-        move_file(current, &dest)?;
+        FsBackend::move_path(current, &dest)?;
         verify_file(&dest, size, &hash)?;
     }
     data["restored"] = serde_json::json!(true);
@@ -669,7 +674,7 @@ fn missing_parent_dirs(destination: &Path) -> Result<Vec<PathBuf>> {
     let mut directories = Vec::new();
     let mut parent = destination.parent();
     while let Some(path) = parent {
-        if path.as_os_str().is_empty() || path.try_exists()? {
+        if path.as_os_str().is_empty() || FsBackend::try_exists(path)? {
             break;
         }
         directories.push(path.to_path_buf());

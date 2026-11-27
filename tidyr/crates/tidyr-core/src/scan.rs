@@ -7,10 +7,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::SystemTime;
 
+use crate::backend::{BackendEntry, EntryKind, FileBackend, FsBackend};
 use serde::{Deserialize, Serialize};
-use walkdir::WalkDir;
 
 /// Metadata for one regular file found during a scan.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -116,28 +115,24 @@ impl CancelFlag {
 /// True for hidden files/dirs: name starts with `.` (Unix) or the hidden/
 /// system attribute is set (Windows).
 pub fn is_hidden(path: &Path) -> bool {
-    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-        if name.starts_with('.') {
-            return true;
-        }
+    if path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with('.'))
+    {
+        return true;
     }
     #[cfg(windows)]
     {
-        is_hidden_windows(path)
+        FsBackend
+            .metadata(&crate::source::SourceId::from(path.to_path_buf()))
+            .map(|entry| entry.hidden)
+            .unwrap_or(false)
     }
     #[cfg(not(windows))]
     {
         false
     }
-}
-
-#[cfg(windows)]
-fn is_hidden_windows(path: &Path) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    // File attributes via metadata: FILE_ATTRIBUTE_HIDDEN (0x2) | SYSTEM (0x4).
-    path.metadata()
-        .map(|m| m.file_attributes() & 0x6 != 0)
-        .unwrap_or(false)
 }
 
 /// Scan `root` recursively. Never follows symlinks. Excludes any paths in
@@ -158,107 +153,86 @@ pub fn scan_folder(
         .map(|p| crate::safety::canonicalize_best_effort(p))
         .collect();
 
-    let walker = WalkDir::new(root)
-        .follow_links(false)
-        .same_file_system(false)
-        .into_iter()
-        .filter_entry(|e| {
-            let path = e.path();
-            if e.file_type().is_dir() && path != root {
-                if is_hidden(path) {
-                    return false;
-                }
-                let canon = crate::safety::canonicalize_best_effort(path);
-                if canon_excluded
-                    .iter()
-                    .any(|ex| &canon == ex || canon.starts_with(ex))
-                {
-                    return false;
-                }
-            }
-            true
-        });
-    for entry in walker {
+    let root_source = crate::source::SourceId::from(root.to_path_buf());
+    let mut next = Some(FsBackend.metadata(&root_source));
+    let mut directories: Vec<(PathBuf, crate::backend::FsEntries<'_>)> = Vec::new();
+    loop {
         if cancel.is_cancelled() {
             break;
         }
-        let entry = match entry {
-            Ok(e) => e,
-            Err(err) => {
-                let p = err.path().unwrap_or(root).to_path_buf();
+        let entry = if let Some(entry) = next.take() {
+            entry
+        } else {
+            loop {
+                let Some((_, entries)) = directories.last_mut() else {
+                    return out;
+                };
+                if let Some(entry) = entries.next() {
+                    break entry;
+                }
+                directories.pop();
+            }
+        };
+        let BackendEntry {
+            file, kind, hidden, ..
+        } = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
                 out.unreadable.push(UnreadableEntry {
-                    path: p,
-                    reason: trim_error(&err.to_string()),
+                    path: FsBackend::listing_error_path(&error)
+                        .map(Path::to_path_buf)
+                        .or_else(|| directories.last().map(|(path, _)| path.clone()))
+                        .unwrap_or_else(|| root.to_path_buf()),
+                    reason: trim_error(&error.to_string()),
                 });
                 continue;
             }
         };
-        let path = entry.path().to_path_buf();
-        let ftype = entry.file_type();
-        if ftype.is_symlink() {
-            out.symlinks.push(SymlinkEntry { path });
-            continue;
-        }
-        if ftype.is_dir() {
-            if path != root {
-                out.dirs.push(path);
+        match kind {
+            EntryKind::Symlink => out.symlinks.push(SymlinkEntry { path: file.path }),
+            EntryKind::Directory => {
+                if file.path != root {
+                    if hidden {
+                        continue;
+                    }
+                    let canon = crate::safety::canonicalize_best_effort(&file.path);
+                    if canon_excluded
+                        .iter()
+                        .any(|excluded| canon.starts_with(excluded))
+                    {
+                        continue;
+                    }
+                    out.dirs.push(file.path.clone());
+                }
+                match FsBackend::list_directory(&file.path, cancel) {
+                    Ok(entries) => directories.push((file.path, entries)),
+                    Err(error) => out.unreadable.push(UnreadableEntry {
+                        path: file.path,
+                        reason: trim_error(&error.to_string()),
+                    }),
+                }
             }
-            continue;
-        }
-        if !ftype.is_file() {
-            continue;
-        }
-        if is_hidden(&path) {
-            continue;
-        }
-        let meta = match entry.metadata() {
-            Ok(m) => m,
-            Err(err) => {
-                out.unreadable.push(UnreadableEntry {
-                    path,
-                    reason: trim_error(&err.to_string()),
-                });
-                continue;
+            EntryKind::File => {
+                if hidden {
+                    continue;
+                }
+                if file.size == 0 {
+                    out.empty_files.push(file.path);
+                    continue;
+                }
+                let seen = progress.files_scanned.fetch_add(1, Ordering::Relaxed) + 1;
+                progress
+                    .bytes_scanned
+                    .fetch_add(file.size, Ordering::Relaxed);
+                if seen.is_multiple_of(200) {
+                    progress.emit();
+                }
+                out.files.push(file);
             }
-        };
-        let size = meta.len();
-        if size == 0 {
-            out.empty_files.push(path);
-            continue;
+            EntryKind::Other => {}
         }
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let seen = progress.files_scanned.fetch_add(1, Ordering::Relaxed) + 1;
-        progress.bytes_scanned.fetch_add(size, Ordering::Relaxed);
-        // Throttle: every 200 files is plenty for a human-readable counter and
-        // keeps event traffic negligible on 100k-file trees.
-        if seen.is_multiple_of(200) {
-            progress.emit();
-        }
-        out.files.push(FileEntry {
-            path,
-            size,
-            mtime,
-            is_readonly: meta.permissions().readonly(),
-            file_id: file_id_of(&meta),
-        });
     }
     out
-}
-
-#[cfg(unix)]
-fn file_id_of(meta: &std::fs::Metadata) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
-    Some(format!("{}:{}", meta.dev(), meta.ino()))
-}
-
-#[cfg(not(unix))]
-fn file_id_of(_meta: &std::fs::Metadata) -> Option<String> {
-    None
 }
 
 /// Keep log output privacy-safe: no full paths, short reason only.

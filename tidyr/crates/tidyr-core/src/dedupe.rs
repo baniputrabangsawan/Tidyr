@@ -15,9 +15,10 @@ use std::path::{Path, PathBuf};
 use rayon::prelude::*;
 use rusqlite::Connection;
 
+use crate::backend::FsBackend;
 use crate::cache;
 use crate::scan::{CancelFlag, FileEntry};
-use crate::source::{ContentReader, FileReader, SourceId};
+use crate::source::{ContentReader, SourceId};
 
 pub const PARTIAL_LEN: u64 = 64 * 1024;
 pub const LARGE_FILE_THRESHOLD: u64 = 1024 * 1024;
@@ -92,7 +93,7 @@ pub fn find_duplicates_with_progress(
         .collect();
     find_resource_duplicates(
         &resources,
-        &FileReader,
+        &FsBackend,
         cache_conn,
         cancel,
         on_progress,
@@ -377,7 +378,7 @@ pub fn partial_hash(
     };
     let key = id.key();
     cached_partial(
-        &FileReader,
+        &FsBackend,
         &id,
         size,
         mtime,
@@ -443,7 +444,7 @@ fn partial_hash_cancellable(
         positioned = file;
         stream = &mut positioned;
     } else {
-        sequential = reader.open(id)?;
+        sequential = reader.open_read(id)?;
         read_exact_chunk(&mut *sequential, &mut buf[..head], cancel)?;
         hasher.update(&buf[..head]);
         if size > LARGE_FILE_THRESHOLD {
@@ -486,7 +487,7 @@ pub fn full_hash(
             return Some(hash);
         }
     }
-    let hash = full_hash_with(&FileReader, &id)?;
+    let hash = full_hash_with(&FsBackend, &id)?;
     if let Some(conn) = cache_conn {
         let partial = cache::get_partial(conn, &key, size, mtime).unwrap_or_default();
         let _ = cache::put(conn, &key, size, mtime, &hash, &partial);
@@ -515,7 +516,7 @@ fn hash_stream(
     cancel: &CancelFlag,
 ) -> io::Result<(String, u64)> {
     check_cancel(cancel)?;
-    let mut stream = reader.open(id)?;
+    let mut stream = reader.open_read(id)?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = [0; BUFFER_LEN];
     let mut length = 0;
@@ -533,7 +534,7 @@ fn hash_stream(
 /// Desktop full hash without the SQLite cache.
 pub fn full_hash_nocache(path: &Path) -> Option<String> {
     full_hash_with(
-        &FileReader,
+        &FsBackend,
         &SourceId::Path {
             path: path.to_path_buf(),
         },
@@ -549,7 +550,7 @@ pub fn verify_byte_equal(files: &[FileEntry]) -> bool {
     let cancel = CancelFlag::new();
     files[1..].iter().all(|other| {
         other.size == first.size
-            && byte_equal_with(&FileReader, &id, &other.source_id(), &cancel).unwrap_or(false)
+            && byte_equal_with(&FsBackend, &id, &other.source_id(), &cancel).unwrap_or(false)
     })
 }
 
@@ -562,8 +563,8 @@ pub fn byte_equal_with(
     cancel: &CancelFlag,
 ) -> io::Result<bool> {
     check_cancel(cancel)?;
-    let mut a = reader.open(a)?;
-    let mut b = reader.open(b)?;
+    let mut a = reader.open_read(a)?;
+    let mut b = reader.open_read(b)?;
     let mut left = [0; BUFFER_LEN];
     let mut right = [0; BUFFER_LEN];
     loop {
@@ -629,7 +630,7 @@ mod content_tests {
     }
 
     impl ContentReader for TestReader {
-        fn open(&self, id: &SourceId) -> io::Result<Box<dyn Read + Send>> {
+        fn open_read(&self, id: &SourceId) -> io::Result<Box<dyn Read + Send>> {
             let chunk = match id {
                 SourceId::MediaStore { media_id: 1, .. } => 701,
                 SourceId::MediaStore { media_id: 2, .. } => 8191,
@@ -761,7 +762,7 @@ mod content_tests {
             file.metadata.path = path.clone();
         }
         let error =
-            find_source_duplicates(&files, &FileReader, None, &CancelFlag::new(), &|_, _| {})
+            find_source_duplicates(&files, &FsBackend, None, &CancelFlag::new(), &|_, _| {})
                 .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
@@ -770,7 +771,7 @@ mod content_tests {
     fn full_hash_read_failure_is_not_silently_excluded() {
         struct FailingReader(AtomicUsize);
         impl ContentReader for FailingReader {
-            fn open(&self, _: &SourceId) -> io::Result<Box<dyn Read + Send>> {
+            fn open_read(&self, _: &SourceId) -> io::Result<Box<dyn Read + Send>> {
                 // Partial reads succeed, but the grant is revoked before
                 // the full-hash phase opens either resource.
                 if self.0.fetch_add(1, Ordering::Relaxed) < 2 {
@@ -848,7 +849,7 @@ mod content_tests {
 /// same-size/same-mtime target passed this check and was then moved or
 /// quarantined — acting on a link that points outside the scan root.
 pub fn unchanged_since_scan(path: &Path, size: u64, mtime: i64) -> bool {
-    match std::fs::symlink_metadata(path) {
+    match FsBackend::symlink_metadata(path) {
         Ok(m) if m.file_type().is_file() => {
             if m.len() != size {
                 return false;

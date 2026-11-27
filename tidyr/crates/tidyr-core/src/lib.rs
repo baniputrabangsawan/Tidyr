@@ -11,6 +11,7 @@
 //! 6. No network access (update check lives in the Tauri shell, not here).
 
 pub mod apply;
+pub mod backend;
 pub mod cache;
 pub mod classify;
 pub mod dedupe;

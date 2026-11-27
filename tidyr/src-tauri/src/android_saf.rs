@@ -7,51 +7,19 @@
 
 use std::collections::HashMap;
 
-use serde::Deserialize;
-use serde_json::json;
 use tauri::AppHandle;
+use tidyr_core::backend::{
+    BackendDestination, BackendEntry, EntryKind, FileBackend, ListingRoot, MutationSource,
+    QuarantineReceipt, QuarantineTarget,
+};
 use tidyr_core::dedupe::{self, SourceFile};
 use tidyr_core::saf::{self, ActionKind, Document, MoveRecord, OperationState, SafPlan};
 use tidyr_core::scan::{CancelFlag, FileEntry};
 use tidyr_core::source::SourceId;
 
-use crate::android::{call, database, hash_pool, worker, NativeReader};
+use crate::android::{database, hash_pool, worker};
+use crate::android_backend::{entry_name, SafBackend};
 
-#[derive(Deserialize)]
-struct DocEntry {
-    uri: String,
-    display_name: String,
-    size: u64,
-    mtime: i64,
-    mime_type: String,
-    flags: u64,
-}
-
-#[derive(Deserialize)]
-struct DocPage {
-    items: Vec<DocEntry>,
-    next_offset: Option<u64>,
-}
-
-#[derive(Deserialize)]
-struct Inspected {
-    uri: String,
-    exists: bool,
-    #[serde(default)]
-    parent_uri: Option<String>,
-    #[serde(default)]
-    display_name: String,
-    #[serde(default)]
-    mime_type: String,
-    #[serde(default)]
-    size: u64,
-    #[serde(default)]
-    mtime: i64,
-    #[serde(default)]
-    flags: u64,
-}
-
-const MAX_PAGE: usize = 200;
 const QUARANTINE_DIR: &str = ".Tidyr-quarantine";
 
 fn hash_document(
@@ -59,7 +27,7 @@ fn hash_document(
     source: &SourceId,
     cancel: &CancelFlag,
 ) -> Result<String, String> {
-    let reader = NativeReader(app.clone());
+    let reader = SafBackend(app.clone());
     dedupe::full_hash_with_cancellable(&reader, source, cancel).map_err(|e| e.to_string())
 }
 
@@ -70,65 +38,74 @@ fn inspect_document(
     uri: &str,
     cancel: &CancelFlag,
 ) -> Result<Document, String> {
-    let info: Inspected = call(app, "inspectDocument", json!({"uri": uri}))?;
-    if !info.exists || info.uri != uri {
-        return Err("Dokumen tidak ditemukan atau identitasnya berubah.".into());
+    let source = saf_source(tree_uri, uri);
+    let info = SafBackend(app.clone())
+        .metadata(&source)
+        .map_err(|e| e.to_string())?;
+    document_from_entry(app, info, cancel)
+}
+
+fn saf_source(tree: &str, uri: &str) -> SourceId {
+    SourceId::Saf {
+        uri: uri.to_owned(),
+        tree_uri: tree.to_owned(),
     }
-    let parent_uri = info
-        .parent_uri
-        .ok_or("Folder induk dokumen tidak berada dalam izin yang diberikan.")?;
-    let source = SourceId::Saf {
-        uri: info.uri,
-        tree_uri: tree_uri.to_string(),
-    };
-    let hash = hash_document(app, &source, cancel)?;
+}
+
+fn source_uri(source: &SourceId) -> Result<&str, String> {
+    match source {
+        SourceId::Saf { uri, .. } => Ok(uri),
+        _ => Err("Dokumen bukan sumber SAF.".into()),
+    }
+}
+
+fn document_from_entry(
+    app: &AppHandle,
+    info: BackendEntry,
+    cancel: &CancelFlag,
+) -> Result<Document, String> {
+    let parent_uri = source_uri(
+        info.parent
+            .as_ref()
+            .ok_or("Folder induk dokumen tidak berada dalam izin yang diberikan.")?,
+    )?
+    .to_owned();
+    let display_name = entry_name(&info).map_err(|e| e.to_string())?.to_owned();
+    let hash = hash_document(app, &info.source, cancel)?;
     Ok(Document {
-        source,
+        source: info.source,
         parent_uri,
-        display_name: info.display_name,
+        display_name,
         mime_type: info.mime_type,
-        size: info.size,
-        mtime: info.mtime,
+        size: info.file.size,
+        mtime: info.file.mtime,
         flags: info.flags,
         hash,
     })
 }
 
-/// Every immediate child of `parent_uri`, paged until the provider is done.
-fn list_children(app: &AppHandle, parent_uri: &str) -> Result<Vec<Inspected>, String> {
-    let mut offset = 0u64;
-    let mut out = Vec::new();
-    loop {
-        let page: DocPage = call(
-            app,
-            "queryDocuments",
-            json!({"uri": parent_uri, "offset": offset, "limit": MAX_PAGE}),
-        )?;
-        for item in page.items {
-            out.push(Inspected {
-                exists: true,
-                parent_uri: Some(parent_uri.to_string()),
-                uri: item.uri,
-                display_name: item.display_name,
-                mime_type: item.mime_type,
-                size: item.size,
-                mtime: item.mtime,
-                flags: item.flags,
-            });
-        }
-        match page.next_offset {
-            Some(next) if next > offset => offset = next,
-            Some(_) => return Err("Urutan halaman dokumen tidak valid.".into()),
-            None => break,
+fn child_named(
+    app: &AppHandle,
+    tree: &str,
+    parent_uri: &str,
+    name: &str,
+    cancel: &CancelFlag,
+) -> Result<Option<BackendEntry>, String> {
+    let backend = SafBackend(app.clone());
+    let parent = saf_source(tree, parent_uri);
+    for child in backend
+        .list(ListingRoot::Directory(&parent), cancel)
+        .map_err(|e| e.to_string())?
+    {
+        let child = child.map_err(|e| e.to_string())?;
+        if entry_name(&child)
+            .map_err(|e| e.to_string())?
+            .eq_ignore_ascii_case(name)
+        {
+            return Ok(Some(child));
         }
     }
-    Ok(out)
-}
-
-fn child_named(app: &AppHandle, parent_uri: &str, name: &str) -> Result<Option<Inspected>, String> {
-    Ok(list_children(app, parent_uri)?
-        .into_iter()
-        .find(|child| child.display_name.eq_ignore_ascii_case(name)))
+    Ok(None)
 }
 
 /// Ensure a directory exists under `parent_uri`, journaling the intent first.
@@ -138,29 +115,29 @@ fn ensure_folder(
     plan_id: &str,
     parent_uri: &str,
     name: &str,
+    tree: &str,
+    cancel: &CancelFlag,
 ) -> Result<String, String> {
     let intent =
         saf::record_folder_intent(conn, plan_id, parent_uri, name).map_err(|e| e.to_string())?;
-    if let Some(existing) = child_named(app, parent_uri, name)? {
-        if !existing
-            .mime_type
-            .starts_with("vnd.android.document/directory")
-        {
+    if let Some(existing) = child_named(app, tree, parent_uri, name, cancel)? {
+        if existing.kind != EntryKind::Directory {
             return Err(format!("Nama {name} sudah dipakai berkas, bukan folder."));
         }
-        saf::complete_folder_intent(conn, intent, &existing.uri).map_err(|e| e.to_string())?;
-        return Ok(existing.uri);
+        let uri = source_uri(&existing.source)?;
+        saf::complete_folder_intent(conn, intent, uri).map_err(|e| e.to_string())?;
+        return Ok(uri.to_owned());
     }
-    let created: serde_json::Value = call(
-        app,
-        "createDirectory",
-        json!({"parentUri": parent_uri, "name": name}),
-    )?;
-    let uri = created
-        .get("uri")
-        .and_then(|v| v.as_str())
-        .ok_or("Penyedia tidak mengembalikan identitas folder.")?
-        .to_string();
+    if cancel.is_cancelled() {
+        return Err(crate::SCAN_CANCELLED.into());
+    }
+    let created = SafBackend(app.clone())
+        .create_dir(&BackendDestination {
+            parent: saf_source(tree, parent_uri),
+            name: name.to_owned(),
+        })
+        .map_err(|e| e.to_string())?;
+    let uri = source_uri(&created)?.to_owned();
     saf::complete_folder_intent(conn, intent, &uri).map_err(|e| e.to_string())?;
     Ok(uri)
 }
@@ -170,12 +147,14 @@ fn ensure_destinations(
     conn: &rusqlite::Connection,
     app: &AppHandle,
     plan: &SafPlan,
+    cancel: &CancelFlag,
 ) -> Result<(Option<String>, HashMap<String, String>), String> {
     let first = plan
         .documents
         .first()
         .ok_or("Rencana SAF tidak memiliki dokumen.")?;
     let root = saf::tree_root_document_uri(&first.source).map_err(|e| e.to_string())?;
+    let tree = tree_uri_of(first)?;
     for document in &plan.documents {
         if saf::tree_root_document_uri(&document.source).map_err(|e| e.to_string())? != root {
             return Err("Dokumen rencana berasal dari izin folder berbeda.".into());
@@ -188,13 +167,16 @@ fn ensure_destinations(
     let mut categories: HashMap<String, String> = HashMap::new();
     let mut quarantine = None;
     if needs_quarantine {
-        let quarantine_root = ensure_folder(conn, app, &plan.id, &root, QUARANTINE_DIR)?;
+        let quarantine_root =
+            ensure_folder(conn, app, &plan.id, &root, QUARANTINE_DIR, tree, cancel)?;
         quarantine = Some(ensure_folder(
             conn,
             app,
             &plan.id,
             &quarantine_root,
             &plan.id,
+            tree,
+            cancel,
         )?);
     }
     for action in plan.actions.iter().filter(|a| a.selected) {
@@ -206,7 +188,7 @@ fn ensure_destinations(
             .as_deref()
             .ok_or("Tujuan rapikan tidak diketahui.")?;
         if !categories.contains_key(name) {
-            let uri = ensure_folder(conn, app, &plan.id, &root, name)?;
+            let uri = ensure_folder(conn, app, &plan.id, &root, name, tree, cancel)?;
             categories.insert(name.to_string(), uri);
         }
     }
@@ -249,36 +231,21 @@ pub async fn saf_scan(
         }
         let mut documents = Vec::new();
         let mut seen = std::collections::HashSet::new();
+        let backend = SafBackend(app.clone());
         for parent in &parents {
-            for child in list_children(app, parent)? {
-                if cancel.is_cancelled() {
-                    return Err(crate::SCAN_CANCELLED.into());
-                }
-                if child
-                    .mime_type
-                    .starts_with("vnd.android.document/directory")
-                    || child.size == 0
-                {
+            let parent_source = saf_source(&tree_uri, parent);
+            for child in backend
+                .list(ListingRoot::Directory(&parent_source), cancel)
+                .map_err(|e| e.to_string())?
+            {
+                let child = child.map_err(|e| e.to_string())?;
+                if child.kind == EntryKind::Directory || child.file.size == 0 {
                     continue;
                 }
-                let source = SourceId::Saf {
-                    uri: child.uri.clone(),
-                    tree_uri: tree_uri.clone(),
-                };
-                if !seen.insert(child.uri.clone()) {
+                if !seen.insert(child.source.clone()) {
                     continue;
                 }
-                let hash = hash_document(app, &source, cancel)?;
-                documents.push(Document {
-                    source,
-                    parent_uri: parent.clone(),
-                    display_name: child.display_name,
-                    mime_type: child.mime_type,
-                    size: child.size,
-                    mtime: child.mtime,
-                    flags: child.flags,
-                    hash,
-                });
+                documents.push(document_from_entry(app, child, cancel)?);
             }
         }
         if documents.is_empty() {
@@ -297,7 +264,7 @@ pub async fn saf_scan(
                 },
             })
             .collect();
-        let reader = NativeReader(app.clone());
+        let reader = backend;
         let groups = hash_pool()?
             .install(|| dedupe::find_source_duplicates(&sources, &reader, None, cancel, &|_, _| {}))
             .map_err(|e| {
@@ -372,7 +339,7 @@ pub async fn saf_apply(
         if cancel.is_cancelled() {
             return Err(crate::SCAN_CANCELLED.into());
         }
-        let (quarantine, categories) = ensure_destinations(&conn, app, &plan)?;
+        let (quarantine, categories) = ensure_destinations(&conn, app, &plan, cancel)?;
         let mut done = Vec::new();
         for (index, action) in plan.actions.iter().enumerate() {
             if cancel.is_cancelled() {
@@ -392,7 +359,7 @@ pub async fn saf_apply(
                 tidyr_core::quarantine::now_secs(),
             )
             .map_err(|e| e.to_string())?;
-            let vacant = child_named(app, &target, &current.display_name)?.is_none();
+            let vacant = child_named(app, tree_uri_of(planned)?, &target, &current.display_name, cancel)?.is_none();
             if !vacant {
                 saf::mark_unknown(&conn, record.id).map_err(|e| e.to_string())?;
                 return Err(format!(
@@ -416,15 +383,22 @@ pub async fn saf_apply(
             if cancel.is_cancelled() {
                 break;
             }
-            let moved: Result<serde_json::Value, String> = call(
-                app,
-                "moveDocument",
-                json!({
-                    "uri": current.source_uri(),
-                    "sourceParentUri": current.parent_uri,
-                    "targetParentUri": target,
-                }),
-            );
+            let backend = SafBackend(app.clone());
+            let source_parent = saf_source(tree_uri_of(planned)?, &current.parent_uri);
+            let destination = BackendDestination {
+                parent: saf_source(tree_uri_of(planned)?, &target),
+                name: current.display_name.clone(),
+            };
+            let source = MutationSource { id: &current.source, parent: Some(&source_parent) };
+            let moved = if action.kind == ActionKind::Quarantine {
+                backend.quarantine(&[source], QuarantineTarget::Managed(&destination), cancel)
+                    .and_then(|receipt| match receipt {
+                        QuarantineReceipt::Moved(source) => Ok(source),
+                        QuarantineReceipt::Consent { .. } => Err(std::io::Error::other("unexpected system consent receipt")),
+                    })
+            } else {
+                backend.move_entry(source, &destination, cancel)
+            };
             let moved = match moved {
                 Ok(value) => value,
                 Err(error) => {
@@ -436,11 +410,7 @@ pub async fn saf_apply(
                     ));
                 }
             };
-            let actual_uri = moved
-                .get("uri")
-                .and_then(|v| v.as_str())
-                .ok_or("Penyedia tidak mengembalikan identitas hasil pemindahan.")?;
-            let actual = inspect_document(app, tree_uri_of(planned)?, actual_uri, &CancelFlag::new())?;
+            let actual = inspect_document(app, tree_uri_of(planned)?, source_uri(&moved)?, &CancelFlag::new())?;
             saf::mark_moved(&conn, record.id, &actual, tidyr_core::quarantine::now_secs())
                 .map_err(|e| e.to_string())?;
             done.push(saf::load_operation(&conn, record.id).map_err(|e| e.to_string())?);
@@ -464,19 +434,6 @@ fn tree_uri_of(document: &Document) -> Result<&str, String> {
     }
 }
 
-trait SourceUri {
-    fn source_uri(&self) -> String;
-}
-
-impl SourceUri for Document {
-    fn source_uri(&self) -> String {
-        match &self.source {
-            SourceId::Saf { uri, .. } => uri.clone(),
-            _ => String::new(),
-        }
-    }
-}
-
 #[tauri::command]
 pub async fn saf_undo(app: AppHandle, operation_id: i64) -> Result<MoveRecord, String> {
     worker(app, move |app, _, cancel| {
@@ -494,8 +451,10 @@ pub async fn saf_undo(app: AppHandle, operation_id: i64) -> Result<MoveRecord, S
         let current = inspect_document(app, tree, uri_of(actual)?, cancel)?;
         let vacant = child_named(
             app,
+            tree,
             &record.original.parent_uri,
             &record.original.display_name,
+            cancel,
         )?
         .is_none();
         if !vacant {
@@ -505,17 +464,24 @@ pub async fn saf_undo(app: AppHandle, operation_id: i64) -> Result<MoveRecord, S
         if cancel.is_cancelled() {
             return Err(crate::SCAN_CANCELLED.into());
         }
-        let moved: Result<serde_json::Value, String> = call(
-            app,
-            "moveDocument",
-            json!({
-                "uri": uri_of(actual)?,
-                "sourceParentUri": actual.parent_uri,
-                "targetParentUri": record.original.parent_uri,
-            }),
+        let source_parent = saf_source(tree, &actual.parent_uri);
+        let destination = BackendDestination {
+            parent: saf_source(tree, &record.original.parent_uri),
+            name: record.original.display_name.clone(),
+        };
+        let moved = SafBackend(app.clone()).restore(
+            &[MutationSource {
+                id: &current.source,
+                parent: Some(&source_parent),
+            }],
+            QuarantineTarget::Managed(&destination),
+            cancel,
         );
         let moved = match moved {
-            Ok(value) => value,
+            Ok(QuarantineReceipt::Moved(source)) => source,
+            Ok(QuarantineReceipt::Consent { .. }) => {
+                return Err("Hasil pemulihan SAF tidak valid.".into())
+            }
             Err(error) => {
                 let _ = saf::mark_unknown(&conn, operation_id);
                 return Err(format!(
@@ -523,11 +489,7 @@ pub async fn saf_undo(app: AppHandle, operation_id: i64) -> Result<MoveRecord, S
                 ));
             }
         };
-        let restored_uri = moved
-            .get("uri")
-            .and_then(|v| v.as_str())
-            .ok_or("Penyedia tidak mengembalikan identitas hasil pemulihan.")?;
-        let restored = inspect_document(app, tree, restored_uri, &CancelFlag::new())?;
+        let restored = inspect_document(app, tree, source_uri(&moved)?, &CancelFlag::new())?;
         saf::mark_restored(&conn, operation_id, &restored).map_err(|e| e.to_string())?;
         saf::load_operation(&conn, operation_id).map_err(|e| e.to_string())
     })
@@ -561,8 +523,11 @@ pub async fn saf_purge(
         if cancel.is_cancelled() {
             return Err(crate::SCAN_CANCELLED.into());
         }
-        let result: Result<serde_json::Value, String> =
-            call(app, "deleteDocument", json!({"uri": uri_of(actual)?}));
+        let root = saf_source(
+            tree_uri_of(&candidate.original)?,
+            &candidate.target_parent_uri,
+        );
+        let result = SafBackend(app.clone()).purge(&actual.source, &root, cancel);
         if let Err(error) = result {
             return Err(format!(
                 "Berkas karantina tidak dapat dihapus; status tidak diubah. {error}"
@@ -642,8 +607,8 @@ fn observe_named_document(
     name: &str,
     cancel: &CancelFlag,
 ) -> Result<Option<Document>, String> {
-    match child_named(app, parent, name)? {
-        Some(info) => inspect_document(app, tree, &info.uri, cancel).map(Some),
+    match child_named(app, tree, parent, name, cancel)? {
+        Some(info) => inspect_document(app, tree, source_uri(&info.source)?, cancel).map(Some),
         None => Ok(None),
     }
 }

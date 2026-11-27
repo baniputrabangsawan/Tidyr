@@ -1,0 +1,745 @@
+//! Shared storage I/O seam. Planning, keeper policy, journal authority, and
+//! retention remain in the existing core modules, never in an adapter.
+//!
+//! Mutators require their caller to commit an exact inverse before invoking
+//! them. Capabilities describe provider support, not authorization. Unsupported
+//! operations must return `io::ErrorKind::Unsupported`, never silently copy/delete
+//! a document that the provider cannot move reversibly.
+
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::scan::{CancelFlag, FileEntry};
+use crate::source::{ContentReader, SourceId};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    File,
+    Directory,
+    Symlink,
+    Other,
+}
+
+/// Reuses the existing scan metadata. For URI sources `file.path` is display
+/// context only; all access must use `source`.
+#[derive(Debug, Clone)]
+pub struct BackendEntry {
+    pub source: SourceId,
+    pub file: FileEntry,
+    pub kind: EntryKind,
+    pub parent: Option<SourceId>,
+    pub hidden: bool,
+    pub mime_type: String,
+    pub flags: u64,
+    pub created_at: Option<i64>,
+    pub relative_path: String,
+    pub favorite: Option<bool>,
+    pub generation: Option<i64>,
+    pub provider_version: Option<String>,
+}
+
+/// Collections are listing scopes, not fabricated file identities. MediaStore
+/// collection access is still limited by the platform's current permissions.
+#[derive(Debug, Clone, Copy)]
+pub enum ListingRoot<'a> {
+    Directory(&'a SourceId),
+    MediaStore,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BackendCapabilities {
+    pub list: bool,
+    pub read: bool,
+    pub rename: bool,
+    pub move_entry: bool,
+    pub copy: bool,
+    pub create_dir: bool,
+    pub quarantine: bool,
+    pub system_trash: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct BackendDestination {
+    pub parent: SourceId,
+    pub name: String,
+}
+
+/// Expected parent authority is separate from identity because providers can
+/// change document IDs during moves. No URI is interpreted as a filesystem path.
+#[derive(Debug, Clone, Copy)]
+pub struct MutationSource<'a> {
+    pub id: &'a SourceId,
+    pub parent: Option<&'a SourceId>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum QuarantineTarget<'a> {
+    Managed(&'a BackendDestination),
+    SystemTrash,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuarantineReceipt {
+    /// Native/filesystem operation returned a concrete new identity. The core
+    /// must inspect it before committing successful completion.
+    Moved(SourceId),
+    /// Consent is not proof of success: inspect provider state and reconcile.
+    Consent { approved: bool },
+}
+
+/// `open_read` and seekable reading are inherited from the existing
+/// ContentReader contract, shared with BLAKE3 and byte verification.
+///
+/// Listing is lazy. Adapters retain at most a directory iterator or one native
+/// page, not the entire tree. GAT iterators avoid allocating a boxed iterator for
+/// every filesystem directory while allowing a paged Android implementation.
+pub trait FileBackend: ContentReader {
+    type Entries<'a>: Iterator<Item = io::Result<BackendEntry>> + Send
+    where
+        Self: 'a;
+
+    fn list<'a>(
+        &'a self,
+        root: ListingRoot<'a>,
+        cancel: &'a CancelFlag,
+    ) -> io::Result<Self::Entries<'a>>;
+
+    fn metadata(&self, source: &SourceId) -> io::Result<BackendEntry>;
+    fn capabilities(&self, entry: &BackendEntry) -> BackendCapabilities;
+
+    fn create_dir(&self, destination: &BackendDestination) -> io::Result<SourceId>;
+    fn create_file(
+        &self,
+        destination: &BackendDestination,
+    ) -> io::Result<(SourceId, Box<dyn Write + Send>)>;
+
+    fn rename(
+        &self,
+        source: MutationSource<'_>,
+        name: &str,
+        cancel: &CancelFlag,
+    ) -> io::Result<SourceId>;
+
+    fn move_entry(
+        &self,
+        source: MutationSource<'_>,
+        destination: &BackendDestination,
+        cancel: &CancelFlag,
+    ) -> io::Result<SourceId>;
+
+    fn copy(
+        &self,
+        source: &SourceId,
+        destination: &BackendDestination,
+        cancel: &CancelFlag,
+    ) -> io::Result<SourceId>;
+
+    /// Managed targets accept one source with an exact journaled destination.
+    /// System Trash may submit a bounded batch with real system consent.
+    fn quarantine(
+        &self,
+        sources: &[MutationSource<'_>],
+        target: QuarantineTarget<'_>,
+        cancel: &CancelFlag,
+    ) -> io::Result<QuarantineReceipt>;
+
+    fn restore(
+        &self,
+        sources: &[MutationSource<'_>],
+        target: QuarantineTarget<'_>,
+        cancel: &CancelFlag,
+    ) -> io::Result<QuarantineReceipt>;
+
+    /// Only the existing retention-validated, journaled purge paths may call
+    /// this primitive. The adapter also checks the recorded quarantine root.
+    fn purge(
+        &self,
+        source: &SourceId,
+        quarantine_root: &SourceId,
+        cancel: &CancelFlag,
+    ) -> io::Result<()>;
+}
+
+/// Default desktop/CLI adapter; owns all filesystem content and state I/O.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FsBackend;
+
+/// Copy and hash a stream without buffering the resource in memory.
+pub fn copy_stream(
+    reader: &mut dyn Read,
+    writer: &mut dyn Write,
+    cancel: &CancelFlag,
+) -> io::Result<(u64, String)> {
+    let mut buffer = [0; 64 * 1024];
+    let mut hasher = blake3::Hasher::new();
+    let mut total = 0u64;
+    loop {
+        check_cancel(cancel)?;
+        let count = match reader.read(&mut buffer) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        check_cancel(cancel)?;
+        if count == 0 {
+            break;
+        }
+        total = total
+            .checked_add(count as u64)
+            .ok_or_else(|| io::Error::other("copy byte count overflow"))?;
+        writer.write_all(&buffer[..count])?;
+        hasher.update(&buffer[..count]);
+    }
+    check_cancel(cancel)?;
+    writer.flush()?;
+    check_cancel(cancel)?;
+    Ok((total, hasher.finalize().to_hex().to_string()))
+}
+
+fn check_cancel(cancel: &CancelFlag) -> io::Result<()> {
+    if cancel.is_cancelled() {
+        Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"))
+    } else {
+        Ok(())
+    }
+}
+
+fn path_of(source: &SourceId) -> io::Result<&Path> {
+    source.as_path().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "non-path source requires a platform backend",
+        )
+    })
+}
+
+fn destination_path(destination: &BackendDestination) -> io::Result<PathBuf> {
+    let parent = path_of(&destination.parent)?;
+    let mut components = Path::new(&destination.name).components();
+    if !matches!(components.next(), Some(Component::Normal(_)))
+        || components.next().is_some()
+        || destination.name.contains(['/', '\\'])
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "destination name must be one path component",
+        ));
+    }
+    if !fs::symlink_metadata(parent)?.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "destination parent is not a directory",
+        ));
+    }
+    Ok(parent.join(&destination.name))
+}
+
+fn checked_source<'a>(source: MutationSource<'a>) -> io::Result<&'a Path> {
+    let path = path_of(source.id)?;
+    if let Some(parent) = source.parent {
+        let parent = path_of(parent)?;
+        let actual = path.parent().unwrap_or_else(|| Path::new("."));
+        if fs::canonicalize(actual)? != fs::canonicalize(parent)? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "source parent does not match recorded authority",
+            ));
+        }
+    }
+    Ok(path)
+}
+
+impl ContentReader for FsBackend {
+    fn open_read(&self, source: &SourceId) -> io::Result<Box<dyn Read + Send>> {
+        Ok(Box::new(fs::File::open(path_of(source)?)?))
+    }
+
+    fn open_seekable(
+        &self,
+        source: &SourceId,
+    ) -> io::Result<Option<Box<dyn crate::source::ReadSeek + Send>>> {
+        Ok(Some(Box::new(fs::File::open(path_of(source)?)?)))
+    }
+}
+
+/// One lazy directory iterator; metadata is obtained once per yielded entry.
+pub struct FsEntries<'a> {
+    entries: fs::ReadDir,
+    cancel: &'a CancelFlag,
+}
+
+impl Iterator for FsEntries<'_> {
+    type Item = io::Result<BackendEntry>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.cancel.is_cancelled() {
+            return None;
+        }
+        self.entries.next().map(|entry| {
+            let entry = entry?;
+            let path = entry.path();
+            // DirEntry::metadata does not follow symlinks.
+            let metadata = entry.metadata().map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    ListingError {
+                        path: path.clone(),
+                        error,
+                    },
+                )
+            })?;
+            Ok(entry_from_metadata(path, metadata))
+        })
+    }
+}
+
+#[derive(Debug)]
+struct ListingError {
+    path: PathBuf,
+    error: io::Error,
+}
+
+impl std::fmt::Display for ListingError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.error, formatter)
+    }
+}
+
+impl std::error::Error for ListingError {}
+
+fn entry_from_metadata(path: PathBuf, metadata: fs::Metadata) -> BackendEntry {
+    let kind = if metadata.file_type().is_symlink() {
+        EntryKind::Symlink
+    } else if metadata.is_file() {
+        EntryKind::File
+    } else if metadata.is_dir() {
+        EntryKind::Directory
+    } else {
+        EntryKind::Other
+    };
+    let hidden = hidden_from_metadata(&path, &metadata);
+    let parent = path.parent().map(|path| SourceId::from(path.to_path_buf()));
+    let created_at = metadata.created().ok().and_then(seconds_since_epoch);
+    let file = FileEntry {
+        size: metadata.len(),
+        mtime: metadata
+            .modified()
+            .ok()
+            .and_then(seconds_since_epoch)
+            .unwrap_or(0),
+        is_readonly: metadata.permissions().readonly(),
+        file_id: file_id(&metadata),
+        path: path.clone(),
+    };
+    BackendEntry {
+        source: SourceId::from(path),
+        file,
+        kind,
+        parent,
+        hidden,
+        mime_type: String::new(),
+        flags: 0,
+        created_at,
+        relative_path: String::new(),
+        favorite: None,
+        generation: None,
+        provider_version: None,
+    }
+}
+
+fn seconds_since_epoch(time: SystemTime) -> Option<i64> {
+    time.duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_secs() as i64)
+}
+
+fn hidden_from_metadata(path: &Path, metadata: &fs::Metadata) -> bool {
+    if path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with('.'))
+    {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x6 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = metadata;
+        false
+    }
+}
+
+#[cfg(unix)]
+fn file_id(metadata: &fs::Metadata) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    Some(format!("{}:{}", metadata.dev(), metadata.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_id(_metadata: &fs::Metadata) -> Option<String> {
+    None
+}
+
+impl FileBackend for FsBackend {
+    type Entries<'a> = FsEntries<'a>;
+
+    fn list<'a>(
+        &'a self,
+        root: ListingRoot<'a>,
+        cancel: &'a CancelFlag,
+    ) -> io::Result<Self::Entries<'a>> {
+        let ListingRoot::Directory(source) = root else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "filesystem backend has no MediaStore collection",
+            ));
+        };
+        let path = path_of(source)?;
+        check_cancel(cancel)?;
+        if !fs::symlink_metadata(path)?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "listing root is not a directory",
+            ));
+        }
+        Ok(FsEntries {
+            entries: fs::read_dir(path)?,
+            cancel,
+        })
+    }
+
+    fn metadata(&self, source: &SourceId) -> io::Result<BackendEntry> {
+        let path = path_of(source)?;
+        Ok(entry_from_metadata(
+            path.to_path_buf(),
+            fs::symlink_metadata(path)?,
+        ))
+    }
+
+    fn capabilities(&self, entry: &BackendEntry) -> BackendCapabilities {
+        if !entry.source.is_path() {
+            return BackendCapabilities::default();
+        }
+        let file = entry.kind == EntryKind::File;
+        let directory = entry.kind == EntryKind::Directory;
+        BackendCapabilities {
+            list: directory,
+            read: file,
+            rename: file,
+            move_entry: file,
+            copy: file,
+            create_dir: directory,
+            quarantine: file,
+            system_trash: false,
+        }
+    }
+
+    fn create_dir(&self, destination: &BackendDestination) -> io::Result<SourceId> {
+        let path = destination_path(destination)?;
+        fs::create_dir(&path)?;
+        Ok(SourceId::from(path))
+    }
+
+    fn create_file(
+        &self,
+        destination: &BackendDestination,
+    ) -> io::Result<(SourceId, Box<dyn Write + Send>)> {
+        let path = destination_path(destination)?;
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        Ok((SourceId::from(path), Box::new(file)))
+    }
+
+    fn rename(
+        &self,
+        source: MutationSource<'_>,
+        name: &str,
+        cancel: &CancelFlag,
+    ) -> io::Result<SourceId> {
+        let path = checked_source(source)?;
+        let destination = BackendDestination {
+            parent: SourceId::from(
+                path.parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf(),
+            ),
+            name: name.to_string(),
+        };
+        self.move_entry(source, &destination, cancel)
+    }
+
+    fn move_entry(
+        &self,
+        source: MutationSource<'_>,
+        destination: &BackendDestination,
+        cancel: &CancelFlag,
+    ) -> io::Result<SourceId> {
+        let from = checked_source(source)?;
+        let to = destination_path(destination)?;
+        move_no_replace(from, &to, cancel)?;
+        Ok(SourceId::from(to))
+    }
+
+    fn copy(
+        &self,
+        source: &SourceId,
+        destination: &BackendDestination,
+        cancel: &CancelFlag,
+    ) -> io::Result<SourceId> {
+        let to = destination_path(destination)?;
+        copy_verified(path_of(source)?, &to, cancel, false)?;
+        Ok(SourceId::from(to))
+    }
+
+    fn quarantine(
+        &self,
+        sources: &[MutationSource<'_>],
+        target: QuarantineTarget<'_>,
+        cancel: &CancelFlag,
+    ) -> io::Result<QuarantineReceipt> {
+        let QuarantineTarget::Managed(destination) = target else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "filesystem system trash is not supported",
+            ));
+        };
+        let [source] = sources else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "managed quarantine requires exactly one source",
+            ));
+        };
+        self.move_entry(*source, destination, cancel)
+            .map(QuarantineReceipt::Moved)
+    }
+
+    fn restore(
+        &self,
+        sources: &[MutationSource<'_>],
+        target: QuarantineTarget<'_>,
+        cancel: &CancelFlag,
+    ) -> io::Result<QuarantineReceipt> {
+        self.quarantine(sources, target, cancel)
+    }
+
+    fn purge(
+        &self,
+        source: &SourceId,
+        quarantine_root: &SourceId,
+        cancel: &CancelFlag,
+    ) -> io::Result<()> {
+        check_cancel(cancel)?;
+        let path = path_of(source)?;
+        let root = fs::canonicalize(path_of(quarantine_root)?)?;
+        let parent = fs::canonicalize(path.parent().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "purge source has no parent")
+        })?)?;
+        if !parent.starts_with(&root) || !fs::symlink_metadata(path)?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "purge source is outside the quarantine root or is not a regular file",
+            ));
+        }
+        check_cancel(cancel)?;
+        fs::remove_file(path)
+    }
+}
+
+fn regular_metadata(path: &Path) -> io::Result<fs::Metadata> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "operation requires a regular non-symlink file",
+        ));
+    }
+    Ok(metadata)
+}
+
+fn hash_path(path: &Path, cancel: &CancelFlag) -> io::Result<(u64, String)> {
+    let mut reader = FsBackend.open_read(&SourceId::from(path.to_path_buf()))?;
+    copy_stream(&mut reader, &mut io::sink(), cancel)
+}
+
+fn copy_verified(
+    from: &Path,
+    to: &Path,
+    cancel: &CancelFlag,
+    remove_source: bool,
+) -> io::Result<()> {
+    check_cancel(cancel)?;
+    let metadata = regular_metadata(from)?;
+    let (size, expected) = hash_path(from, cancel)?;
+    if size != metadata.len() {
+        return Err(io::Error::other("source changed before copy"));
+    }
+    let mut source = fs::File::open(from)?;
+    let mut destination = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)?;
+    let result = (|| {
+        let (copied, hash) = copy_stream(&mut source, &mut destination, cancel)?;
+        destination.sync_all()?;
+        let (verified_size, verified_hash) = hash_path(to, cancel)?;
+        if copied != size || hash != expected || verified_size != size || verified_hash != expected
+        {
+            return Err(io::Error::other("copy verification mismatch"));
+        }
+        let current = regular_metadata(from)?;
+        if current.len() != size
+            || file_id(&current) != file_id(&metadata)
+            || hash_path(from, cancel)? != (size, expected)
+        {
+            return Err(io::Error::other("source changed during copy"));
+        }
+        let mtime = filetime::FileTime::from_last_modification_time(&metadata);
+        let atime = filetime::FileTime::from_last_access_time(&metadata);
+        let _ = filetime::set_file_times(to, atime, mtime);
+        if remove_source {
+            check_cancel(cancel)?;
+            clear_readonly(from, &current);
+            fs::remove_file(from)?;
+        }
+        Ok(())
+    })();
+    drop(destination);
+    if result.is_err() {
+        let _ = fs::remove_file(to);
+    }
+    result
+}
+
+fn move_no_replace(from: &Path, to: &Path, cancel: &CancelFlag) -> io::Result<()> {
+    check_cancel(cancel)?;
+    let metadata = regular_metadata(from)?;
+    match fs::hard_link(from, to) {
+        Ok(()) => {
+            let result = (|| {
+                check_cancel(cancel)?;
+                let current = regular_metadata(from)?;
+                let linked = regular_metadata(to)?;
+                if file_id(&current) != file_id(&metadata) || file_id(&linked) != file_id(&metadata)
+                {
+                    return Err(io::Error::other("source changed during move"));
+                }
+                clear_readonly(from, &metadata);
+                fs::remove_file(from)
+            })();
+            if result.is_err() {
+                let _ = fs::remove_file(to);
+            }
+            result
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(error),
+        Err(_) => copy_verified(from, to, cancel, true),
+    }
+}
+
+fn clear_readonly(path: &Path, metadata: &fs::Metadata) {
+    if metadata.permissions().readonly() {
+        let mut permissions = metadata.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        let _ = fs::set_permissions(path, permissions);
+    }
+}
+
+impl FsBackend {
+    pub(crate) fn listing_error_path(error: &io::Error) -> Option<&Path> {
+        error
+            .get_ref()
+            .and_then(|error| error.downcast_ref::<ListingError>())
+            .map(|error| error.path.as_path())
+    }
+
+    pub(crate) fn list_directory<'a>(
+        path: &Path,
+        cancel: &'a CancelFlag,
+    ) -> io::Result<FsEntries<'a>> {
+        check_cancel(cancel)?;
+        Ok(FsEntries {
+            entries: fs::read_dir(path)?,
+            cancel,
+        })
+    }
+
+    /// App-private state I/O is centralized here as well as user-content I/O.
+    pub fn create_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
+        fs::create_dir_all(path)
+    }
+
+    pub fn read_to_string(path: impl AsRef<Path>) -> io::Result<String> {
+        fs::read_to_string(path)
+    }
+
+    pub fn write(path: impl AsRef<Path>, content: impl AsRef<[u8]>) -> io::Result<()> {
+        fs::write(path, content)
+    }
+
+    pub(crate) fn canonicalize(path: &Path) -> io::Result<PathBuf> {
+        fs::canonicalize(path)
+    }
+
+    pub(crate) fn symlink_metadata(path: &Path) -> io::Result<fs::Metadata> {
+        fs::symlink_metadata(path)
+    }
+
+    pub(crate) fn exists(path: &Path) -> bool {
+        path.exists()
+    }
+
+    pub(crate) fn try_exists(path: &Path) -> io::Result<bool> {
+        path.try_exists()
+    }
+
+    pub(crate) fn is_dir(path: &Path) -> bool {
+        path.is_dir()
+    }
+
+    pub(crate) fn remove_dir(path: &Path) -> io::Result<()> {
+        fs::remove_dir(path)
+    }
+
+    /// Remove a verified redundant side of a journaled inverse operation.
+    pub(crate) fn remove_verified_file(path: &Path) -> io::Result<()> {
+        fs::remove_file(path)
+    }
+
+    pub(crate) fn move_path(from: &Path, to: &Path) -> crate::Result<()> {
+        if let Some(parent) = to.parent().filter(|path| !path.as_os_str().is_empty()) {
+            Self::create_dir_all(parent)?;
+        }
+        move_no_replace(from, to, &CancelFlag::new()).map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                crate::Error::WouldOverwrite(to.to_path_buf())
+            } else {
+                crate::Error::Io(error)
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod cross_volume_safety {
+    use super::*;
+
+    #[test]
+    fn safety_copy_fallback_preserves_hash_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let destination = dir.path().join("destination");
+        fs::write(&source, b"copied and verified bytes").unwrap();
+        let hash = hash_path(&source, &CancelFlag::new()).unwrap();
+        copy_verified(&source, &destination, &CancelFlag::new(), true).unwrap();
+        assert_eq!(hash_path(&destination, &CancelFlag::new()).unwrap(), hash);
+        assert!(!source.exists());
+    }
+}

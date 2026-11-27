@@ -151,3 +151,20 @@ Tauri shell and the CLI inherit them automatically.
   - `safety_restore_checks_full_hash_not_size_at_original_or_store`
   - `safety_corrupt_action_category_or_inverse_json_errors_before_undo`
   - `safety_large_batch_requires_explicit_approval_and_counts_moves`
+
+## Shared storage adapters
+
+- `backend::FileBackend` is the single listing/metadata/mutation contract.
+  `ContentReader::open_read` remains the shared streaming read contract used
+  by hashing and verification; there is no legacy FileReader adapter.
+- `FsBackend` owns filesystem content I/O. `SafBackend` owns Android provider
+  I/O and FD ownership; URI identities are never interpreted as paths.
+- Backend capabilities describe supported primitives, not approval. Core
+  plans, write-ahead records, snapshots, keepers, and retention still authorize
+  mutations before an adapter is called.
+- Managed moves never overwrite. Android moves never fall back to copy/delete;
+  copying is a separate operation with a newly created destination and verified
+  bytes. MediaStore Trash/restore keeps real system consent and reconciliation.
+- `tests/backend_contract.rs` covers real no-overwrite copy, move/restore,
+  cancellation without creating an output, symlink identity, URI rejection,
+  quarantine-root purge containment, and streaming short reads/writes.

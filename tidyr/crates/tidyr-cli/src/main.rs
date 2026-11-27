@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context};
 
+use tidyr_core::backend::FsBackend;
 use tidyr_core::scan::{scan_folder, CancelFlag, ScanProgress};
 use tidyr_core::{apply, cache, dedupe, journal, keeper, plan, quarantine, rules, safety};
 
@@ -115,7 +116,7 @@ fn cmd_scan(args: &[String]) -> anyhow::Result<()> {
     )?;
     // Save the plan next to the app data for `tidyr apply`.
     let plan_path = app_data.join("last-plan.json");
-    std::fs::write(&plan_path, serde_json::to_string_pretty(&plan)?)?;
+    FsBackend::write(&plan_path, serde_json::to_string_pretty(&plan)?)?;
     if json_out {
         println!("{}", serde_json::to_string(&plan.summary)?);
     } else {
@@ -140,7 +141,7 @@ fn cmd_apply(args: &[String]) -> anyhow::Result<()> {
             other => return Err(anyhow!("unexpected argument: {other}")),
         }
     }
-    let data = std::fs::read_to_string(plan_path)?;
+    let data = FsBackend::read_to_string(plan_path)?;
     let plan: plan::Plan = serde_json::from_str(&data)?;
     let app_data = app_data_dir();
     safety::check_scan_root(&plan.root, &app_data).map_err(|e| anyhow!("folder ditolak: {e}"))?;
