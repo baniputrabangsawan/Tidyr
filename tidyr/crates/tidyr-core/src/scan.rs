@@ -23,6 +23,17 @@ pub struct FileEntry {
     pub file_id: Option<String>,
 }
 
+impl FileEntry {
+    /// Typed identity for this entry. Desktop entries are path-backed; the
+    /// Android bridge constructs entries with URIs by building the struct
+    /// directly (this helper only covers the filesystem case).
+    pub fn source_id(&self) -> crate::source::SourceId {
+        crate::source::SourceId::Path {
+            path: self.path.clone(),
+        }
+    }
+}
+
 /// A symlink encountered during traversal (never followed).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SymlinkEntry {

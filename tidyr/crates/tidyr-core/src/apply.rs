@@ -173,7 +173,7 @@ fn execute_one(
     plan_action: &PlanAction,
     ctx: &ApplyContext<'_>,
 ) -> ActionOutcome {
-    let path = plan_action.action.target_path().display().to_string();
+    let path = plan_action.action.display_target();
     let done_outcome = |note: &str| ActionOutcome {
         action_id: plan_action.id.clone(),
         path: path.clone(),
@@ -193,12 +193,17 @@ fn execute_one(
         note: note.to_string(),
     };
 
-    // 1. Safety: refuse protected paths.
-    if let Err(e) = safety::check_action_path(plan_action.action.target_path(), ctx.app_data_dir) {
-        return skip(&format!(
-            "Dilewati (dilindungi): {}",
-            short_path(&e.to_string())
-        ));
+    // Safety check only applies to filesystem-backed actions; media items
+    // have no path to protect and their executor is platform-side.
+    if plan_action.action.target_path() != Path::new("") {
+        if let Err(e) =
+            safety::check_action_path(plan_action.action.target_path(), ctx.app_data_dir)
+        {
+            return skip(&format!(
+                "Dilewati (dilindungi): {}",
+                short_path(&e.to_string())
+            ));
+        }
     }
 
     // 2. Journal before execution.
@@ -224,6 +229,13 @@ fn execute_one(
             do_quarantine(path, session_id, ctx, entry_id).map(|n| (n, None))
         }
         Action::DeleteEmptyDir { path } => do_rmdir(path).map(|n| (n, None)),
+        // Desktop executors never trash media: this variant only reaches
+        // apply_plan on Android, where the shell replaces the media step
+        // with a system-dialog coordinator before journaling. Reaching it
+        // here means a wiring bug, and failing loudly is the safe response.
+        Action::TrashMedia { .. } => Err(Error::ActionFailed(
+            "trash-media-requires-android-executor".to_string(),
+        )),
     };
 
     // 4. Mark done (only on success; failures keep done=0 for recovery).
@@ -387,7 +399,7 @@ pub fn undo_session(
         };
         outcomes.push(ActionOutcome {
             action_id: format!("entry-{}", entry.id),
-            path: entry.action.target_path().display().to_string(),
+            path: entry.action.display_target(),
             status,
             note,
         });
@@ -485,6 +497,13 @@ fn undo_one(
                 )),
             }
         }
+        // Trashing media is undone by the Android coordinator (untrash via
+        // createTrashRequest(false)); the filesystem undo path cannot do it,
+        // so it reports the entry honestly instead of pretending success.
+        Action::TrashMedia { .. } => Ok((
+            ActionStatus::Failed,
+            "Pemulihan media dilakukan lewat aplikasi Android.".to_string(),
+        )),
     }
 }
 

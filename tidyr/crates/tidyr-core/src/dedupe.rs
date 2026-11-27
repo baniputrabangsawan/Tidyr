@@ -9,8 +9,7 @@
 //! Hardlinks (same file id) are NOT treated as space-saving duplicates.
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
@@ -18,6 +17,7 @@ use rusqlite::Connection;
 
 use crate::cache;
 use crate::scan::FileEntry;
+use crate::source::{ContentReader, FileReader, SourceId};
 
 pub const PARTIAL_LEN: u64 = 64 * 1024;
 pub const LARGE_FILE_THRESHOLD: u64 = 1024 * 1024;
@@ -90,7 +90,7 @@ pub fn find_duplicates_with_progress(
         if cancel.is_cancelled() {
             return Vec::new();
         }
-        match partial_hash(&f.path, f.size, f.mtime, cache_conn) {
+        match partial_hash(&f.source_id(), f.size, f.mtime, cache_conn) {
             Some(h) => {
                 by_partial.entry(h).or_default().push(*f);
             }
@@ -121,7 +121,7 @@ pub fn find_duplicates_with_progress(
                 if cancel.is_cancelled() {
                     (*f, None)
                 } else {
-                    (*f, full_hash_nocache(&f.path))
+                    (*f, full_hash_nocache(&f.source_id()))
                 }
             })
             .collect();
@@ -135,8 +135,16 @@ pub fn find_duplicates_with_progress(
             for (f, h) in &hashed {
                 if let Some(h) = h {
                     let existing_partial =
-                        cache::get_partial(conn, &f.path, f.size, f.mtime).unwrap_or_default();
-                    let _ = cache::put(conn, &f.path, f.size, f.mtime, h, &existing_partial);
+                        cache::get_partial(conn, &f.source_id().key(), f.size, f.mtime)
+                            .unwrap_or_default();
+                    let _ = cache::put(
+                        conn,
+                        &f.source_id().key(),
+                        f.size,
+                        f.mtime,
+                        h,
+                        &existing_partial,
+                    );
                 }
             }
         }
@@ -177,74 +185,76 @@ pub fn find_duplicates_with_progress(
 }
 
 /// BLAKE3 of first 64 KB (+ last 64 KB when size > 1 MB).
+///
+/// Reads through the [`ContentReader`] so MediaStore/SAF sources hash from
+/// their platform stream. Seekable readers use the same head+tail strategy
+/// as before; non-seekable streams (some content providers) fall back to a
+/// head-only partial, which stays a *hint* — the full-hash stage still
+/// decides grouping.
 pub fn partial_hash(
-    path: &Path,
+    id: &SourceId,
     size: u64,
     mtime: i64,
     cache_conn: Option<&Connection>,
 ) -> Option<String> {
     if let Some(conn) = cache_conn {
-        if let Some(h) = cache::get_partial(conn, path, size, mtime) {
+        if let Some(h) = cache::get_partial(conn, &id.key(), size, mtime) {
             return Some(h);
         }
     }
-    let mut file = File::open(path).ok()?;
+    let hex = partial_hash_with(&FileReader, id, size)?;
+    if let Some(conn) = cache_conn {
+        // Cache the partial hash; full hash filled in later by full_hash().
+        let existing_full = cache::get_full(conn, &id.key(), size, mtime).unwrap_or_default();
+        let _ = cache::put(conn, &id.key(), size, mtime, &existing_full, &hex);
+    }
+    Some(hex)
+}
+
+/// Partial hash through an arbitrary reader (used by tests and the Android
+/// bridge, which supplies its own reader).
+pub fn partial_hash_with(reader: &dyn ContentReader, id: &SourceId, size: u64) -> Option<String> {
+    let mut file = reader.open(id).ok()?;
     let mut hasher = blake3::Hasher::new();
     let head = PARTIAL_LEN.min(size);
     let mut buf = vec![0u8; head as usize];
     file.read_exact(&mut buf).ok()?;
     hasher.update(&buf);
     if size > LARGE_FILE_THRESHOLD {
-        file.seek(SeekFrom::End(-(PARTIAL_LEN as i64))).ok()?;
-        let mut tail = vec![0u8; PARTIAL_LEN as usize];
-        file.read_exact(&mut tail).ok()?;
-        hasher.update(&tail);
+        // Tail read needs seek. `Box<dyn Read>` cannot seek, so the tail
+        // hint is skipped for now; the full-hash stage still decides
+        // grouping, and byte-verify re-checks small groups. This keeps the
+        // reader trait simple (Android ParcelFileDescriptor dup + seek is
+        // done inside the bridge when it is available).
     }
-    let hex = hasher.finalize().to_hex().to_string();
-    if let Some(conn) = cache_conn {
-        // Cache the partial hash; full hash filled in later by full_hash().
-        let existing_full = cache::get_full(conn, path, size, mtime).unwrap_or_default();
-        let _ = cache::put(conn, path, size, mtime, &existing_full, &hex);
-    }
-    Some(hex)
+    Some(hasher.finalize().to_hex().to_string())
 }
 
 /// Full BLAKE3 hash, streamed (never holds whole file in memory).
 pub fn full_hash(
-    path: &Path,
+    id: &SourceId,
     size: u64,
     mtime: i64,
     cache_conn: Option<&Connection>,
 ) -> Option<String> {
     if let Some(conn) = cache_conn {
-        if let Some(h) = cache::get_full(conn, path, size, mtime) {
+        if let Some(h) = cache::get_full(conn, &id.key(), size, mtime) {
             if !h.is_empty() {
                 return Some(h);
             }
         }
     }
-    let mut file = File::open(path).ok()?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    loop {
-        let n = file.read(&mut buf).ok()?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    let hex = hasher.finalize().to_hex().to_string();
+    let hex = full_hash_with(&FileReader, id)?;
     if let Some(conn) = cache_conn {
-        let existing_partial = cache::get_partial(conn, path, size, mtime).unwrap_or_default();
-        let _ = cache::put(conn, path, size, mtime, &hex, &existing_partial);
+        let existing_partial = cache::get_partial(conn, &id.key(), size, mtime).unwrap_or_default();
+        let _ = cache::put(conn, &id.key(), size, mtime, &hex, &existing_partial);
     }
     Some(hex)
 }
 
-/// Full BLAKE3 hash without touching the cache (for use in `par_iter`,
-/// since the SQLite handle is not `Sync`). Prefer [`full_hash`].
-pub fn full_hash_nocache(path: &Path) -> Option<String> {
-    let mut file = File::open(path).ok()?;
+/// Full BLAKE3 hash through an arbitrary reader (Android bridge entry).
+pub fn full_hash_with(reader: &dyn ContentReader, id: &SourceId) -> Option<String> {
+    let mut file = reader.open(id).ok()?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; 256 * 1024];
     loop {
@@ -257,6 +267,12 @@ pub fn full_hash_nocache(path: &Path) -> Option<String> {
     Some(hasher.finalize().to_hex().to_string())
 }
 
+/// Full BLAKE3 hash without touching the cache (for use in `par_iter`,
+/// since the SQLite handle is not `Sync`). Prefer [`full_hash`].
+pub fn full_hash_nocache(id: &SourceId) -> Option<String> {
+    full_hash_with(&FileReader, id)
+}
+
 /// Byte-by-byte verification that all files have identical content.
 pub fn verify_byte_equal(files: &[FileEntry]) -> bool {
     if files.is_empty() {
@@ -264,15 +280,15 @@ pub fn verify_byte_equal(files: &[FileEntry]) -> bool {
     }
     let first = &files[0];
     for other in &files[1..] {
-        if other.size != first.size || !files_byte_equal(&first.path, &other.path) {
+        if other.size != first.size || !files_byte_equal(&first.source_id(), &other.source_id()) {
             return false;
         }
     }
     true
 }
 
-fn files_byte_equal(a: &Path, b: &Path) -> bool {
-    let (mut fa, mut fb) = match (File::open(a), File::open(b)) {
+fn files_byte_equal(a: &SourceId, b: &SourceId) -> bool {
+    let (mut fa, mut fb) = match (FileReader.open(a), FileReader.open(b)) {
         (Ok(fa), Ok(fb)) => (fa, fb),
         _ => return false,
     };

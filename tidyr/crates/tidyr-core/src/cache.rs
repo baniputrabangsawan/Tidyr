@@ -1,6 +1,10 @@
-//! Hash cache (SQLite): keyed by (path, size, mtime) so a second scan is fast.
+//! Hash cache (SQLite): keyed by (source key, size, mtime) so a second scan
+//! is fast and Android sources (content URIs) cache alongside paths.
 //!
 //! Stores full BLAKE3 hashes plus partial (first/last 64 KB) hashes.
+//! Desktop databases created before the source-key change keep working: the
+//! `path` column is reused verbatim as the key column, and path keys are
+//! prefixed `path:` only on write, so old rows simply miss and rehash once.
 
 use std::path::Path;
 
@@ -35,21 +39,21 @@ pub fn open(db_path: &Path) -> Result<Connection> {
 }
 
 /// Look up a cached full hash. Returns None on any miss.
-pub fn get_full(conn: &Connection, path: &Path, size: u64, mtime: i64) -> Option<String> {
+pub fn get_full(conn: &Connection, key: &str, size: u64, mtime: i64) -> Option<String> {
     conn.query_row(
         "SELECT full_hash FROM hashes WHERE path = ?1 AND size = ?2 AND mtime = ?3",
-        params![path.to_string_lossy(), size as i64, mtime],
+        params![key, size as i64, mtime],
         |row| row.get::<_, String>(0),
     )
     .ok()
 }
 
 /// Look up a cached partial hash. Returns None on any miss.
-pub fn get_partial(conn: &Connection, path: &Path, size: u64, mtime: i64) -> Option<String> {
+pub fn get_partial(conn: &Connection, key: &str, size: u64, mtime: i64) -> Option<String> {
     let s: String = conn
         .query_row(
             "SELECT partial_hash FROM hashes WHERE path = ?1 AND size = ?2 AND mtime = ?3",
-            params![path.to_string_lossy(), size as i64, mtime],
+            params![key, size as i64, mtime],
             |row| row.get(0),
         )
         .ok()?;
@@ -63,7 +67,7 @@ pub fn get_partial(conn: &Connection, path: &Path, size: u64, mtime: i64) -> Opt
 /// Insert or replace a hash record.
 pub fn put(
     conn: &Connection,
-    path: &Path,
+    key: &str,
     size: u64,
     mtime: i64,
     full_hash: &str,
@@ -72,13 +76,7 @@ pub fn put(
     conn.execute(
         "INSERT OR REPLACE INTO hashes (path, size, mtime, full_hash, partial_hash)
          VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![
-            path.to_string_lossy(),
-            size as i64,
-            mtime,
-            full_hash,
-            partial_hash
-        ],
+        params![key, size as i64, mtime, full_hash, partial_hash],
     )?;
     Ok(())
 }
@@ -98,13 +96,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("cache.db");
         let conn = open(&db).unwrap();
-        let p = Path::new("/x/a.txt");
-        assert!(get_full(&conn, p, 5, 100).is_none());
-        put(&conn, p, 5, 100, "abc", "par").unwrap();
-        assert_eq!(get_full(&conn, p, 5, 100).as_deref(), Some("abc"));
-        assert_eq!(get_partial(&conn, p, 5, 100).as_deref(), Some("par"));
+        let k = "path:/x/a.txt";
+        assert!(get_full(&conn, k, 5, 100).is_none());
+        put(&conn, k, 5, 100, "abc", "par").unwrap();
+        assert_eq!(get_full(&conn, k, 5, 100).as_deref(), Some("abc"));
+        assert_eq!(get_partial(&conn, k, 5, 100).as_deref(), Some("par"));
         // Changed mtime invalidates.
-        assert!(get_full(&conn, p, 5, 101).is_none());
+        assert!(get_full(&conn, k, 5, 101).is_none());
         ping(&conn).unwrap();
     }
 }

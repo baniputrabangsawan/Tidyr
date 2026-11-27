@@ -37,10 +37,31 @@ impl Category {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Action {
-    Move { from: PathBuf, to: PathBuf },
-    Quarantine { path: PathBuf, reason: String },
-    DeleteEmptyDir { path: PathBuf },
-    Rename { from: PathBuf, to: PathBuf },
+    Move {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    Quarantine {
+        path: PathBuf,
+        reason: String,
+    },
+    DeleteEmptyDir {
+        path: PathBuf,
+    },
+    Rename {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    /// Android only: move one media item to the system Trash via
+    /// `MediaStore.createTrashRequest` (docs/ANDROID.md D1). `source` is the
+    /// typed identity (URI + media id); `display` is the human-readable
+    /// relative path shown in the UI and journal. There is deliberately NO
+    /// `DeleteMedia` variant: permanent deletion never enters the plan.
+    TrashMedia {
+        source: crate::source::SourceId,
+        display: String,
+        reason: String,
+    },
 }
 
 impl Action {
@@ -50,6 +71,20 @@ impl Action {
             Action::Quarantine { path, .. } => path,
             Action::DeleteEmptyDir { path } => path,
             Action::Rename { from, .. } => from,
+            // Media items have no filesystem path; the display string is
+            // the review identity, never an addressable path.
+            Action::TrashMedia { .. } => Path::new(""),
+        }
+    }
+
+    /// Display identity for UI and journaling (path when there is one).
+    pub fn display_target(&self) -> String {
+        match self {
+            Action::Move { from, .. } | Action::Rename { from, .. } => from.display().to_string(),
+            Action::Quarantine { path, .. } | Action::DeleteEmptyDir { path } => {
+                path.display().to_string()
+            }
+            Action::TrashMedia { display, .. } => display.clone(),
         }
     }
 }
@@ -468,6 +503,17 @@ pub fn preview_tree(root: &Path, files: &[FileEntry], plan: &Plan) -> PreviewTre
             }
             // Removing an empty directory does not change any file count.
             Action::DeleteEmptyDir { .. } => {}
+            // Trashed media leaves its folder; it does not reappear inside
+            // the plan root, so only the source directory decrements. The
+            // display string is the review identity used to locate the
+            // folder for preview purposes only.
+            Action::TrashMedia { display, .. } => {
+                if let Some(parent) = Path::new(display).parent() {
+                    if let Some(c) = after.get_mut(parent) {
+                        *c = c.saturating_sub(1);
+                    }
+                }
+            }
         }
     }
 

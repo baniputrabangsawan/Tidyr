@@ -23,5 +23,6 @@ pub mod quarantine;
 pub mod rules;
 pub mod safety;
 pub mod scan;
+pub mod source;
 
 pub use error::{Error, Result};
