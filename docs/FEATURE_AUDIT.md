@@ -1,0 +1,213 @@
+# Feature Audit — Tidyr Expansion
+
+**Status:** audit complete; prerequisite safety/backend implementation approved and in progress.
+
+## Scope and interpretation
+
+The supplied specification calls the application “Beres” and the workspace `/beres`. This repository is **Tidyr**, with workspace `tidyr/`, packages `tidyr-core` / `tidyr-cli`, and application ID `id.tidyr.app`. Extend these existing packages; do not create a parallel workspace or rename the product implicitly.
+
+Reviewed inputs: [README](../README.md), [project explanation](../PROJECT_EXPLANATION.md), [safety contract](../tidyr/docs/SAFETY.md), core and CLI sources, desktop/Android shells, storage plugin, frontend, manifests, and CI/release workflows. Source references below are repository-relative and reflect this audit snapshot.
+
+- **EXISTS:** the complete requested behavior is implemented, not merely a similarly named type or a documentation claim.
+- **PARTIAL:** an existing implementation or meaningful portion must be extended in place.
+- **MISSING:** the requested capability is absent; its implementation must still reuse existing infrastructure.
+- Status is against the complete feature specification, including its applicable desktop/mobile and user-facing requirements. Implementation presence is not runtime verification.
+
+No complete F1–F22 requirement qualifies as EXISTS unchanged. Numerous underlying capabilities **do** exist and must not be rebuilt; see the reuse inventory.
+
+## F1–F22 inventory
+
+| ID | Requested feature | Status | Existing evidence and required extension |
+|---|---|---|---|
+| F1 | Empty files and cascading empty folders, quarantined | PARTIAL | `tidyr/crates/tidyr-core/src/scan.rs:85–95,225–227` records empty files and directories. `plan.rs:231` ignores `_empty_files`; `plan.rs:400–415` emits deepest-first `DeleteEmptyDir`; `apply.rs:345–355` removes directories. Reuse traversal/cascade planning, but add snapshot-backed quarantine and undo for empty files/directories. Android SAF currently skips both (`tidyr/src-tauri/src/android_saf.rs:238–243`). |
+| F2 | Configurable, sortable large/old-file suggestions | PARTIAL | `tidyr/crates/tidyr-core/src/mobile.rs:35–57,238–255` and `tidyr/ui/src/AndroidApp.svelte:187–190` implement configurable old/large-video suggestions, disabled by default. General-file discovery, sorting, and desktop review are missing. Extend the existing scan/plan data, not another filesystem walk. |
+| F3 | Persisted folder and glob exclusions | PARTIAL | `tidyr/crates/tidyr-core/src/scan.rs:156–177` skips canonicalized directory prefixes. `tidyr/src-tauri/src/desktop.rs:153–161,522–550` persists and applies excluded folders; `tidyr/ui/src/lib/components/SettingsView.svelte:29–56` edits them. Add glob/file matching and mobile support; retain working folder exclusions. CLI currently passes no exclusions (`tidyr/crates/tidyr-cli/src/main.rs:101,144–149`). |
+| F4 | Multi-folder scan and cross-folder duplicates | PARTIAL | `tidyr/crates/tidyr-core/src/dedupe.rs:61–82,128–143` already accepts a combined file slice. `ScanResult.root` and `Plan.root` remain singular (`scan.rs:85–95`, `plan.rs:146–151`). Desktop Home takes only the first dropped path (`tidyr/ui/src/lib/components/Home.svelte:60`); SAF accepts several parent URIs, but UI supplies one (`tidyr/src-tauri/src/android_saf.rs:221–235`, `tidyr/ui/src/AndroidApp.svelte:104–105`). Add multi-root orchestration, root ownership, alias/overlap handling, and review using the same dedupe engine. |
+| F5 | Oldest/newest/shortest/preferred-folder keeper strategies | PARTIAL | `tidyr/crates/tidyr-core/src/keeper.rs:22–40,66–96,130–190` implements weighted recommendations, reasons, and keeper validation. Manual selection exists in `plan.rs:176–213`, desktop and Android UI. Explicit named policies, preferred-folder configuration, and strategy selectors are missing. Extend this module; preserve meaningful reason badges and apply-time keeper protection. |
+| F6 | Per-category byte totals/cards from scan results | MISSING | `tidyr/crates/tidyr-core/src/plan.rs:117–127` has overall counters, not category-size totals; `preview_tree` counts files. Existing metadata already supplies sizes (`scan.rs:17–24`). Reuse `classify::FileCategory`, scanned sizes, and the existing summary UI; aggregate without another disk pass. |
+| F7 | English dictionary and language setting | PARTIAL | Only `tidyr/ui/src/lib/i18n/id.ts` exists; both app shells import it directly. A persisted `language` field already exists (`tidyr/src-tauri/src/desktop.rs:527,543`) but does not switch dictionaries. Add `en.ts`, a shared dictionary selection mechanism, UI control, and structured/localizable reasons/errors. Adding only a dictionary would leave core/native and UI literals untranslated. |
+| F8 | Declarative JSON/TOML rules, first-match-wins | PARTIAL | `tidyr/crates/tidyr-core/src/rules.rs:13–75` already owns type/date/installer organization rules, and `plan.rs:302–338` consumes their destinations. No declarative predicates, ordered editable rules, validation, or copy action exists (`plan.rs:39–65`). Extend this rules module and existing action/execution pipeline. JSON can reuse existing `serde_json`; do not add a second engine for presets or WhatsApp. Regex, if added, must be optional and approved as required. |
+| F9 | Editable/duplicable Downloads/Photos/Study/Work presets | MISSING | Existing modes are only `OrganizeMode::{ByType,ByDate}` (`tidyr/crates/tidyr-core/src/rules.rs:13–19`; `tidyr/ui/src/lib/components/Home.svelte:200–213`). Add preset data/editing on F8, not new specialized engines. |
+| F10 | Bulk rename templates, live preview, creation date, undo | PARTIAL | `tidyr/crates/tidyr-core/src/plan.rs:51–54` defines Rename; `apply.rs:225,422–462` executes/undoes it; the frontend action union already recognizes it (`tidyr/ui/src/lib/api.ts:17`). Template generation, batch preview, date-source handling, and rename controls are missing. Reuse Rename and collision allocation rather than another rename executor. |
+| F11 | Strictly allowlisted junk/temp quarantine | PARTIAL | Old-installer detection exists (`tidyr/crates/tidyr-core/src/rules.rs:67–75`) but currently proposes ordinary moves into `Installer lama`, not junk quarantine (`plan.rs:317–333`). Add narrowly scoped locations/patterns and quarantine proposals using the same detector/rules path. Do not scan arbitrary OS caches or classify every `.tmp` file everywhere as junk. |
+| F12 | CSV/JSON plan and history exports; path-safe logs | PARTIAL | Existing serde models and journal readers are reusable. CLI writes a full internal `last-plan.json` and prints summary JSON (`tidyr/crates/tidyr-cli/src/main.rs:117–124`); history is text-only. No user export commands/UI or CSV exporter exists. CLI also prints full paths outside exports (`main.rs:171–174,218–227`). Truncating an error is not redaction (`tidyr/crates/tidyr-core/src/scan.rs:265–272`). |
+| F13 | WhatsApp type/month/sent organization | PARTIAL | `tidyr/crates/tidyr-core/src/detect.rs` discovers desktop WhatsApp folders; `mobile.rs:61–67,202–245` recognizes WhatsApp/Sent and age suggestions. Android exposes those scopes/rules. Missing: organization by media type/month and sent/received as editable F8/F9 presets across supported sources. Preserve wording that does not claim messages were received. |
+| F14 | Screenshot and camera grouping using patterns/EXIF | PARTIAL | `tidyr/crates/tidyr-core/src/classify.rs:65–93,122–158` contains screenshot patterns and EXIF-to-mtime date fallback; `rules.rs:51–63` routes screenshots and month-based images/videos. Android recognizes Screenshot path segments, not the full shared classification path. Extend camera filename classification and URI-backed EXIF reads; do not add a second EXIF reader. Existing desktop screenshot/date organization is retained. |
+| F15 | Optional byte verification before quarantine, default off | PARTIAL | `tidyr/crates/tidyr-core/src/dedupe.rs:543–579` already streams byte comparison with short-read/cancellation support. The pipeline automatically verifies groups of at most eight (`dedupe.rs:255–282`); no setting controls verification of all selected duplicate candidates. Reuse the comparator and explicitly migrate the existing automatic policy instead of silently keeping a contradictory default. |
+| F16 | Debounced desktop watcher, approval plans, constrained automation, tray/login | MISSING | Desktop registers dialog/updater only (`tidyr/src-tauri/src/desktop.rs:577–604`). No watcher, tray/autostart settings, rule-level auto-apply policy, or safe-new-folder classifier exists. Reuse scan/plan/apply and never interpret watching as permission to quarantine automatically. |
+| F17 | Weekly/monthly prepared scans; Android WorkManager | MISSING | No persistent schedule model, due-time computation, notification flow, or WorkManager worker exists. Android activity only initializes edge-to-edge (`tidyr/src-tauri/gen/android/app/src/main/java/id/tidyr/app/MainActivity.kt:6–10`). Desktop scheduling must explicitly require the app/tray to be running; Android workers must only prepare reviewable plans. |
+| F18 | Optional 64-bit dHash similar-image review | MISSING | `tidyr/crates/tidyr-core/src/dedupe.rs` implements exact matches; no perceptual-image detector or direct image decoding dependency exists in core. Android photo suggestions are not dHash similarity. Add a separate optional detector feeding review, never exact-duplicate or default-selected quarantine claims. Requires approval before adding the heavy image dependency. |
+| F19 | Optional broken symlink, filename, magic-byte diagnostics | PARTIAL | Scanner records/skips symlinks (`tidyr/crates/tidyr-core/src/scan.rs:198–200`), and UI reports their count. It does not diagnose broken targets. `classify.rs:38–57` uses extensions, not signatures. Add opt-in diagnostics using existing observations/read access without following symlinks for cleanup or mutating files directly. |
+| F20 | Optional duplicate folder content trees | MISSING | Existing dedupe operates on regular files; scanned directories only support empty-folder planning (`tidyr/crates/tidyr-core/src/scan.rs:85–95`, `plan.rs:380–415`). Add tree manifests/equality with bounded storage, excluding unresolved/unreadable subtrees; reuse file hashes and keeper validation. |
+| F21 | Optional ZIP/deflate archival with journaled undo | MISSING | No archive action, ZIP writer, output verification, or inverse exists (`tidyr/crates/tidyr-core/src/plan.rs:39–65`, `Cargo.toml`). “Archived installers” currently means moving files into a folder, not ZIP creation. Any new archive output/original quarantine must be journaled and recoverable; no unlinking originals outside the retention-controlled lifecycle. |
+| F22 | Optional Windows file-ID hardlink accounting | MISSING | Unix uses device/inode (`tidyr/crates/tidyr-core/src/scan.rs:254–257`); non-Unix returns `None` (`scan.rs:259–262`). Reuse `FileEntry.file_id` and dedupe accounting; add Windows identity behind its own default-off feature. Mixed alias/copy groups also require accounting by distinct physical files (`dedupe.rs:283–293`). |
+
+## Existing infrastructure to skip rebuilding
+
+| Existing capability | Evidence | Reuse/merge decision |
+|---|---|---|
+| Source identity and streaming readers | `tidyr/crates/tidyr-core/src/source.rs:30–38,114–159`; Android `NativeReader` in `tidyr/src-tauri/src/android.rs:91–130` | Extend/adapt these contracts for FileBackend. No parallel path/URI type or second content reader. |
+| Recursive scan, metadata, exclusions, cancellation | `tidyr/crates/tidyr-core/src/scan.rs` | Extend the scanner for F1–F4/F6/F19; do not independently walk files for each feature. |
+| BLAKE3 staging, source-aware grouping, streaming comparison | `tidyr/crates/tidyr-core/src/dedupe.rs` | Shared by desktop, SAF, MediaStore, F4/F15/F20. Change partial sampling once, with cache-version invalidation. |
+| Keeper decisions and validation | `tidyr/crates/tidyr-core/src/keeper.rs`; `plan.rs:176–213`; `mobile.rs:271–321` | Extend policies; do not replace working manual selection or create feature-specific keeper algorithms. |
+| Classification, screenshot detection, EXIF dating | `tidyr/crates/tidyr-core/src/classify.rs` | Shared by summaries, rules, camera grouping, and presets. |
+| Organization destinations and collision suffixing | `tidyr/crates/tidyr-core/src/rules.rs` | One rules implementation for F8/F9/F11/F13/F14 and template support shared with F10. |
+| Plan/action, preview, journal, quarantine, undo | `tidyr/crates/tidyr-core/src/{plan,journal,quarantine,apply}.rs` | Extend these rather than introducing a new executor/journal. Preserve historical journal readability; reject malformed records safely. |
+| Android plans and durable operations | `tidyr/crates/tidyr-core/src/mobile.rs`, `saf.rs` | MediaPlan and SafPlan already exist in addition to desktop Plan. Reconcile these existing contracts explicitly; a fourth plan family is not an acceptable shortcut. |
+| Native storage bridge and grants | `tidyr/plugins/tauri-plugin-storage-android/android/src/main/java/id/tidyr/storage/{StoragePlugin,SafBridge,MediaBridge,NativeSupport}.kt` | SafBackend must delegate to this bridge. Preserve local-only providers, persistent grants, same-volume moves, consent and unsupported-operation errors. |
+| Settings, review/history views, i18n dictionary | `tidyr/src-tauri/src/desktop.rs:520–571`; `tidyr/ui/src/lib/{store,api}.ts`, `lib/components/`, `lib/i18n/id.ts` | Extend current settings and components; preserve manual folder picking, themes and existing virtualized desktop lists. |
+
+### Cross-feature consolidation
+
+- F1/F11: one quarantine lifecycle, including directories, not two cleanup executors.
+- F2/F6: scan-derived metadata views, not extra traversals.
+- F3/F8: share bounded/validated glob semantics where appropriate; scanner exclusion remains distinct from first-match action rules.
+- F8/F9/F13/F14: one rule representation with presets as editable data.
+- F8/F10: one rename-template implementation and collision allocator.
+- F4/F15/F18/F20: shared source identities, content streams, grouping/keeper protections; similarity remains semantically distinct from exact equality.
+- F16/F17: both submit into the existing plan-review lifecycle; neither gets an independent mutation path.
+
+These are the skipped/merged implementation decisions to carry into per-feature commit/PR notes. No feature implementation is claimed by this document.
+
+## Safety conflicts: resolve before adding mutation features
+
+These findings contradict the specification's assumption that all listed invariants are already guaranteed. They are static source findings, not newly executed failure reproductions.
+
+### S1 — Mutation-before-completion crashes can escape rollback
+
+`tidyr/crates/tidyr-core/src/apply.rs:207–246` records intent, performs the action, then stores the actual destination/completion. Some journal write errors are ignored. `undo_session` retains only completed entries (`apply.rs:373–374`). `quarantine_file` additionally moves the source before inserting its quarantine record (`quarantine.rs:97–115`). A process death in these windows can leave a moved file outside the rollback set or without its quarantine mapping.
+
+Required foundation: persist the actual reserved destination and inverse before mutation, reconcile unfinished entries by verified identity, propagate journal failures, and test kills/failures at the real mutation boundaries. Merely setting `done=true` earlier would falsely report success and is not a fix.
+
+### S2 — CLI replaces approved fingerprints with current metadata
+
+`tidyr/crates/tidyr-cli/src/main.rs:135–160` loads a plan, then rescans and uses current size/mtime for apply. This is not a comparison against the reviewed scan snapshot. Additionally, `fingerprint_ok` accepts existence when a fingerprint is missing (`tidyr/crates/tidyr-core/src/apply.rs:283–288`). Persist the reviewed fingerprints as part of the plan contract and fail closed for missing file fingerprints.
+
+### S3 — Keeper protection is not revalidated at desktop apply
+
+Planning validates keeper indices, but desktop `apply_plan` does not revalidate a surviving matching keeper before quarantining nonkeepers (`tidyr/crates/tidyr-core/src/keeper.rs:178–190`; `apply.rs:111–159,318–343`). A keeper removed or changed after review must prevent quarantining the remaining matching sources. New rules and optional detectors must protect keepers across all categories, not just duplicate-generated actions.
+
+### S4 — Retention accepts zero/negative values below the configured lifecycle
+
+`tidyr/crates/tidyr-core/src/quarantine.rs:207–208` performs unchecked signed retention arithmetic. CLI parses arbitrary signed days (`tidyr/crates/tidyr-cli/src/main.rs:230–238`); the desktop command also forwards arbitrary values (`tidyr/src-tauri/src/desktop.rs:448–455`). Negative retention can select newly quarantined files for purge. Validate positive bounded values in core; preserve the separately approved SAF minimum of 30 days (`saf.rs:19`). Do not rely on a UI slider as the safety boundary.
+
+### S5 — Missing destination ancestors can bypass symlink protection
+
+`tidyr/crates/tidyr-core/src/safety.rs:37–48` falls back to lexical normalization when the complete destination does not exist. Existing symlink ancestors are then not resolved before `apply.rs:295` authorizes the destination and `quarantine.rs:293–296` creates its parent directories. Resolve the nearest existing ancestor and enforce boundaries again at mutation time; do not weaken existing protected-path behavior.
+
+### S6 — Restore identity and journal decoding are too permissive
+
+`tidyr/crates/tidyr-core/src/quarantine.rs:140–170` verifies restored/already-restored data by size even though the stored record contains a hash. `apply.rs:533–585` can fall back to path/name heuristics. `journal.rs:278–284` silently turns an unrecognized serialized action into empty-path DeleteEmptyDir. Future Copy/Archive records and recovery must reject unknown/corrupt data rather than invent an action or restore an unverified sibling.
+
+### S7 — SAF cannot yet recover uncertain mutations after restart
+
+`tidyr/src-tauri/src/android_saf.rs:527–545` only lists payloads; it does not reconcile uncertain native moves. Undo only accepts Moved (`android_saf.rs:445–447`). Android startup/refresh loads MediaStore history but not SAF history (`tidyr/ui/src/AndroidApp.svelte:47–50,84–85`). The existing Unknown state safely avoids replay, but is not a completed resume/rollback implementation.
+
+### S8 — Current empty-directory behavior conflicts with F1
+
+`DeleteEmptyDir` permanently removes empty directory objects and recreates names during undo (`tidyr/crates/tidyr-core/src/apply.rs:345–355,479–493`). The new requirement explicitly says quarantine, never delete. F1 must change planning/execution semantics while retaining support for existing historical journal entries. Core/native SAF currently reject directory moves, so directory quarantine is not achieved by simply changing the UI label.
+
+### S9 — Large-batch confirmation is not a core execution guard
+
+`tidyr/crates/tidyr-core/src/plan.rs:553–561` measures only quarantine bytes, not all affected move/rename bytes. `apply_plan` accepts no confirmation token (`apply.rs:111–159`), and CLI applies directly (`tidyr/crates/tidyr-cli/src/main.rs:161–166`). The specification requires confirmation for >50 quarantines **or** >1 GB. Define and enforce the shared approval boundary across callers rather than adding more UI-only prompts.
+
+## Other concrete defects affecting the expansion
+
+- **Keeper index rendering:** `tidyr/ui/src/lib/components/PlanView.svelte:152–156,317–327` appends a keeper from beyond a truncated group but treats the rendered position as its original index. Preserve original indices so the badge/button addresses the correct member.
+- **SAF organization is disconnected:** UI binds `safMode` but calls `saf.scan(..., false)` (`tidyr/ui/src/AndroidApp.svelte:113,199`). The coordinator unconditionally requires a quarantine-session folder even for organization-only plans (`tidyr/src-tauri/src/android_saf.rs:340–352`).
+- **SAF navigation/history:** an existing `safPlan` masks unrelated views, while plan navigation checks only the MediaStore plan (`tidyr/ui/src/AndroidApp.svelte:159,212`). Several SAF states lack labels in `lib/i18n/id.ts:76–90`.
+- **Source type duplication:** `tidyr/ui/src/lib/platform/android.ts:4–7,69` models SourceId as MediaStore-only even for SAF documents. Reuse the exhaustive union already in `tidyr/ui/src/lib/api.ts:8–11`.
+- **Picked documents are not a complete workflow:** Android file selections do not establish `safTree`, so scan returns without processing them (`tidyr/ui/src/AndroidApp.svelte:99–110`). Do not count the file picker alone as document cleanup support.
+
+## Mobile/backend requirements
+
+| Requirement | Present | Missing or constrained |
+|---|---|---|
+| FileBackend with FsBackend/SafBackend | SourceId, ContentReader, FileReader, NativeReader and native SAF operations | No complete listing/metadata/mutation trait exists. Extend existing seams in one coordinated caller migration; do not introduce a competing URI/path abstraction. Backend primitives must not bypass journal authority. |
+| Persisted SAF access, no broad storage permission | Native persisted read/write checks, local provider filtering, same-volume moves (`SafBridge.kt:24–127,242–273`) | Persist/reload selected grants in the app workflow; implement explicit capabilities for unavailable copy/rename/directory operations. Do not claim every provider supports every trait method. |
+| MediaStore consent | Journal-before-consent, trash/restore, provider-state reconciliation (`android.rs:460–568`; `StoragePlugin.kt:132–170`) | Preserve this distinct consent model; do not replace it with generic SAF mutations or request broader permissions. |
+| Process-death recovery | MediaStore history reconciliation exists (`android.rs:522–568`) | SAF uncertainty and desktop pending-entry gaps S1/S7 remain. |
+| Default arm64/AAB | Current release APK contains arm64; Android configuration is API 33/36 | `tauri.android.conf.json` does not establish an arm64-only default build command. Only a debug AAB was found locally; a release AAB and split/default policy remain unverified. |
+| Touch/back/share | Existing Android buttons and native result callbacks | No application-specific back navigation or SEND/SEND_MULTIPLE ingestion in MainActivity/launcher manifest. Temporary share grants are rejected by today's persisted-read contract; ingestion must handle consent/persistence honestly. |
+| DeviceProfile and battery policy | Fixed two-thread Rust pool (`android.rs:28–31`); bounded native workers/requests in NativeSupport.kt | No available-RAM/low-RAM/core profile or battery-aware admission. Mobile concurrency must stay at most two and be reduced when appropriate. |
+
+## Performance and memory baseline
+
+The existing implementation streams **file contents**, not the entire metadata lifecycle.
+
+| Requirement | Source observation | Required change |
+|---|---|---|
+| Bounded metadata pipeline | `ScanResult` retains all files/directories/errors; dedupe creates whole-input maps and plans clone group entries (`scan.rs:85–95`; `dedupe.rs:145–309`; `plan.rs:250–253`) | Bounded traversal/queues plus SQLite-backed indexing and paged plan/review data. Adding a bounded channel while collecting every result into a Vec does not satisfy this requirement. |
+| 16 KiB head/tail plus size | Current constants are 64 KiB and 1 MiB threshold; the partial digest does not include size directly (`dedupe.rs:22–25,420–470`) | Change shared sampling once and invalidate partial-cache format. Keep full BLAKE3 and streaming read/cancellation behavior. Nonseekable providers may require consuming intervening bytes; report that cost honestly. |
+| Incremental cache, prepared statements, batches | WAL exists, but cache writes use individual statements/autocommits (`cache.rs:16–45,49–89`) | Reuse the database with statement caching/bounded transaction batches. Android callers currently pass no hash cache (`android.rs:315`; `android_saf.rs:283`). |
+| Avoid repeated reads | SAF hashes every document before running the dedupe pipeline again (`android_saf.rs:252,281–283`) | Deduplicate first; obtain a full content snapshot for other selected mutating candidates only when needed. |
+| Device-aware pool | Android fixed two-thread pool; desktop uses Rayon pipeline without a DeviceProfile pool | Shared core profile/configuration, platform-supplied facts, bounded buffers and cancellation per chunk. |
+| Time-based progress limit | Scanner emits every 200 files (`scan.rs:237–240`), apply each action, Android each dedupe callback | Time-based throttling no faster than 10 events/second, with final/terminal delivery. File-count throttling alone does not enforce a rate. |
+| Virtualization/lazy loading | Desktop plan/history windows already exist; Android grows `slice(0,limit)` lists | Retain desktop virtualization; add bounded mobile review/history windows, lazy thumbnails/routes as needed. |
+
+No scan latency or peak-RSS benchmark was run during this audit. No performance delta or “no regression” claim is established.
+
+## Dependency, build, and size audit
+
+### Observed local artifact sizes
+
+Measured with `stat`, without rebuilding:
+
+| Artifact | Bytes | Interpretation |
+|---|---:|---|
+| Existing arm64 release unsigned APK | 8,270,313 | Packaging-size snapshot, not a reproducible build result for a pinned audit revision |
+| Existing debug APK | 165,994,812 | Debug symbols/tooling; not the production size budget |
+
+Paths: `tidyr/src-tauri/gen/android/app/build/outputs/apk/universal/{release/app-universal-release-unsigned.apk,debug/app-universal-debug.apk}`.
+
+No Windows NSIS installer or release AAB was found in the inspected local output locations. Do not report an installer/AAB size baseline or size delta without producing/measuring it.
+
+**Proposed, not yet agreed:** arm64 lite release APK ceiling **12 MiB**; Windows NSIS lite target **10 MiB**, provisional until the first local/CI Windows installer measurement. Optional-feature builds must report separate deltas and cannot silently consume the lite budget. Debug APKs, AAB upload sizes, and installed sizes are different metrics. Budget enforcement must name the artifact/configuration and fail when its agreed ceiling is exceeded.
+
+### Configuration and dependency evidence
+
+- `tidyr/Cargo.toml:17–22` already uses `opt-level="s"`, LTO, one codegen unit, stripping, and **panic="abort"**. Abort is existing policy, not a newly justified optimization. S1/S7 must be repaired before claiming abort/crash safety. Do not substitute unwinding as a journal fix.
+- Direct dependency declarations frequently leave default features enabled (`tidyr/crates/tidyr-core/Cargo.toml:11–24`, shell Cargo.toml). Audit required features per target before disabling defaults; blindly removing Tauri runtime features would break the desktop surface.
+- Ran `cargo tree -d --offline --locked` in `tidyr/`. Duplicate-version families include base64, bitflags, thiserror, and TOML tooling across transitive dependency chains. They are not proof that all versions can be safely unified; do not force incompatible transitive versions or update the lockfile indiscriminately.
+- `cargo-bloat`, `cargo-udeps`, `cargo-audit`, and `cargo-deny` were not found on PATH. No installation or new network calls were made. Their results are **not available**, not passing.
+- Ask before adding heavy or >100 KB dependencies. Expected approval candidates include image decoding, watcher/notification integrations, ZIP support, Criterion, and Android WorkManager. Their actual size effects have not been measured. Reuse JSON support; no heavy YAML dependency is needed.
+
+## Verification and CI gaps
+
+Existing CI (`.github/workflows/ci.yml`) runs fmt, core/CLI clippy/tests, frontend check/build, and platform shell compilation. Release workflow (`.github/workflows/release.yml`) packages desktop targets. No edits to either workflow were made in this audit.
+
+Missing: audit/deny gate, size-budget enforcement, release Android AAB/ABI gates, optional-feature matrix, and measured performance/RSS regression gates.
+
+Existing tests to extend, not replace:
+
+- `tidyr/crates/tidyr-core/tests/acceptance.rs:49–84,129–223`: 5,000-file / 500-duplicate fixture and apply/undo.
+- `acceptance.rs:226–282`: directory tree restoration.
+- `acceptance.rs:284–396`: recovery tests. The second test mutates, then records and marks done; it does not exercise death between mutation and completion.
+- `acceptance.rs:399–545`: cancellation and randomized apply/undo identity.
+- `acceptance.rs:547–633`: ignored 100k fixture timing/RSS printer. It is not Criterion, a 50k generator, or a regression threshold gate.
+- Existing `saf.rs`, `mobile.rs`, `scan.rs`, `dedupe.rs`, `keeper.rs`, `quarantine.rs`, and cache/journal tests provide reusable safety coverage, not proof of missing features.
+
+Required feature verification: deterministic unit cases, tempdir-only mutation integration, apply/undo properties for every new action, and invariant-to-test updates in `tidyr/docs/SAFETY.md`. Add the requested parameterized 50k/5k fixture without changing the existing 5,000-file test command. Use small representative inputs for iterative measurements; run the full requested fixture only as a final scoped gate. UI changes require actual browser/native-surface proof, not merely typechecking.
+
+### Commands and evidence from this audit
+
+- Read-only source/document inspection and parallel core/CLI + shell/UI reviews.
+- `lsp status`: configured Rust analyzer is unavailable (`Unknown binary 'rust-analyzer'`). No symbol-rename/refactor actions attempted.
+- `cargo tree -d --offline --locked`: completed; duplicate dependency versions observed.
+- `command -v cargo-bloat cargo-udeps cargo-audit cargo-deny`: none found.
+- `stat`: APK sizes above.
+- `df -h .`: approximately 4.9 GB free at inspection; no caches or user files deleted.
+- No application tests, builds, formatting, linting, device mutations, dependency installs, commits, pushes, or deployments performed for this audit. Previous-session test results are not represented as new proof.
+
+## Implementation checkpoint and order
+
+The requested “Phase 1, no architecture change” conflicts with the cross-cutting instruction that **all new features use FileBackend and all existing callers are refactored in one commit**. The bounded-memory requirement also cannot be met by preserving the existing whole-input Vec contract unchanged.
+
+**Approved decision:** the user selected `foundation_first`: a prerequisite foundation stage before F1, without relaxing safety invariants or automatically approving heavy dependencies.
+
+1. Repair and regression-test S1–S9 in the existing safety/journal paths; preserve historical records and fail closed on uncertainty.
+2. Define FileBackend capabilities around existing SourceId/ContentReader and migrate existing callers once, including real native SAF adapters. Keep decisions in core and native I/O in the plugin. Do not add fake unsupported fallbacks or a fourth execution engine.
+3. Establish the bounded metadata/cache/profile contract and baseline artifacts/measurement harness, reusing existing SQLite and cancellation.
+4. Then implement F1–F7, F8–F15, F16–F17, F18–F22 in order. Each feature gets its own selective local commit, focused verification, id/en strings, README/safety updates, and skipped/merged notes. Request dependency approvals when needed. No push/deploy.
+
+This document is the mandatory first deliverable, **not completion of the feature phases**. The source findings above describe the pre-implementation baseline; each repaired finding must gain focused regression evidence before being reported as resolved.
