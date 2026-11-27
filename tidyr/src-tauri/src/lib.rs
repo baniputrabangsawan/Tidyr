@@ -3,6 +3,8 @@
 
 #[cfg(target_os = "android")]
 mod android;
+#[cfg(target_os = "android")]
+mod android_saf;
 #[cfg(desktop)]
 mod desktop;
 
@@ -28,6 +30,12 @@ pub fn run() {
             android::mobile_history,
             android::mobile_undo,
             android::mobile_pick_documents,
+            android_saf::saf_scan,
+            android_saf::saf_set_selection,
+            android_saf::saf_apply,
+            android_saf::saf_undo,
+            android_saf::saf_purge,
+            android_saf::saf_operations,
         ])
         .run(tauri::generate_context!())
         .expect("failed to start Tidyr Android");

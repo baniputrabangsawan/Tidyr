@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
 use crate::classify::classify_by_extension;
@@ -113,9 +113,8 @@ fn decode_id(value: &str) -> Result<String> {
     let mut input = value.bytes();
     while let Some(byte) = input.next() {
         if byte == b'%' {
-            let digit = |byte: Option<u8>| {
-                byte.and_then(|v| (v as char).to_digit(16)).map(|v| v as u8)
-            };
+            let digit =
+                |byte: Option<u8>| byte.and_then(|v| (v as char).to_digit(16)).map(|v| v as u8);
             let high = digit(input.next()).ok_or_else(|| reject("Invalid SAF URI escape"))?;
             let low = digit(input.next()).ok_or_else(|| reject("Invalid SAF URI escape"))?;
             bytes.push(high * 16 + low);
@@ -133,7 +132,8 @@ fn decode_id(value: &str) -> Result<String> {
 // Parse only the fixed DocumentsContract URI structure. Decoded IDs remain
 // opaque; in particular no filepath or treePath is accepted as authority.
 fn identity(uri: &str) -> Result<(String, Option<String>)> {
-    let suffix = uri.strip_prefix(AUTHORITY)
+    let suffix = uri
+        .strip_prefix(AUTHORITY)
         .ok_or_else(|| reject("SAF mutations require local ExternalStorageProvider"))?;
     if suffix.contains('?') || suffix.contains('#') {
         return Err(reject("Invalid SAF URI"));
@@ -166,10 +166,19 @@ fn source_identity(source: &SourceId) -> Result<(String, String)> {
 
 pub fn tree_root_document_uri(source: &SourceId) -> Result<String> {
     source_identity(source)?;
-    let SourceId::Saf { tree_uri, .. } = source else { unreachable!() };
-    let suffix = tree_uri.strip_prefix(AUTHORITY).ok_or_else(|| reject("Invalid tree URI"))?;
-    let encoded_tree = suffix.split('/').nth(2).ok_or_else(|| reject("Invalid tree URI"))?;
-    Ok(format!("{AUTHORITY}/tree/{encoded_tree}/document/{encoded_tree}"))
+    let SourceId::Saf { tree_uri, .. } = source else {
+        unreachable!()
+    };
+    let suffix = tree_uri
+        .strip_prefix(AUTHORITY)
+        .ok_or_else(|| reject("Invalid tree URI"))?;
+    let encoded_tree = suffix
+        .split('/')
+        .nth(2)
+        .ok_or_else(|| reject("Invalid tree URI"))?;
+    Ok(format!(
+        "{AUTHORITY}/tree/{encoded_tree}/document/{encoded_tree}"
+    ))
 }
 
 fn same_document(left: &str, right: &str) -> Result<bool> {
@@ -181,13 +190,43 @@ fn same_document(left: &str, right: &str) -> Result<bool> {
 fn validate_document(document: &Document) -> Result<()> {
     let (tree, _) = source_identity(&document.source)?;
     let (parent_tree, parent) = identity(&document.parent_uri)?;
-    if parent_tree != tree || parent.is_none() || !valid_name(&document.display_name)
-        || document.mime_type.is_empty() || document.mime_type == DIRECTORY_MIME
-        || document.flags & FLAG_SUPPORTS_MOVE == 0
-        || document.mtime < 0 || document.size > i64::MAX as u64
-        || document.hash.len() != 64 || !document.hash.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        return Err(reject("Document snapshot is incomplete or cannot be moved safely"));
+    // Name the failing document and field so an unsupported provider is
+    // diagnosable instead of failing as one vague message.
+    let who = document.display_name.as_str();
+    if parent_tree != tree {
+        return Err(reject(format!("{who}: parent is outside the granted tree")));
+    }
+    if parent.is_none() {
+        return Err(reject(format!("{who}: parent URI is not a document")));
+    }
+    if !valid_name(&document.display_name) {
+        return Err(reject(format!(
+            "{who}: name is not a valid single path component"
+        )));
+    }
+    if document.mime_type.is_empty() {
+        return Err(reject(format!("{who}: MIME type is missing")));
+    }
+    if document.mime_type == DIRECTORY_MIME {
+        return Err(reject(format!("{who}: is a folder, not a file")));
+    }
+    if document.flags & FLAG_SUPPORTS_MOVE == 0 {
+        return Err(reject(format!(
+            "{who}: provider does not advertise FLAG_SUPPORTS_MOVE (flags={:#x}); \
+             moving would not be reversible, so it is refused",
+            document.flags
+        )));
+    }
+    if document.mtime < 0 {
+        return Err(reject(format!("{who}: modification time is unavailable")));
+    }
+    if document.size > i64::MAX as u64 {
+        return Err(reject(format!("{who}: size exceeds the supported range")));
+    }
+    if document.hash.len() != 64 || !document.hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(reject(format!(
+            "{who}: content hash is not a BLAKE3 hex digest"
+        )));
     }
     Ok(())
 }
@@ -217,36 +256,67 @@ pub fn build_plan(
     let mut quarantined = HashSet::new();
     let mut actions = Vec::new();
     for group in duplicate_groups {
-        if group.len() < 2 { return Err(reject("Duplicate group must retain a keeper")); }
-        let keeper = documents.get(group[0]).ok_or_else(|| reject("Invalid duplicate index"))?;
+        if group.len() < 2 {
+            return Err(reject("Duplicate group must retain a keeper"));
+        }
+        let keeper = documents
+            .get(group[0])
+            .ok_or_else(|| reject("Invalid duplicate index"))?;
         for (position, &index) in group.iter().enumerate() {
-            let document = documents.get(index).ok_or_else(|| reject("Invalid duplicate index"))?;
-            if !grouped.insert(index) || document.size != keeper.size || document.hash != keeper.hash {
-                return Err(reject("Duplicate groups overlap or hashes/sizes do not match"));
+            let document = documents
+                .get(index)
+                .ok_or_else(|| reject("Invalid duplicate index"))?;
+            if !grouped.insert(index)
+                || document.size != keeper.size
+                || document.hash != keeper.hash
+            {
+                return Err(reject(
+                    "Duplicate groups overlap or hashes/sizes do not match",
+                ));
             }
             if position > 0 {
                 quarantined.insert(index);
-                actions.push(SafAction { document_index: index, kind: ActionKind::Quarantine,
-                    selected: true, destination_by_type: None });
+                actions.push(SafAction {
+                    document_index: index,
+                    kind: ActionKind::Quarantine,
+                    selected: true,
+                    destination_by_type: None,
+                });
             }
         }
     }
     for (index, document) in documents.iter().enumerate() {
         if !quarantined.contains(&index) {
-            actions.push(SafAction { document_index: index, kind: ActionKind::Organize,
+            actions.push(SafAction {
+                document_index: index,
+                kind: ActionKind::Organize,
                 selected: organize,
-                destination_by_type: Some(classify_by_extension(Path::new(&document.display_name)).folder_name().to_owned()) });
+                destination_by_type: Some(
+                    classify_by_extension(Path::new(&document.display_name))
+                        .folder_name()
+                        .to_owned(),
+                ),
+            });
         }
     }
-    Ok(SafPlan { schema_version: SCHEMA_VERSION, id: id.to_owned(), revision, documents, actions })
+    Ok(SafPlan {
+        schema_version: SCHEMA_VERSION,
+        id: id.to_owned(),
+        revision,
+        documents,
+        actions,
+    })
 }
 
 pub fn verify_snapshot(expected: &Document, current: &Document) -> Result<()> {
     validate_document(current)?;
     if source_identity(&expected.source)? != source_identity(&current.source)?
         || !same_document(&expected.parent_uri, &current.parent_uri)?
-        || expected.display_name != current.display_name || expected.mime_type != current.mime_type
-        || expected.size != current.size || expected.mtime != current.mtime || expected.hash != current.hash
+        || expected.display_name != current.display_name
+        || expected.mime_type != current.mime_type
+        || expected.size != current.size
+        || expected.mtime != current.mtime
+        || expected.hash != current.hash
     {
         return Err(reject("SAF document changed since the recorded snapshot"));
     }
@@ -256,7 +326,8 @@ pub fn verify_snapshot(expected: &Document, current: &Document) -> Result<()> {
 /// Additive namespace on the existing SQLite journal connection; does not
 /// replace the desktop journal's user_version or migration history.
 pub fn init_schema(conn: &Connection) -> Result<()> {
-    conn.execute_batch("CREATE TABLE IF NOT EXISTS saf_schema (version INTEGER PRIMARY KEY);
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS saf_schema (version INTEGER PRIMARY KEY);
         INSERT OR IGNORE INTO saf_schema(version) VALUES (1);
         CREATE TABLE IF NOT EXISTS saf_plans (
             id TEXT NOT NULL, revision INTEGER NOT NULL, payload TEXT NOT NULL,
@@ -268,69 +339,127 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS saf_folders (
             id INTEGER PRIMARY KEY, plan_id TEXT NOT NULL, parent_uri TEXT NOT NULL,
             name TEXT NOT NULL, actual_uri TEXT,
-            UNIQUE(plan_id, parent_uri, name));")?;
-    let version: u32 = conn.query_row("SELECT MAX(version) FROM saf_schema", [], |row| row.get(0))?;
-    if version != SCHEMA_VERSION { return Err(reject("Unsupported SAF journal schema")); }
+            UNIQUE(plan_id, parent_uri, name));",
+    )?;
+    let version: u32 =
+        conn.query_row("SELECT MAX(version) FROM saf_schema", [], |row| row.get(0))?;
+    if version != SCHEMA_VERSION {
+        return Err(reject("Unsupported SAF journal schema"));
+    }
     Ok(())
 }
 
 pub fn save_plan(conn: &Connection, plan: &SafPlan) -> Result<()> {
-    if plan.schema_version != SCHEMA_VERSION { return Err(reject("Unsupported SAF plan schema")); }
+    if plan.schema_version != SCHEMA_VERSION {
+        return Err(reject("Unsupported SAF plan schema"));
+    }
     // Rebuild invariants that must remain true even for a deserialized plan.
     let mut seen = HashSet::new();
     let mut selected = HashSet::new();
-    if !valid_name(&plan.id) || plan.revision > i64::MAX as u64 { return Err(reject("Invalid plan identity")); }
+    if !valid_name(&plan.id) || plan.revision > i64::MAX as u64 {
+        return Err(reject("Invalid plan identity"));
+    }
     for document in &plan.documents {
         validate_document(document)?;
-        if !seen.insert(source_identity(&document.source)?.1) { return Err(reject("Aliased SAF document")); }
+        if !seen.insert(source_identity(&document.source)?.1) {
+            return Err(reject("Aliased SAF document"));
+        }
     }
     for action in &plan.actions {
-        let document = plan.documents.get(action.document_index).ok_or_else(|| reject("Invalid action index"))?;
-        if !selected.insert(action.document_index) { return Err(reject("More than one action addresses the same document")); }
+        let document = plan
+            .documents
+            .get(action.document_index)
+            .ok_or_else(|| reject("Invalid action index"))?;
+        if !selected.insert(action.document_index) {
+            return Err(reject("More than one action addresses the same document"));
+        }
         match action.kind {
             ActionKind::Organize => {
-                let category = classify_by_extension(Path::new(&document.display_name)).folder_name();
-                if action.destination_by_type.as_deref() != Some(category) { return Err(reject("Invalid organize destination")); }
+                let category =
+                    classify_by_extension(Path::new(&document.display_name)).folder_name();
+                if action.destination_by_type.as_deref() != Some(category) {
+                    return Err(reject("Invalid organize destination"));
+                }
             }
             ActionKind::Quarantine => {
-                if action.destination_by_type.is_some() { return Err(reject("Invalid quarantine destination")); }
+                if action.destination_by_type.is_some() {
+                    return Err(reject("Invalid quarantine destination"));
+                }
                 let keeper_exists = plan.documents.iter().enumerate().any(|(index, keeper)| {
-                    index != action.document_index && keeper.size == document.size && keeper.hash == document.hash
-                        && !plan.actions.iter().any(|candidate| candidate.document_index == index
-                            && candidate.selected && candidate.kind == ActionKind::Quarantine)
+                    index != action.document_index
+                        && keeper.size == document.size
+                        && keeper.hash == document.hash
+                        && !plan.actions.iter().any(|candidate| {
+                            candidate.document_index == index
+                                && candidate.selected
+                                && candidate.kind == ActionKind::Quarantine
+                        })
                 });
-                if !keeper_exists { return Err(Error::EmptyKeeper); }
+                if !keeper_exists {
+                    return Err(Error::EmptyKeeper);
+                }
             }
         }
     }
     let payload = serde_json::to_string(plan)?;
-    conn.execute("INSERT OR IGNORE INTO saf_plans(id,revision,payload) VALUES (?1,?2,?3)",
-        params![plan.id, plan.revision, payload])?;
+    conn.execute(
+        "INSERT OR IGNORE INTO saf_plans(id,revision,payload) VALUES (?1,?2,?3)",
+        params![plan.id, plan.revision, payload],
+    )?;
     let saved = load_plan(conn, &plan.id, plan.revision)?;
-    if saved != *plan { return Err(reject("A saved SAF plan revision is immutable")); }
+    if saved != *plan {
+        return Err(reject("A saved SAF plan revision is immutable"));
+    }
     Ok(())
 }
 
 pub fn load_plan(conn: &Connection, id: &str, revision: u64) -> Result<SafPlan> {
-    let payload: String = conn.query_row("SELECT payload FROM saf_plans WHERE id=?1 AND revision=?2",
-        params![id, revision], |row| row.get(0))?;
+    let payload: String = conn.query_row(
+        "SELECT payload FROM saf_plans WHERE id=?1 AND revision=?2",
+        params![id, revision],
+        |row| row.get(0),
+    )?;
     let plan: SafPlan = serde_json::from_str(&payload)?;
-    if plan.schema_version != SCHEMA_VERSION { return Err(reject("Unsupported SAF plan schema")); }
+    if plan.schema_version != SCHEMA_VERSION {
+        return Err(reject("Unsupported SAF plan schema"));
+    }
     Ok(plan)
 }
 
-pub fn record_folder_intent(conn: &Connection, plan_id: &str, parent_uri: &str, name: &str) -> Result<i64> {
-    if !valid_name(name) || identity(parent_uri)?.1.is_none() { return Err(reject("Invalid folder intent")); }
-    let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM saf_plans WHERE id=?1)", [plan_id], |row| row.get(0))?;
-    if !exists { return Err(reject("Folder intent requires a saved plan")); }
-    conn.execute("INSERT OR IGNORE INTO saf_folders(plan_id,parent_uri,name) VALUES (?1,?2,?3)",
-        params![plan_id, parent_uri, name])?;
-    Ok(conn.query_row("SELECT id FROM saf_folders WHERE plan_id=?1 AND parent_uri=?2 AND name=?3",
-        params![plan_id, parent_uri, name], |row| row.get(0))?)
+pub fn record_folder_intent(
+    conn: &Connection,
+    plan_id: &str,
+    parent_uri: &str,
+    name: &str,
+) -> Result<i64> {
+    if !valid_name(name) || identity(parent_uri)?.1.is_none() {
+        return Err(reject("Invalid folder intent"));
+    }
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM saf_plans WHERE id=?1)",
+        [plan_id],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Err(reject("Folder intent requires a saved plan"));
+    }
+    conn.execute(
+        "INSERT OR IGNORE INTO saf_folders(plan_id,parent_uri,name) VALUES (?1,?2,?3)",
+        params![plan_id, parent_uri, name],
+    )?;
+    Ok(conn.query_row(
+        "SELECT id FROM saf_folders WHERE plan_id=?1 AND parent_uri=?2 AND name=?3",
+        params![plan_id, parent_uri, name],
+        |row| row.get(0),
+    )?)
 }
 
 pub fn complete_folder_intent(conn: &Connection, id: i64, actual_uri: &str) -> Result<()> {
-    let parent: String = conn.query_row("SELECT parent_uri FROM saf_folders WHERE id=?1", [id], |row| row.get(0))?;
+    let parent: String = conn.query_row(
+        "SELECT parent_uri FROM saf_folders WHERE id=?1",
+        [id],
+        |row| row.get(0),
+    )?;
     let (parent_tree, _) = identity(&parent)?;
     let (actual_tree, actual_doc) = identity(actual_uri)?;
     if parent_tree != actual_tree || actual_doc.is_none() || same_document(&parent, actual_uri)? {
@@ -338,52 +467,92 @@ pub fn complete_folder_intent(conn: &Connection, id: i64, actual_uri: &str) -> R
     }
     let changed = conn.execute("UPDATE saf_folders SET actual_uri=?1 WHERE id=?2 AND (actual_uri IS NULL OR actual_uri=?1)",
         params![actual_uri, id])?;
-    if changed != 1 { return Err(reject("Folder result is already bound to another identity")); }
+    if changed != 1 {
+        return Err(reject("Folder result is already bound to another identity"));
+    }
     Ok(())
 }
 
 pub fn list_folders(conn: &Connection, plan_id: &str) -> Result<Vec<FolderIntent>> {
-    let mut statement = conn.prepare("SELECT id,parent_uri,name,actual_uri FROM saf_folders WHERE plan_id=?1 ORDER BY id")?;
-    let rows = statement.query_map([plan_id], |row| Ok(FolderIntent { id: row.get(0)?, plan_id: plan_id.to_owned(),
-        parent_uri: row.get(1)?, name: row.get(2)?, actual_uri: row.get(3)? }))?;
-    rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Error::from)
+    let mut statement = conn.prepare(
+        "SELECT id,parent_uri,name,actual_uri FROM saf_folders WHERE plan_id=?1 ORDER BY id",
+    )?;
+    let rows = statement.query_map([plan_id], |row| {
+        Ok(FolderIntent {
+            id: row.get(0)?,
+            plan_id: plan_id.to_owned(),
+            parent_uri: row.get(1)?,
+            name: row.get(2)?,
+            actual_uri: row.get(3)?,
+        })
+    })?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(Error::from)
 }
 
-fn validate_target(conn: &Connection, plan: &SafPlan, action: &SafAction, target: &str) -> Result<()> {
+fn validate_target(
+    conn: &Connection,
+    plan: &SafPlan,
+    action: &SafAction,
+    target: &str,
+) -> Result<()> {
     let document = &plan.documents[action.document_index];
     let (tree, _) = source_identity(&document.source)?;
     let (target_tree, target_id) = identity(target)?;
     if tree != target_tree || target_id.is_none() || same_document(&document.parent_uri, target)? {
-        return Err(reject("SAF target must be a different folder inside the source tree"));
+        return Err(reject(
+            "SAF target must be a different folder inside the source tree",
+        ));
     }
     let root = tree_root_document_uri(&document.source)?;
     let folders = list_folders(conn, &plan.id)?;
-    let folder = folders.iter().find(|folder| folder.actual_uri.as_deref() == Some(target))
+    let folder = folders
+        .iter()
+        .find(|folder| folder.actual_uri.as_deref() == Some(target))
         .ok_or_else(|| reject("Move target has no completed folder intent"))?;
     match action.kind {
         ActionKind::Organize => {
             if action.destination_by_type.as_deref() != Some(folder.name.as_str())
                 || !same_document(&folder.parent_uri, &root)?
-            { return Err(reject("Organize destination differs from plan")); }
+            {
+                return Err(reject("Organize destination differs from plan"));
+            }
         }
         ActionKind::Quarantine => {
-            let quarantine = folders.iter().find(|candidate| candidate.actual_uri.as_deref() == Some(folder.parent_uri.as_str())
-                && candidate.name == ".Tidyr-quarantine")
+            let quarantine = folders
+                .iter()
+                .find(|candidate| {
+                    candidate.actual_uri.as_deref() == Some(folder.parent_uri.as_str())
+                        && candidate.name == ".Tidyr-quarantine"
+                })
                 .ok_or_else(|| reject("Quarantine root has no completed folder intent"))?;
             if folder.name != plan.id || !same_document(&quarantine.parent_uri, &root)? {
-                return Err(reject("Quarantine must be inside the granted tree's per-session directory"));
+                return Err(reject(
+                    "Quarantine must be inside the granted tree's per-session directory",
+                ));
             }
         }
     }
     Ok(())
 }
 
-pub fn prepare_move(conn: &Connection, plan: &SafPlan, action_index: usize, target_parent: &str, now: i64) -> Result<MoveRecord> {
+pub fn prepare_move(
+    conn: &Connection,
+    plan: &SafPlan,
+    action_index: usize,
+    target_parent: &str,
+    now: i64,
+) -> Result<MoveRecord> {
     if now < 0 || load_plan(conn, &plan.id, plan.revision)? != *plan {
         return Err(reject("Plan revision or snapshot no longer matches"));
     }
-    let action = plan.actions.get(action_index).ok_or_else(|| reject("Invalid action index"))?;
-    if !action.selected { return Err(reject("Action is not selected")); }
+    let action = plan
+        .actions
+        .get(action_index)
+        .ok_or_else(|| reject("Invalid action index"))?;
+    if !action.selected {
+        return Err(reject("Action is not selected"));
+    }
     validate_target(conn, plan, action, target_parent)?;
     let original = plan.documents[action.document_index].clone();
     // Prevent moving the same provider identity under a newer plan/revision while
@@ -391,23 +560,43 @@ pub fn prepare_move(conn: &Connection, plan: &SafPlan, action_index: usize, targ
     for record in list_all_operations(conn)? {
         if source_identity(&record.original.source)?.1 == source_identity(&original.source)?.1
             && record.state != OperationState::Restored
-        { return Err(reject("Document already has a journaled operation")); }
+        {
+            return Err(reject("Document already has a journaled operation"));
+        }
     }
-    let mut record = MoveRecord { id: 0, plan_id: plan.id.clone(), revision: plan.revision,
-        action_index, kind: action.kind, original, target_parent_uri: target_parent.to_owned(),
-        actual_destination: None, restored_document: None, state: OperationState::Prepared,
-        prepared_at: now, moved_at: None, purged_at: None };
+    let mut record = MoveRecord {
+        id: 0,
+        plan_id: plan.id.clone(),
+        revision: plan.revision,
+        action_index,
+        kind: action.kind,
+        original,
+        target_parent_uri: target_parent.to_owned(),
+        actual_destination: None,
+        restored_document: None,
+        state: OperationState::Prepared,
+        prepared_at: now,
+        moved_at: None,
+        purged_at: None,
+    };
     let transaction = conn.unchecked_transaction()?;
     transaction.execute("INSERT INTO saf_operations(plan_id,revision,action_index,state,payload) VALUES (?1,?2,?3,'prepared',?4)",
         params![record.plan_id, record.revision, record.action_index as i64, serde_json::to_string(&record)?])?;
     record.id = transaction.last_insert_rowid();
-    transaction.execute("UPDATE saf_operations SET payload=?1 WHERE id=?2", params![serde_json::to_string(&record)?, record.id])?;
+    transaction.execute(
+        "UPDATE saf_operations SET payload=?1 WHERE id=?2",
+        params![serde_json::to_string(&record)?, record.id],
+    )?;
     transaction.commit()?;
     Ok(record)
 }
 
 pub fn load_operation(conn: &Connection, id: i64) -> Result<MoveRecord> {
-    let payload: String = conn.query_row("SELECT payload FROM saf_operations WHERE id=?1", [id], |row| row.get(0))?;
+    let payload: String = conn.query_row(
+        "SELECT payload FROM saf_operations WHERE id=?1",
+        [id],
+        |row| row.get(0),
+    )?;
     Ok(serde_json::from_str(&payload)?)
 }
 
@@ -415,39 +604,68 @@ fn list_all_operations(conn: &Connection) -> Result<Vec<MoveRecord>> {
     let mut statement = conn.prepare("SELECT payload FROM saf_operations ORDER BY id")?;
     let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
     let mut records = Vec::new();
-    for row in rows { records.push(serde_json::from_str(&row?)?); }
+    for row in rows {
+        records.push(serde_json::from_str(&row?)?);
+    }
     Ok(records)
 }
 
 pub fn list_operations(conn: &Connection, plan_id: &str) -> Result<Vec<MoveRecord>> {
-    let mut statement = conn.prepare("SELECT payload FROM saf_operations WHERE plan_id=?1 ORDER BY id")?;
+    let mut statement =
+        conn.prepare("SELECT payload FROM saf_operations WHERE plan_id=?1 ORDER BY id")?;
     let rows = statement.query_map([plan_id], |row| row.get::<_, String>(0))?;
     let mut records = Vec::new();
-    for row in rows { records.push(serde_json::from_str(&row?)?); }
+    for row in rows {
+        records.push(serde_json::from_str(&row?)?);
+    }
     Ok(records)
 }
 
 fn state_name(state: OperationState) -> &'static str {
     match state {
-        OperationState::Prepared => "prepared", OperationState::Moving => "moving",
-        OperationState::Moved => "moved", OperationState::RestorePending => "restore_pending",
-        OperationState::Restored => "restored", OperationState::Unknown => "unknown",
-        OperationState::PurgePending => "purge_pending", OperationState::Purged => "purged",
+        OperationState::Prepared => "prepared",
+        OperationState::Moving => "moving",
+        OperationState::Moved => "moved",
+        OperationState::RestorePending => "restore_pending",
+        OperationState::Restored => "restored",
+        OperationState::Unknown => "unknown",
+        OperationState::PurgePending => "purge_pending",
+        OperationState::Purged => "purged",
     }
 }
 
 fn transition(conn: &Connection, record: &MoveRecord, from: OperationState) -> Result<()> {
-    let changed = conn.execute("UPDATE saf_operations SET state=?1,payload=?2 WHERE id=?3 AND state=?4",
-        params![state_name(record.state), serde_json::to_string(record)?, record.id, state_name(from)])?;
-    if changed != 1 { return Err(reject("SAF operation state changed; reconcile before retrying")); }
+    let changed = conn.execute(
+        "UPDATE saf_operations SET state=?1,payload=?2 WHERE id=?3 AND state=?4",
+        params![
+            state_name(record.state),
+            serde_json::to_string(record)?,
+            record.id,
+            state_name(from)
+        ],
+    )?;
+    if changed != 1 {
+        return Err(reject(
+            "SAF operation state changed; reconcile before retrying",
+        ));
+    }
     Ok(())
 }
 
-pub fn mark_moving(conn: &Connection, id: i64, current: &Document, destination_vacant: bool) -> Result<()> {
+pub fn mark_moving(
+    conn: &Connection,
+    id: i64,
+    current: &Document,
+    destination_vacant: bool,
+) -> Result<()> {
     let mut record = load_operation(conn, id)?;
-    if record.state != OperationState::Prepared { return Err(reject("Only a prepared operation may move")); }
+    if record.state != OperationState::Prepared {
+        return Err(reject("Only a prepared operation may move"));
+    }
     verify_snapshot(&record.original, current)?;
-    if !destination_vacant { return Err(reject("Destination exists; refusing to overwrite")); }
+    if !destination_vacant {
+        return Err(reject("Destination exists; refusing to overwrite"));
+    }
     record.state = OperationState::Moving;
     transition(conn, &record, OperationState::Prepared)
 }
@@ -455,17 +673,26 @@ pub fn mark_moving(conn: &Connection, id: i64, current: &Document, destination_v
 fn verify_move_result(original: &Document, actual: &Document, parent_uri: &str) -> Result<()> {
     validate_document(actual)?;
     let (tree, _) = source_identity(&original.source)?;
-    if source_identity(&actual.source)?.0 != tree || !same_document(&actual.parent_uri, parent_uri)?
-        || original.display_name != actual.display_name || original.mime_type != actual.mime_type
-        || original.size != actual.size || original.hash != actual.hash
-    { return Err(reject("Moved document identity, name, location or bytes failed verification")); }
+    if source_identity(&actual.source)?.0 != tree
+        || !same_document(&actual.parent_uri, parent_uri)?
+        || original.display_name != actual.display_name
+        || original.mime_type != actual.mime_type
+        || original.size != actual.size
+        || original.hash != actual.hash
+    {
+        return Err(reject(
+            "Moved document identity, name, location or bytes failed verification",
+        ));
+    }
     Ok(())
 }
 
 pub fn mark_moved(conn: &Connection, id: i64, actual: &Document, now: i64) -> Result<()> {
     let mut record = load_operation(conn, id)?;
     if record.state != OperationState::Moving || now < record.prepared_at {
-        return Err(reject("Operation is not moving or completion time is invalid"));
+        return Err(reject(
+            "Operation is not moving or completion time is invalid",
+        ));
     }
     verify_move_result(&record.original, actual, &record.target_parent_uri)?;
     record.actual_destination = Some(actual.clone());
@@ -474,19 +701,35 @@ pub fn mark_moved(conn: &Connection, id: i64, actual: &Document, now: i64) -> Re
     transition(conn, &record, OperationState::Moving)
 }
 
-pub fn prepare_restore(conn: &Connection, id: i64, current: &Document, destination_vacant: bool) -> Result<()> {
+pub fn prepare_restore(
+    conn: &Connection,
+    id: i64,
+    current: &Document,
+    destination_vacant: bool,
+) -> Result<()> {
     let mut record = load_operation(conn, id)?;
-    if record.state != OperationState::Moved { return Err(reject("Only a verified moved document can be restored")); }
-    let actual = record.actual_destination.as_ref().ok_or_else(|| reject("Missing actual destination identity"))?;
+    if record.state != OperationState::Moved {
+        return Err(reject("Only a verified moved document can be restored"));
+    }
+    let actual = record
+        .actual_destination
+        .as_ref()
+        .ok_or_else(|| reject("Missing actual destination identity"))?;
     verify_snapshot(actual, current)?;
-    if !destination_vacant { return Err(reject("Original name is occupied; restore never overwrites")); }
+    if !destination_vacant {
+        return Err(reject(
+            "Original name is occupied; restore never overwrites",
+        ));
+    }
     record.state = OperationState::RestorePending;
     transition(conn, &record, OperationState::Moved)
 }
 
 pub fn mark_restored(conn: &Connection, id: i64, actual: &Document) -> Result<()> {
     let mut record = load_operation(conn, id)?;
-    if record.state != OperationState::RestorePending { return Err(reject("Restore intent was not journaled")); }
+    if record.state != OperationState::RestorePending {
+        return Err(reject("Restore intent was not journaled"));
+    }
     verify_move_result(&record.original, actual, &record.original.parent_uri)?;
     record.restored_document = Some(actual.clone());
     record.state = OperationState::Restored;
@@ -497,7 +740,10 @@ pub fn mark_restored(conn: &Connection, id: i64, actual: &Document) -> Result<()
 /// move. The coordinator must reconcile source and destination identities.
 pub fn mark_unknown(conn: &Connection, id: i64) -> Result<()> {
     let mut record = load_operation(conn, id)?;
-    if matches!(record.state, OperationState::Restored | OperationState::Purged) {
+    if matches!(
+        record.state,
+        OperationState::Restored | OperationState::Purged
+    ) {
         return Err(reject("A completed operation cannot become unknown"));
     }
     let previous = record.state;
@@ -505,12 +751,25 @@ pub fn mark_unknown(conn: &Connection, id: i64) -> Result<()> {
     transition(conn, &record, previous)
 }
 
-pub fn purge_candidate(conn: &Connection, id: i64, now: i64, minimum_retention_days: u32) -> Result<MoveRecord> {
+pub fn purge_candidate(
+    conn: &Connection,
+    id: i64,
+    now: i64,
+    minimum_retention_days: u32,
+) -> Result<MoveRecord> {
     let record = load_operation(conn, id)?;
-    if minimum_retention_days < MIN_RETENTION_DAYS || record.kind != ActionKind::Quarantine
-        || record.state != OperationState::Moved || record.actual_destination.is_none()
-    { return Err(reject("Only verified quarantine items with at least 30-day retention may be purged")); }
-    let moved_at = record.moved_at.ok_or_else(|| reject("Missing verified quarantine time"))?;
+    if minimum_retention_days < MIN_RETENTION_DAYS
+        || record.kind != ActionKind::Quarantine
+        || record.state != OperationState::Moved
+        || record.actual_destination.is_none()
+    {
+        return Err(reject(
+            "Only verified quarantine items with at least 30-day retention may be purged",
+        ));
+    }
+    let moved_at = record
+        .moved_at
+        .ok_or_else(|| reject("Missing verified quarantine time"))?;
     let retention = i64::from(minimum_retention_days) * 86_400;
     if now.checked_sub(moved_at).is_none_or(|age| age < retention) {
         return Err(reject("Quarantine retention has not expired"));
@@ -518,16 +777,29 @@ pub fn purge_candidate(conn: &Connection, id: i64, now: i64, minimum_retention_d
     Ok(record)
 }
 
-pub fn prepare_purge(conn: &Connection, id: i64, current: &Document, now: i64, minimum_retention_days: u32) -> Result<()> {
+pub fn prepare_purge(
+    conn: &Connection,
+    id: i64,
+    current: &Document,
+    now: i64,
+    minimum_retention_days: u32,
+) -> Result<()> {
     let mut record = purge_candidate(conn, id, now, minimum_retention_days)?;
-    verify_snapshot(record.actual_destination.as_ref().ok_or_else(|| reject("Missing quarantine identity"))?, current)?;
+    verify_snapshot(
+        record
+            .actual_destination
+            .as_ref()
+            .ok_or_else(|| reject("Missing quarantine identity"))?,
+        current,
+    )?;
     record.state = OperationState::PurgePending;
     transition(conn, &record, OperationState::Moved)
 }
 
 pub fn mark_purged(conn: &Connection, id: i64, now: i64) -> Result<()> {
     let mut record = load_operation(conn, id)?;
-    if record.state != OperationState::PurgePending || record.moved_at.is_none_or(|time| now < time) {
+    if record.state != OperationState::PurgePending || record.moved_at.is_none_or(|time| now < time)
+    {
         return Err(reject("A validated purge intent is required"));
     }
     record.state = OperationState::Purged;
@@ -539,17 +811,35 @@ pub fn mark_purged(conn: &Connection, id: i64, now: i64) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn uri(id: &str) -> String { format!("{AUTHORITY}/tree/primary%3ATest/document/primary%3ATest%2F{id}") }
+    fn uri(id: &str) -> String {
+        format!("{AUTHORITY}/tree/primary%3ATest/document/primary%3ATest%2F{id}")
+    }
     fn document(id: &str) -> Document {
-        Document { source: SourceId::Saf { uri: uri(id), tree_uri: format!("{AUTHORITY}/tree/primary%3ATest") },
+        Document {
+            source: SourceId::Saf {
+                uri: uri(id),
+                tree_uri: format!("{AUTHORITY}/tree/primary%3ATest"),
+            },
             parent_uri: format!("{AUTHORITY}/tree/primary%3ATest/document/primary%3ATest"),
-            display_name: format!("{id}.txt"), mime_type: "text/plain".to_owned(), size: 3, mtime: 100,
-            flags: FLAG_SUPPORTS_MOVE, hash: blake3::hash(b"abc").to_hex().to_string() }
+            display_name: format!("{id}.txt"),
+            mime_type: "text/plain".to_owned(),
+            size: 3,
+            mtime: 100,
+            flags: FLAG_SUPPORTS_MOVE,
+            hash: blake3::hash(b"abc").to_hex().to_string(),
+        }
     }
     fn setup() -> (Connection, SafPlan, String) {
         let conn = Connection::open_in_memory().unwrap();
         init_schema(&conn).unwrap();
-        let plan = build_plan("session-1", 1, vec![document("keeper"), document("duplicate")], &[vec![0, 1]], false).unwrap();
+        let plan = build_plan(
+            "session-1",
+            1,
+            vec![document("keeper"), document("duplicate")],
+            &[vec![0, 1]],
+            false,
+        )
+        .unwrap();
         save_plan(&conn, &plan).unwrap();
         let root = tree_root_document_uri(&plan.documents[0].source).unwrap();
         let quarantine = uri(".Tidyr-quarantine");
@@ -564,8 +854,10 @@ mod tests {
         let record = prepare_move(conn, plan, 0, target, 1000).unwrap();
         mark_moving(conn, record.id, &record.original, true).unwrap();
         let mut actual = record.original.clone();
-        actual.source = SourceId::Saf { uri: uri(".Tidyr-quarantine%2Fsession-1%2Fduplicate"),
-            tree_uri: format!("{AUTHORITY}/tree/primary%3ATest") };
+        actual.source = SourceId::Saf {
+            uri: uri(".Tidyr-quarantine%2Fsession-1%2Fduplicate"),
+            tree_uri: format!("{AUTHORITY}/tree/primary%3ATest"),
+        };
         actual.parent_uri = target.to_owned();
         actual.mtime = 101;
         mark_moved(conn, record.id, &actual, 1001).unwrap();
@@ -582,9 +874,24 @@ mod tests {
     #[test]
     fn duplicate_groups_reject_aliases_overlap_and_mismatched_bytes() {
         let first = document("a");
-        assert!(build_plan("s", 1, vec![first.clone(), first.clone()], &[vec![0, 1]], false).is_err());
-        assert!(build_plan("s", 1, vec![first.clone(), document("b")], &[vec![0, 1], vec![0, 1]], false).is_err());
-        let mut changed = document("b"); changed.size += 1;
+        assert!(build_plan(
+            "s",
+            1,
+            vec![first.clone(), first.clone()],
+            &[vec![0, 1]],
+            false
+        )
+        .is_err());
+        assert!(build_plan(
+            "s",
+            1,
+            vec![first.clone(), document("b")],
+            &[vec![0, 1], vec![0, 1]],
+            false
+        )
+        .is_err());
+        let mut changed = document("b");
+        changed.size += 1;
         assert!(build_plan("s", 1, vec![first, changed], &[vec![0, 1]], false).is_err());
     }
     #[test]
@@ -600,9 +907,13 @@ mod tests {
         let (conn, plan, target) = setup();
         let record = prepare_move(&conn, &plan, 0, &target, 1000).unwrap();
         assert!(mark_moving(&conn, record.id, &record.original, false).is_err());
-        let mut changed = record.original.clone(); changed.mtime += 1;
+        let mut changed = record.original.clone();
+        changed.mtime += 1;
         assert!(mark_moving(&conn, record.id, &changed, true).is_err());
-        assert_eq!(load_operation(&conn, record.id).unwrap().state, OperationState::Prepared);
+        assert_eq!(
+            load_operation(&conn, record.id).unwrap().state,
+            OperationState::Prepared
+        );
     }
     #[test]
     fn move_result_must_verify_bytes_and_actual_destination() {
@@ -610,7 +921,8 @@ mod tests {
         let record = prepare_move(&conn, &plan, 0, &target, 1000).unwrap();
         mark_moving(&conn, record.id, &record.original, true).unwrap();
         assert!(mark_moved(&conn, record.id, &record.original, 1001).is_err());
-        let mut wrong = record.original.clone(); wrong.parent_uri = target;
+        let mut wrong = record.original.clone();
+        wrong.parent_uri = target;
         wrong.hash = blake3::hash(b"xyz").to_hex().to_string();
         assert!(mark_moved(&conn, record.id, &wrong, 1001).is_err());
         mark_unknown(&conn, record.id).unwrap();
@@ -624,7 +936,10 @@ mod tests {
         prepare_restore(&conn, id, &actual, true).unwrap();
         let restored = plan.documents[1].clone();
         mark_restored(&conn, id, &restored).unwrap();
-        assert_eq!(load_operation(&conn, id).unwrap().restored_document, Some(restored));
+        assert_eq!(
+            load_operation(&conn, id).unwrap().restored_document,
+            Some(restored)
+        );
     }
     #[test]
     fn purge_requires_thirty_days_and_exact_quarantined_snapshot() {
@@ -634,18 +949,23 @@ mod tests {
         assert!(purge_candidate(&conn, id, expiry, 29).is_err());
         assert!(purge_candidate(&conn, id, expiry - 1, 30).is_err());
         assert!(purge_candidate(&conn, id, i64::MIN, 30).is_err());
-        let mut changed = actual.clone(); changed.size += 1;
+        let mut changed = actual.clone();
+        changed.size += 1;
         assert!(prepare_purge(&conn, id, &changed, expiry, 30).is_err());
         prepare_purge(&conn, id, &actual, expiry, 30).unwrap();
         assert!(prepare_restore(&conn, id, &actual, true).is_err());
         mark_purged(&conn, id, expiry).unwrap();
-        assert_eq!(load_operation(&conn, id).unwrap().state, OperationState::Purged);
+        assert_eq!(
+            load_operation(&conn, id).unwrap().state,
+            OperationState::Purged
+        );
     }
     #[test]
     fn unjournaled_or_wrong_tree_targets_are_rejected() {
         let (conn, plan, _) = setup();
         assert!(prepare_move(&conn, &plan, 0, &uri("arbitrary"), 1000).is_err());
-        let target = uri(".Tidyr-quarantine%2Fsession-1").replace("primary%3ATest", "primary%3AOther");
+        let target =
+            uri(".Tidyr-quarantine%2Fsession-1").replace("primary%3ATest", "primary%3AOther");
         assert!(prepare_move(&conn, &plan, 0, &target, 1000).is_err());
     }
 }

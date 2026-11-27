@@ -25,7 +25,7 @@ pub struct MobileTasks {
     plan: Mutex<Option<MediaPlan>>,
 }
 
-fn hash_pool() -> Result<&'static rayon::ThreadPool, String> {
+pub(crate) fn hash_pool() -> Result<&'static rayon::ThreadPool, String> {
     static POOL: std::sync::LazyLock<Result<rayon::ThreadPool, rayon::ThreadPoolBuildError>> =
         std::sync::LazyLock::new(|| rayon::ThreadPoolBuilder::new().num_threads(2).build());
     POOL.as_ref().map_err(|e| e.to_string())
@@ -78,7 +78,7 @@ pub struct ScanResult {
     access: Access,
 }
 
-fn call<T: serde::de::DeserializeOwned>(
+pub(crate) fn call<T: serde::de::DeserializeOwned>(
     app: &AppHandle,
     method: &str,
     args: serde_json::Value,
@@ -89,9 +89,9 @@ fn call<T: serde::de::DeserializeOwned>(
 }
 
 #[derive(Clone)]
-struct NativeReader(AppHandle);
+pub(crate) struct NativeReader(pub(crate) AppHandle);
 impl NativeReader {
-    fn file(&self, source: &SourceId) -> io::Result<File> {
+    pub(crate) fn file(&self, source: &SourceId) -> io::Result<File> {
         let uri = match source {
             SourceId::MediaStore { uri, .. } | SourceId::Saf { uri, .. } => uri,
             SourceId::Path { .. } => {
@@ -129,7 +129,7 @@ impl ContentReader for NativeReader {
     }
 }
 
-async fn worker<T: Send + 'static>(
+pub(crate) async fn worker<T: Send + 'static>(
     app: AppHandle,
     task: impl FnOnce(&AppHandle, &MobileTasks, &CancelFlag) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
@@ -160,7 +160,7 @@ async fn worker<T: Send + 'static>(
     result.map_err(|e| format!("Pekerjaan Android gagal: {e}"))?
 }
 
-fn database(app: &AppHandle) -> Result<rusqlite::Connection, String> {
+pub(crate) fn database(app: &AppHandle) -> Result<rusqlite::Connection, String> {
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let conn = tidyr_core::journal::open(&dir.join("journal.db")).map_err(|e| e.to_string())?;
     mobile::initialize_operations(&conn).map_err(|e| e.to_string())?;

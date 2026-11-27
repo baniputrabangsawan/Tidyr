@@ -22,6 +22,7 @@ pub mod mobile;
 pub mod plan;
 pub mod quarantine;
 pub mod rules;
+pub mod saf;
 pub mod safety;
 pub mod scan;
 pub mod source;

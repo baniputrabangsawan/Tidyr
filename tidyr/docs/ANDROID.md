@@ -106,6 +106,24 @@ Android memakai Play Store untuk pembaruan.
 | 16 (API 36) | didukung, targetSdk |
 | 12L dan lama | di luar v1 |
 
+## Catatan SAF: kapan pemindahan diizinkan
+
+`DocumentsContract.moveDocument` mensyaratkan `FLAG_SUPPORTS_MOVE` pada
+dokumen, dan `ExternalStorageProvider` (AOSP) hanya mengiklankan flag itu
+ketika `file.canWrite()` benar — lihat `includeFile` pada
+`packages/ExternalStorageProvider/.../ExternalStorageProvider.java`.
+
+Konsekuensinya:
+
+- Berkas tanpa izin tulis aplikasi (mis. hasil `adb shell cp` sebagai
+  `media_rw`) **tidak** dapat dipindah. Tidyr menolaknya dengan pesan yang
+  menyebut nama berkas dan nilai `flags`, bukan gagal diam-diam.
+- Uji manual harus memakai berkas yang dibuat lewat aplikasi (SAF
+  `createDocument`) atau yang memang dapat ditulis pengguna; fixture
+  `adb push`/`cp` tidak memenuhi syarat ini.
+- Tidak ada fallback copy+delete: itu menghilangkan jaminan reversible, jadi
+  lebih aman menolak dan melaporkan penyedia tidak didukung.
+
 ## Rencana kerja
 Lihat `plans/tidyr-android.md` (P0–P10). Dokumen ini diperbarui seiring
 keputusan baru; riwayat keputusan tidak dihapus.

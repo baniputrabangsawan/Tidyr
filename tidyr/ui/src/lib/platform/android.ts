@@ -64,3 +64,62 @@ export const android = {
   undo: (operationId: string) => invoke<Operation>("mobile_undo", { operationId }),
   pickDocuments: (tree: boolean) => invoke<{ uris: string[]; tree: boolean }>("mobile_pick_documents", { tree }),
 };
+
+export interface SafDocument {
+  source: SourceId;
+  parent_uri: string;
+  display_name: string;
+  mime_type: string;
+  size: number;
+  mtime: number;
+  flags: number;
+  hash: string;
+}
+export type SafActionKind = "organize" | "quarantine";
+export interface SafPlan {
+  schema_version: number;
+  id: string;
+  revision: number;
+  documents: SafDocument[];
+  actions: {
+    document_index: number;
+    kind: SafActionKind;
+    selected: boolean;
+    destination_by_type: string | null;
+  }[];
+}
+export interface SafOperation {
+  id: number;
+  plan_id: string;
+  revision: number;
+  action_index: number;
+  kind: SafActionKind;
+  original: SafDocument;
+  target_parent_uri: string;
+  actual_destination: SafDocument | null;
+  restored_document: SafDocument | null;
+  state:
+    | "prepared"
+    | "moving"
+    | "moved"
+    | "restore_pending"
+    | "restored"
+    | "unknown"
+    | "purge_pending"
+    | "purged";
+  prepared_at: number;
+  moved_at: number | null;
+  purged_at: number | null;
+}
+export const saf = {
+  scan: (treeUri: string, parents: string[], organize: boolean) =>
+    invoke<SafPlan>("saf_scan", { treeUri, parents, organize }),
+  setSelection: (planId: string, revision: number, actionIndex: number, selected: boolean) =>
+    invoke<SafPlan>("saf_set_selection", { planId, revision, actionIndex, selected }),
+  apply: (planId: string, revision: number) =>
+    invoke<SafOperation[]>("saf_apply", { planId, revision }),
+  undo: (operationId: number) => invoke<SafOperation>("saf_undo", { operationId }),
+  purge: (operationId: number, retentionDays: number) =>
+    invoke<SafOperation>("saf_purge", { operationId, retentionDays }),
+  operations: () => invoke<SafOperation[]>("saf_operations"),
+};

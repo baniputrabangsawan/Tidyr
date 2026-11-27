@@ -1,8 +1,8 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { listen } from "@tauri-apps/api/event";
-  import { android } from "./lib/platform/android";
-  import type { Access, CleanupRules, MediaPlan, Operation, Progress } from "./lib/platform/android";
+  import { android, saf } from "./lib/platform/android";
+  import type { Access, CleanupRules, MediaPlan, Operation, Progress, SafOperation, SafPlan } from "./lib/platform/android";
   import { formatBytes, SCAN_CANCELLED } from "./lib/api";
   import { id } from "./lib/i18n/id";
   import Logo from "./lib/components/Logo.svelte";
@@ -23,6 +23,11 @@
   let category: "duplikat" | "screenshot" | "whatsapp" | "saran" = "duplikat";
   let limit = 40;
   let picked: string[] = [];
+  let safTree: string | null = null;
+  let safParents: string[] = [];
+  let safPlan: SafPlan | null = null;
+  let safOps: SafOperation[] = [];
+  let safMode = false;
   const categories = [
     { key: "duplikat" as const, label: t.duplicateTab },
     { key: "screenshot" as const, label: t.screenshotTab },
@@ -32,6 +37,7 @@
   $: selected = plan?.actions.filter((a) => a.enabled) ?? [];
   $: selectedBytes = selected.reduce((sum, a) => sum + (plan?.items[a.index].size ?? 0), 0);
   $: visible = plan?.actions.filter((a) => a.category === category) ?? [];
+  $: safSelected = safPlan ? safPlan.actions.filter((a) => a.selected).length : 0;
   const states = t.operationStates as Record<string, string>;
   const stateLabel = (state: string) => states[state] ?? t.operationStates.unknown;
 
@@ -91,7 +97,55 @@
     if (view === "applying") view = "home";
   }
   async function pick(tree: boolean) {
-    await work(async () => { const result = await android.pickDocuments(tree); picked = result.uris; });
+    await work(async () => {
+      const result = await android.pickDocuments(tree);
+      picked = result.uris;
+      if (tree && result.uris[0]) {
+        safTree = result.uris[0];
+        safParents = [result.uris[0]];
+      }
+    });
+  }
+  async function safScan() {
+    if (!safTree) return;
+    view = "scan";
+    await work(async () => {
+      safPlan = await saf.scan(safTree, safParents, false);
+      safOps = await saf.operations();
+      safMode = true;
+      view = "plan";
+    });
+    if (view === "scan") view = "home";
+  }
+  async function safToggle(index: number, selected: boolean) {
+    if (!safPlan) return;
+    await work(async () => {
+      safPlan = await saf.setSelection(safPlan!.id, safPlan!.revision, index, selected);
+    });
+  }
+  async function safApply() {
+    if (!safPlan) return;
+    const { id: planId, revision } = safPlan;
+    view = "applying";
+    await work(async () => {
+      safOps = await saf.apply(planId, revision);
+      safPlan = null;
+      safMode = false;
+      view = "history";
+    });
+    if (view === "applying") view = "home";
+  }
+  async function safUndo(operationId: number) {
+    await work(async () => {
+      await saf.undo(operationId);
+      safOps = await saf.operations();
+    });
+  }
+  async function purgeSaf(operationId: number) {
+    await work(async () => {
+      await saf.purge(operationId, 30);
+      safOps = await saf.operations();
+    });
   }
 </script>
 
@@ -140,9 +194,12 @@
       <section>
         <h2>{t.manual}</h2><p>{t.safNote}</p>
         <div class="buttons"><button disabled={busy} on:click={() => pick(true)}>{t.pickFolder}</button><button disabled={busy} on:click={() => pick(false)}>{t.pickFiles}</button></div>
-        {#if picked.length}
-          <h3>{t.documentsChosen}</h3><p>{t.documentReadOnly}</p>
-          <ul>{#each picked as uri}<li><code>{uri}</code></li>{/each}</ul>
+        {#if safTree}
+          <p><strong>{t.documentsChosen}</strong></p>
+          <label class="parameter"><input type="checkbox" bind:checked={safMode} />{t.safOrganize}</label>
+          <p class="muted">{t.safJournaled}</p>
+          <button class="primary" disabled={busy} on:click={safScan}>{t.safScan}</button>
+          {#if picked.length}<ul>{#each picked as uri}<li><code>{uri}</code></li>{/each}</ul>{/if}
         {/if}
       </section>
     {:else if view === "scan" || view === "applying"}
@@ -152,6 +209,26 @@
         {#if progress.total > 0 && view === "scan"}<progress max={progress.total} value={progress.done}></progress>{/if}
         <button on:click={() => android.cancel().catch((e) => error = String(e))}>{t.cancel}</button>
       </section>
+    {:else if safPlan}
+      <section><h1>{t.safPlanTitle}</h1>
+        <p>{safPlan.documents.length} {t.found} · {safSelected} {t.selected}</p>
+        <p class="muted">{t.safJournaled}</p>
+        <p class="muted">{t.retention}</p>
+      </section>
+      {#each safPlan.actions.slice(0, limit) as action, index (safPlan.id + "-" + index)}
+        {@const document = safPlan.documents[action.document_index]}
+        <section><label class="media-row">
+          <input type="checkbox" checked={action.selected} disabled={busy} on:change={(event) => safToggle(index, event.currentTarget.checked)} />
+          <span><strong>{document.display_name}</strong>
+            <small>{action.kind === "quarantine" ? t.safQuarantine : t.safOrganizeTo} {action.destination_by_type ?? ""}</small>
+            <small>{formatBytes(document.size)}</small></span>
+        </label></section>
+      {/each}
+      {#if safPlan.actions.length > limit}<button on:click={() => limit += 40}>{t.more}</button>{/if}
+      <div class="buttons sticky">
+        <button disabled={busy} on:click={() => { safPlan = null; safMode = false; view = "home"; }}>{t.back}</button>
+        <button class="primary" disabled={busy || safSelected === 0} on:click={safApply}>{t.confirm} {safSelected}</button>
+      </div>
     {:else if view === "plan" && plan}
       <section><h1>{t.plan}</h1><p>{plan.items.length} {t.found} · {selected.length} {t.selected} · {formatBytes(selectedBytes)}</p><p class="muted">{t.retention}</p><p class="muted">{t.photoProof}</p></section>
       <div class="category-tabs" role="group" aria-label={t.plan}>
@@ -193,6 +270,23 @@
           {#if operation.items.some((entry) => entry.state === "trashed")}<button disabled={busy} on:click={() => work(async () => { await android.undo(operation.id); operations = await android.history(); })}>{t.undo}</button>{/if}
         </section>
       {/each}
+      {#if safOps.length}
+        <section><h2>{t.safHistory}</h2><p class="muted">{t.safJournaled}</p></section>
+        {#each safOps as operation (operation.id)}
+          <section><h2>{stateLabel(operation.state)}</h2>
+            <p>{operation.original.display_name}</p>
+            <p class="muted">{operation.kind === "quarantine" ? t.safQuarantine : t.safOrganizeTo}</p>
+            <div class="buttons">
+              {#if operation.state === "moved"}
+                <button disabled={busy} on:click={() => safUndo(operation.id)}>{t.undo}</button>
+                {#if operation.kind === "quarantine"}
+                  <button disabled={busy} on:click={() => purgeSaf(operation.id)}>{t.safPurge}</button>
+                {/if}
+              {/if}
+            </div>
+          </section>
+        {/each}
+      {/if}
     {/if}
   </main>
   <footer>{t.local}</footer>
@@ -202,5 +296,5 @@
   .mobile-app{width:100%;max-width:720px;margin:auto;padding:env(safe-area-inset-top,16px) 0 env(safe-area-inset-bottom,16px)}
   .mobile-header{display:flex;align-items:center;gap:12px;padding:20px 0}.mobile-header strong{font-size:1.4rem}.mobile-header p{margin:0;color:var(--muted);font-size:.85rem}
   nav{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:20px}nav button{flex:1;min-width:100px}nav .active{border-color:var(--accent);color:var(--accent)}
-  section{background:var(--surface);border:1px solid var(--line-strong);border-radius:var(--r-card);padding:18px;margin-bottom:16px}h1{font-size:1.5rem;margin:0 0 12px}h2{font-size:1.15rem;margin:0 0 8px}h3{font-size:1rem}p{margin:8px 0 14px}fieldset{padding:0;border:0;min-width:0}legend{font-weight:700;margin-bottom:12px}label{display:flex;align-items:center;gap:12px;min-height:48px;line-height:1.4;padding:8px 0}input[type=checkbox],input[type=radio]{width:22px;height:22px;flex-shrink:0;accent-color:var(--accent)}input[type=number]{width:100px;min-height:48px}.parameter{margin-left:34px;font-size:.85rem}.buttons{display:flex;gap:10px;flex-wrap:wrap}.primary{background:var(--accent);color:var(--accent-ink);border:1px solid var(--accent)}button{min-height:48px;white-space:normal;padding:10px 14px}button:disabled{opacity:.55}.muted,small{color:var(--muted)}small{display:block;font-size:.8rem;overflow-wrap:anywhere}.media-row{display:flex;gap:12px;align-items:center;padding:10px 0;border-bottom:1px solid var(--line)}.media-row div,.media-row span{min-width:0}.media-row>div{flex:1}.media-row strong{overflow-wrap:anywhere}.media-row button{flex-shrink:0;max-width:45%}.kept{font-weight:700;color:var(--accent);font-size:.8rem}.category-tabs{display:flex;gap:6px;overflow-x:auto;margin-bottom:16px}.category-tabs button[aria-pressed=true]{border-color:var(--accent);color:var(--accent)}.sticky{position:sticky;bottom:0;background:var(--bg);padding:12px 0}.sticky button{flex:1}.error{border-color:var(--danger);color:var(--danger)}code{overflow-wrap:anywhere;font-size:.75rem}footer{padding:20px;text-align:center;color:var(--muted);font-size:.8rem}progress{width:100%}
+  section{background:var(--surface);border:1px solid var(--line-strong);border-radius:var(--r-card);padding:18px;margin-bottom:16px}h1{font-size:1.5rem;margin:0 0 12px}h2{font-size:1.15rem;margin:0 0 8px}p{margin:8px 0 14px}fieldset{padding:0;border:0;min-width:0}legend{font-weight:700;margin-bottom:12px}label{display:flex;align-items:center;gap:12px;min-height:48px;line-height:1.4;padding:8px 0}input[type=checkbox],input[type=radio]{width:22px;height:22px;flex-shrink:0;accent-color:var(--accent)}input[type=number]{width:100px;min-height:48px}.parameter{margin-left:34px;font-size:.85rem}.buttons{display:flex;gap:10px;flex-wrap:wrap}.primary{background:var(--accent);color:var(--accent-ink);border:1px solid var(--accent)}button{min-height:48px;white-space:normal;padding:10px 14px}button:disabled{opacity:.55}.muted,small{color:var(--muted)}small{display:block;font-size:.8rem;overflow-wrap:anywhere}.media-row{display:flex;gap:12px;align-items:center;padding:10px 0;border-bottom:1px solid var(--line)}.media-row div,.media-row span{min-width:0}.media-row>div{flex:1}.media-row strong{overflow-wrap:anywhere}.media-row button{flex-shrink:0;max-width:45%}.kept{font-weight:700;color:var(--accent);font-size:.8rem}.category-tabs{display:flex;gap:6px;overflow-x:auto;margin-bottom:16px}.category-tabs button[aria-pressed=true]{border-color:var(--accent);color:var(--accent)}.sticky{position:sticky;bottom:0;background:var(--bg);padding:12px 0}.sticky button{flex:1}.error{border-color:var(--danger);color:var(--danger)}code{overflow-wrap:anywhere;font-size:.75rem}footer{padding:20px;text-align:center;color:var(--muted);font-size:.8rem}progress{width:100%}
 </style>
