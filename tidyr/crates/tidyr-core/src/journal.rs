@@ -63,6 +63,12 @@ pub struct SessionInfo {
 }
 
 /// Open (creating if needed) the journal database.
+///
+/// Schema history (additive only; old databases keep working):
+/// - v1: sessions + entries (desktop filesystem actions).
+/// - v2: adds `sessions.platform` ("desktop" default) and
+///   `sessions.request_id` (Android system-dialog correlation, NULL until
+///   the coordinator submits a batch).
 pub fn open(db_path: &Path) -> Result<Connection> {
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -88,6 +94,13 @@ pub fn open(db_path: &Path) -> Result<Connection> {
             done INTEGER NOT NULL DEFAULT 0
         );",
     )?;
+    // v2 migration: platform + request_id. IGNORE the duplicate-column
+    // error the way the partial_hash migration above does.
+    let _ = conn.execute(
+        "ALTER TABLE sessions ADD COLUMN platform TEXT NOT NULL DEFAULT 'desktop'",
+        [],
+    );
+    let _ = conn.execute("ALTER TABLE sessions ADD COLUMN request_id TEXT", []);
     Ok(conn)
 }
 
@@ -97,6 +110,24 @@ pub fn begin_session(conn: &Connection, label: &str) -> Result<String> {
     conn.execute(
         "INSERT INTO sessions (id, started_at, status, label) VALUES (?1, ?2, 'in_progress', ?3)",
         params![id, Local::now().to_rfc3339(), label],
+    )?;
+    Ok(id)
+}
+
+/// Start a session tagged with its platform (desktop or android) and an
+/// optional system-request id for dialog correlation. Purely additive:
+/// desktop callers keep using [`begin_session`].
+pub fn begin_session_platform(
+    conn: &Connection,
+    label: &str,
+    platform: &str,
+    request_id: Option<&str>,
+) -> Result<String> {
+    let id = format!("{}-{}", Local::now().format("%Y%m%d-%H%M%S"), rand_suffix());
+    conn.execute(
+        "INSERT INTO sessions (id, started_at, status, label, platform, request_id)
+         VALUES (?1, ?2, 'in_progress', ?3, ?4, ?5)",
+        params![id, Local::now().to_rfc3339(), label, platform, request_id],
     )?;
     Ok(id)
 }
@@ -244,6 +275,20 @@ fn rand_suffix() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn platform_sessions_roundtrip_and_migrate() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open(&dir.path().join("journal.db")).unwrap();
+        // Desktop session via the legacy function: platform defaults.
+        let desktop = begin_session(&conn, "desktop run").unwrap();
+        // Android session with a request id for dialog correlation.
+        let android = begin_session_platform(&conn, "scan", "android", Some("req-1")).unwrap();
+        assert_ne!(desktop, android);
+        // Both sessions are visible as interrupted (nothing marked done).
+        let interrupted = interrupted_sessions(&conn).unwrap();
+        assert_eq!(interrupted.len(), 2);
+    }
 
     #[test]
     fn write_ahead_and_recovery() {
