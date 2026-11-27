@@ -168,6 +168,13 @@ Ini memerlukan tindakan pemilik akun dan tidak dapat dikerjakan dari repo:
 Build AAB dihasilkan tanpa signing; menandatangani dan mengunggah adalah
 tindakan pemilik akun, bukan langkah otomatis.
 
+Artefak rilis lokal yang sudah diperiksa:
+
+- `app-universal-release-unsigned.apk`: 8,3 MB, `minSdk 33`, `targetSdk 36`,
+  arm64-v8a, tanpa izin terlarang dan **tanpa** `INTERNET`.
+- `libtidyr_lib.so` memiliki `p_align = 0x4000` pada semua segmen `LOAD`,
+  memenuhi syarat halaman 16 KB untuk Play.
+
 ## Rencana kerja
 Lihat `plans/tidyr-android.md` (P0–P10). Dokumen ini diperbarui seiring
 keputusan baru; riwayat keputusan tidak dihapus.
