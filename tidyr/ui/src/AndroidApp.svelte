@@ -48,6 +48,7 @@
       try {
         access = await android.permissions();
         operations = await android.history();
+        safOps = await saf.operations();
         try {
           const saved = localStorage.getItem("tidyr-android-rules");
           if (saved) rules = { ...rules, ...JSON.parse(saved) };
@@ -63,7 +64,12 @@
     busy = true;
     error = "";
     try { await task(); }
-    catch (e) { if (!String(e).includes(SCAN_CANCELLED)) error = String(e); }
+    catch (e) {
+      const message = String(e);
+      if (!message.includes(SCAN_CANCELLED)) {
+        error = message.includes("large-batch-confirmation-required") ? id.plan.confirmBody : message;
+      }
+    }
     finally { busy = false; }
   }
 
@@ -73,6 +79,7 @@
     await work(async () => {
       try { localStorage.setItem("tidyr-android-rules", JSON.stringify(rules)); } catch { /* Keep the current settings in memory. */ }
       const result = await android.scan(rules, scope);
+      safPlan = null;
       plan = result.plan;
       access = result.access;
       category = categories.find((c) => plan?.actions.some((a) => a.category === c.key))?.key ?? "duplikat";
@@ -82,14 +89,19 @@
     if (view === "scan") view = "home";
   }
   async function refresh() {
-    await work(async () => { operations = await android.history(); access = await android.permissions(); view = "history"; });
+    await work(async () => {
+      operations = await android.history();
+      safOps = await saf.operations();
+      access = await android.permissions();
+      view = "history";
+    });
   }
   async function apply() {
     if (!plan) return;
     const { id: planId, revision } = plan;
     view = "applying";
     await work(async () => {
-      await android.apply(planId, revision);
+      await android.apply(planId, revision, true);
       plan = null;
       operations = await android.history();
       view = "history";
@@ -110,9 +122,9 @@
     if (!safTree) return;
     view = "scan";
     await work(async () => {
-      safPlan = await saf.scan(safTree, safParents, false);
+      safPlan = await saf.scan(safTree, safParents, safMode);
+      plan = null;
       safOps = await saf.operations();
-      safMode = true;
       view = "plan";
     });
     if (view === "scan") view = "home";
@@ -128,7 +140,8 @@
     const { id: planId, revision } = safPlan;
     view = "applying";
     await work(async () => {
-      safOps = await saf.apply(planId, revision);
+      await saf.apply(planId, revision, true);
+      safOps = await saf.operations();
       safPlan = null;
       safMode = false;
       view = "history";
@@ -156,7 +169,7 @@
   </header>
   <nav aria-label={id.appName}>
     <button class:active={view === "home"} disabled={busy} on:click={() => { view = "home"; error = ""; }}>{id.nav.home}</button>
-    <button class:active={view === "plan" || view === "confirm"} disabled={busy || !plan} on:click={() => view = "plan"}>{t.plan}</button>
+    <button class:active={view === "plan" || view === "confirm"} disabled={busy || (!plan && !safPlan)} on:click={() => view = "plan"}>{t.plan}</button>
     <button class:active={view === "history"} disabled={busy} on:click={refresh}>{t.history}</button>
   </nav>
   <main aria-busy={busy}>
@@ -209,7 +222,7 @@
         {#if progress.total > 0 && view === "scan"}<progress max={progress.total} value={progress.done}></progress>{/if}
         <button on:click={() => android.cancel().catch((e) => error = String(e))}>{t.cancel}</button>
       </section>
-    {:else if safPlan}
+    {:else if view === "plan" && safPlan}
       <section><h1>{t.safPlanTitle}</h1>
         <p>{safPlan.documents.length} {t.found} · {safSelected} {t.selected}</p>
         <p class="muted">{t.safJournaled}</p>
@@ -227,8 +240,17 @@
       {#if safPlan.actions.length > limit}<button on:click={() => limit += 40}>{t.more}</button>{/if}
       <div class="buttons sticky">
         <button disabled={busy} on:click={() => { safPlan = null; safMode = false; view = "home"; }}>{t.back}</button>
-        <button class="primary" disabled={busy || safSelected === 0} on:click={safApply}>{t.confirm} {safSelected}</button>
+        <button class="primary" disabled={busy || safSelected === 0} on:click={() => view = "confirm"}>{t.confirm} {safSelected}</button>
       </div>
+    {:else if view === "confirm" && safPlan}
+      <section><h1>{t.confirm}</h1>
+        <p>{safSelected} {t.selected}</p>
+        <p>{t.safJournaled}</p><p>{id.plan.confirmBody}</p>
+        <div class="buttons">
+          <button disabled={busy} on:click={() => view = "plan"}>{t.back}</button>
+          <button class="primary" disabled={busy} on:click={safApply}>{id.plan.confirmYes}</button>
+        </div>
+      </section>
     {:else if view === "plan" && plan}
       <section><h1>{t.plan}</h1><p>{plan.items.length} {t.found} · {selected.length} {t.selected} · {formatBytes(selectedBytes)}</p><p class="muted">{t.retention}</p><p class="muted">{t.photoProof}</p></section>
       <div class="category-tabs" role="group" aria-label={t.plan}>

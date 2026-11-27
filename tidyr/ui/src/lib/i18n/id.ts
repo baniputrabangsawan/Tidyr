@@ -76,6 +76,10 @@ export const id = {
     operationStates: {
       prepared: "Tercatat sebelum eksekusi",
       pending: "Perlu pemeriksaan ulang",
+      moving: "Menunggu pemeriksaan pemindahan",
+      moved: "Terpindah dan terverifikasi",
+      purge_pending: "Menunggu pemeriksaan purge",
+      purged: "Dihapus setelah retensi",
       done: "Di Trash",
       partial: "Sebagian tidak diterapkan / tidak tersedia",
       restored: "Dipulihkan",

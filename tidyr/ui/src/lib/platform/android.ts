@@ -1,13 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { SourceId } from "../api";
 
 export interface Access { images: boolean; videos: boolean; partial: boolean }
-export interface SourceId {
-  kind: "media_store";
-  uri: string;
-  media_id: number;
-}
 export interface MediaItem {
-  source: SourceId;
+  source: Extract<SourceId, { kind: "media_store" }>;
   display_name: string;
   relative_path: string;
   size: number;
@@ -59,14 +55,14 @@ export const android = {
   select: (id: string, enabled: boolean) => invoke<MediaPlan>("mobile_select", { id, enabled }),
   selectAll: (category: string, enabled: boolean) => invoke<MediaPlan>("mobile_select_all", { category, enabled }),
   keeper: (groupId: string, index: number) => invoke<MediaPlan>("mobile_keeper", { groupId, index }),
-  apply: (planId: string, revision: number) => invoke<Operation>("mobile_apply", { planId, revision }),
+  apply: (planId: string, revision: number, confirmedLargeBatch = false) => invoke<Operation>("mobile_apply", { planId, revision, confirmedLargeBatch }),
   history: () => invoke<Operation[]>("mobile_history"),
   undo: (operationId: string) => invoke<Operation>("mobile_undo", { operationId }),
   pickDocuments: (tree: boolean) => invoke<{ uris: string[]; tree: boolean }>("mobile_pick_documents", { tree }),
 };
 
 export interface SafDocument {
-  source: SourceId;
+  source: Extract<SourceId, { kind: "saf" }>;
   parent_uri: string;
   display_name: string;
   mime_type: string;
@@ -104,6 +100,7 @@ export interface SafOperation {
     | "moved"
     | "restore_pending"
     | "restored"
+    | "not_applied"
     | "unknown"
     | "purge_pending"
     | "purged";
@@ -116,8 +113,8 @@ export const saf = {
     invoke<SafPlan>("saf_scan", { treeUri, parents, organize }),
   setSelection: (planId: string, revision: number, actionIndex: number, selected: boolean) =>
     invoke<SafPlan>("saf_set_selection", { planId, revision, actionIndex, selected }),
-  apply: (planId: string, revision: number) =>
-    invoke<SafOperation[]>("saf_apply", { planId, revision }),
+  apply: (planId: string, revision: number, confirmedLargeBatch = false) =>
+    invoke<SafOperation[]>("saf_apply", { planId, revision, confirmedLargeBatch }),
   undo: (operationId: number) => invoke<SafOperation>("saf_undo", { operationId }),
   purge: (operationId: number, retentionDays: number) =>
     invoke<SafOperation>("saf_purge", { operationId, retentionDays }),

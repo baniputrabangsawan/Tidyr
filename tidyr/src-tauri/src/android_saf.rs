@@ -54,14 +54,22 @@ struct Inspected {
 const MAX_PAGE: usize = 200;
 const QUARANTINE_DIR: &str = ".Tidyr-quarantine";
 
-fn hash_document(app: &AppHandle, source: &SourceId) -> Result<String, String> {
+fn hash_document(
+    app: &AppHandle,
+    source: &SourceId,
+    cancel: &CancelFlag,
+) -> Result<String, String> {
     let reader = NativeReader(app.clone());
-    dedupe::full_hash_with_cancellable(&reader, source, &CancelFlag::new())
-        .map_err(|e| format!("Dokumen tidak dapat dibaca: {e}"))
+    dedupe::full_hash_with_cancellable(&reader, source, cancel).map_err(|e| e.to_string())
 }
 
 /// Inspect one document and hash its current bytes.
-fn inspect_document(app: &AppHandle, tree_uri: &str, uri: &str) -> Result<Document, String> {
+fn inspect_document(
+    app: &AppHandle,
+    tree_uri: &str,
+    uri: &str,
+    cancel: &CancelFlag,
+) -> Result<Document, String> {
     let info: Inspected = call(app, "inspectDocument", json!({"uri": uri}))?;
     if !info.exists || info.uri != uri {
         return Err("Dokumen tidak ditemukan atau identitasnya berubah.".into());
@@ -73,7 +81,7 @@ fn inspect_document(app: &AppHandle, tree_uri: &str, uri: &str) -> Result<Docume
         uri: info.uri,
         tree_uri: tree_uri.to_string(),
     };
-    let hash = hash_document(app, &source)?;
+    let hash = hash_document(app, &source, cancel)?;
     Ok(Document {
         source,
         parent_uri,
@@ -162,23 +170,32 @@ fn ensure_destinations(
     conn: &rusqlite::Connection,
     app: &AppHandle,
     plan: &SafPlan,
-) -> Result<(String, HashMap<String, String>), String> {
+) -> Result<(Option<String>, HashMap<String, String>), String> {
     let first = plan
         .documents
         .first()
         .ok_or("Rencana SAF tidak memiliki dokumen.")?;
     let root = saf::tree_root_document_uri(&first.source).map_err(|e| e.to_string())?;
-    if saf::tree_root_document_uri(&first.source).map_err(|e| e.to_string())? != root {
-        return Err("Dokumen rencana berasal dari izin folder berbeda.".into());
+    for document in &plan.documents {
+        if saf::tree_root_document_uri(&document.source).map_err(|e| e.to_string())? != root {
+            return Err("Dokumen rencana berasal dari izin folder berbeda.".into());
+        }
     }
     let needs_quarantine = plan
         .actions
         .iter()
         .any(|a| a.selected && a.kind == ActionKind::Quarantine);
     let mut categories: HashMap<String, String> = HashMap::new();
+    let mut quarantine = None;
     if needs_quarantine {
         let quarantine_root = ensure_folder(conn, app, &plan.id, &root, QUARANTINE_DIR)?;
-        ensure_folder(conn, app, &plan.id, &quarantine_root, &plan.id)?;
+        quarantine = Some(ensure_folder(
+            conn,
+            app,
+            &plan.id,
+            &quarantine_root,
+            &plan.id,
+        )?);
     }
     for action in plan.actions.iter().filter(|a| a.selected) {
         if action.kind != ActionKind::Organize {
@@ -193,13 +210,13 @@ fn ensure_destinations(
             categories.insert(name.to_string(), uri);
         }
     }
-    Ok((root, categories))
+    Ok((quarantine, categories))
 }
 
 fn target_parent(
     plan: &SafPlan,
     action_index: usize,
-    quarantine: &str,
+    quarantine: Option<&str>,
     categories: &HashMap<String, String>,
 ) -> Result<String, String> {
     let action = plan
@@ -207,7 +224,9 @@ fn target_parent(
         .get(action_index)
         .ok_or("Indeks aksi SAF tidak valid.")?;
     match action.kind {
-        ActionKind::Quarantine => Ok(quarantine.to_string()),
+        ActionKind::Quarantine => quarantine
+            .map(str::to_owned)
+            .ok_or_else(|| "saf-quarantine-destination-missing".to_string()),
         ActionKind::Organize => action
             .destination_by_type
             .as_deref()
@@ -249,7 +268,7 @@ pub async fn saf_scan(
                 if !seen.insert(child.uri.clone()) {
                     continue;
                 }
-                let hash = hash_document(app, &source)?;
+                let hash = hash_document(app, &source, cancel)?;
                 documents.push(Document {
                     source,
                     parent_uri: parent.clone(),
@@ -336,29 +355,35 @@ pub async fn saf_apply(
     app: AppHandle,
     plan_id: String,
     revision: u64,
+    confirmed_large_batch: bool,
 ) -> Result<Vec<MoveRecord>, String> {
-    worker(app, move |app, _, _| {
+    worker(app, move |app, _, cancel| {
         let conn = database(app)?;
         saf::init_schema(&conn).map_err(|e| e.to_string())?;
         let plan = saf::load_plan(&conn, &plan_id, revision).map_err(|e| e.to_string())?;
-        let (_root, categories) = ensure_destinations(&conn, app, &plan)?;
-        let quarantine_key = plan.id.clone();
-        let quarantine = {
-            let folders = saf::list_folders(&conn, &plan.id).map_err(|e| e.to_string())?;
-            folders
-                .iter()
-                .find(|f| f.name == quarantine_key && f.actual_uri.is_some())
-                .and_then(|f| f.actual_uri.clone())
-                .ok_or("Folder karantina sesi ini belum siap.")?
-        };
+        let selected = plan.actions.iter().filter(|action| action.selected);
+        let (quarantines, bytes) = selected.fold((0usize, 0u64), |(count, bytes), action| {
+            (count + usize::from(action.kind == ActionKind::Quarantine),
+             bytes.saturating_add(plan.documents[action.document_index].size))
+        });
+        if tidyr_core::plan::batch_needs_confirmation(quarantines, bytes) && !confirmed_large_batch {
+            return Err("large-batch-confirmation-required".into());
+        }
+        if cancel.is_cancelled() {
+            return Err(crate::SCAN_CANCELLED.into());
+        }
+        let (quarantine, categories) = ensure_destinations(&conn, app, &plan)?;
         let mut done = Vec::new();
         for (index, action) in plan.actions.iter().enumerate() {
+            if cancel.is_cancelled() {
+                break;
+            }
             if !action.selected {
                 continue;
             }
-            let target = target_parent(&plan, index, &quarantine, &categories)?;
+            let target = target_parent(&plan, index, quarantine.as_deref(), &categories)?;
             let planned = &plan.documents[action.document_index];
-            let current = inspect_document(app, tree_uri_of(planned)?, uri_of(planned)?)?;
+            let current = inspect_document(app, tree_uri_of(planned)?, uri_of(planned)?, cancel)?;
             let record = saf::prepare_move(
                 &conn,
                 &plan,
@@ -375,7 +400,22 @@ pub async fn saf_apply(
                     current.display_name
                 ));
             }
-            saf::mark_moving(&conn, record.id, &current, true).map_err(|e| e.to_string())?;
+            let live_keeper = if action.kind == ActionKind::Quarantine {
+                saf::keeper_candidates(&plan, action.document_index).find_map(|expected| {
+                    let current = inspect_document(
+                        app, tree_uri_of(expected).ok()?, uri_of(expected).ok()?, cancel,
+                    ).ok()?;
+                    saf::verify_snapshot(expected, &current).ok()?;
+                    Some(current)
+                })
+            } else {
+                None
+            };
+            saf::mark_moving(&conn, record.id, &current, true, live_keeper.as_ref())
+                .map_err(|e| e.to_string())?;
+            if cancel.is_cancelled() {
+                break;
+            }
             let moved: Result<serde_json::Value, String> = call(
                 app,
                 "moveDocument",
@@ -400,7 +440,7 @@ pub async fn saf_apply(
                 .get("uri")
                 .and_then(|v| v.as_str())
                 .ok_or("Penyedia tidak mengembalikan identitas hasil pemindahan.")?;
-            let actual = inspect_document(app, tree_uri_of(planned)?, actual_uri)?;
+            let actual = inspect_document(app, tree_uri_of(planned)?, actual_uri, &CancelFlag::new())?;
             saf::mark_moved(&conn, record.id, &actual, tidyr_core::quarantine::now_secs())
                 .map_err(|e| e.to_string())?;
             done.push(saf::load_operation(&conn, record.id).map_err(|e| e.to_string())?);
@@ -439,7 +479,7 @@ impl SourceUri for Document {
 
 #[tauri::command]
 pub async fn saf_undo(app: AppHandle, operation_id: i64) -> Result<MoveRecord, String> {
-    worker(app, move |app, _, _| {
+    worker(app, move |app, _, cancel| {
         let conn = database(app)?;
         saf::init_schema(&conn).map_err(|e| e.to_string())?;
         let record = saf::load_operation(&conn, operation_id).map_err(|e| e.to_string())?;
@@ -451,7 +491,7 @@ pub async fn saf_undo(app: AppHandle, operation_id: i64) -> Result<MoveRecord, S
             .as_ref()
             .ok_or("Identitas hasil pemindahan tidak tercatat.")?;
         let tree = tree_uri_of(&record.original)?;
-        let current = inspect_document(app, tree, uri_of(actual)?)?;
+        let current = inspect_document(app, tree, uri_of(actual)?, cancel)?;
         let vacant = child_named(
             app,
             &record.original.parent_uri,
@@ -462,6 +502,9 @@ pub async fn saf_undo(app: AppHandle, operation_id: i64) -> Result<MoveRecord, S
             return Err("Nama asli sudah dipakai; pemulihan tidak menimpa berkas.".into());
         }
         saf::prepare_restore(&conn, operation_id, &current, true).map_err(|e| e.to_string())?;
+        if cancel.is_cancelled() {
+            return Err(crate::SCAN_CANCELLED.into());
+        }
         let moved: Result<serde_json::Value, String> = call(
             app,
             "moveDocument",
@@ -484,7 +527,7 @@ pub async fn saf_undo(app: AppHandle, operation_id: i64) -> Result<MoveRecord, S
             .get("uri")
             .and_then(|v| v.as_str())
             .ok_or("Penyedia tidak mengembalikan identitas hasil pemulihan.")?;
-        let restored = inspect_document(app, tree, restored_uri)?;
+        let restored = inspect_document(app, tree, restored_uri, &CancelFlag::new())?;
         saf::mark_restored(&conn, operation_id, &restored).map_err(|e| e.to_string())?;
         saf::load_operation(&conn, operation_id).map_err(|e| e.to_string())
     })
@@ -497,7 +540,7 @@ pub async fn saf_purge(
     operation_id: i64,
     retention_days: u32,
 ) -> Result<MoveRecord, String> {
-    worker(app, move |app, _, _| {
+    worker(app, move |app, _, cancel| {
         let conn = database(app)?;
         saf::init_schema(&conn).map_err(|e| e.to_string())?;
         let now = tidyr_core::quarantine::now_secs();
@@ -507,9 +550,17 @@ pub async fn saf_purge(
             .actual_destination
             .as_ref()
             .ok_or("Identitas karantina tidak tercatat.")?;
-        let current = inspect_document(app, tree_uri_of(&candidate.original)?, uri_of(actual)?)?;
+        let current = inspect_document(
+            app,
+            tree_uri_of(&candidate.original)?,
+            uri_of(actual)?,
+            cancel,
+        )?;
         saf::prepare_purge(&conn, operation_id, &current, now, retention_days)
             .map_err(|e| e.to_string())?;
+        if cancel.is_cancelled() {
+            return Err(crate::SCAN_CANCELLED.into());
+        }
         let result: Result<serde_json::Value, String> =
             call(app, "deleteDocument", json!({"uri": uri_of(actual)?}));
         if let Err(error) = result {
@@ -525,23 +576,74 @@ pub async fn saf_purge(
 
 #[tauri::command]
 pub async fn saf_operations(app: AppHandle) -> Result<Vec<MoveRecord>, String> {
-    worker(app, |app, _, _| {
+    worker(app, |app, _, cancel| {
         let conn = database(app)?;
         saf::init_schema(&conn).map_err(|e| e.to_string())?;
-        let mut statement = conn
-            .prepare("SELECT payload FROM saf_operations ORDER BY id DESC")
-            .map_err(|e| e.to_string())?;
-        let rows = statement
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(|e| e.to_string())?;
-        let mut records = Vec::new();
-        for row in rows {
-            records.push(
-                serde_json::from_str::<MoveRecord>(&row.map_err(|e| e.to_string())?)
-                    .map_err(|e| e.to_string())?,
-            );
+        let records = saf::list_all_operations(&conn).map_err(|e| e.to_string())?;
+        for record in &records {
+            if matches!(
+                record.state,
+                OperationState::Moved
+                    | OperationState::Restored
+                    | OperationState::NotApplied
+                    | OperationState::Purged
+            ) {
+                continue;
+            }
+            if cancel.is_cancelled() {
+                return Err(crate::SCAN_CANCELLED.into());
+            }
+            let observation = (|| {
+                let tree = tree_uri_of(&record.original)?;
+                let original = observe_named_document(
+                    app,
+                    tree,
+                    &record.original.parent_uri,
+                    &record.original.display_name,
+                    cancel,
+                )?;
+                let destination = observe_named_document(
+                    app,
+                    tree,
+                    &record.target_parent_uri,
+                    &record.original.display_name,
+                    cancel,
+                )?;
+                Ok::<_, String>((original, destination))
+            })();
+            match observation {
+                Ok((original, destination)) => {
+                    saf::reconcile_operation(
+                        &conn,
+                        record.id,
+                        original.as_ref(),
+                        destination.as_ref(),
+                        tidyr_core::quarantine::now_secs(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                Err(_) => {
+                    // Inaccessible is unknown, never proof that a document disappeared.
+                    saf::mark_unknown(&conn, record.id).map_err(|e| e.to_string())?;
+                }
+            }
         }
+        let mut records = saf::list_all_operations(&conn).map_err(|e| e.to_string())?;
+        records.reverse();
         Ok(records)
     })
     .await
+}
+
+fn observe_named_document(
+    app: &AppHandle,
+    tree: &str,
+    parent: &str,
+    name: &str,
+    cancel: &CancelFlag,
+) -> Result<Option<Document>, String> {
+    match child_named(app, parent, name)? {
+        Some(info) => inspect_document(app, tree, &info.uri, cancel).map(Some),
+        None => Ok(None),
+    }
 }

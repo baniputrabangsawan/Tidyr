@@ -1,9 +1,9 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { api, formatBytes } from "../api";
-  import type { Category, FileEntry, PlanDupGroup, PreviewTree } from "../api";
+  import type { Category, PlanDupGroup, PreviewTree } from "../api";
   import { id } from "../i18n/id";
-  import { screen, plan } from "../store";
+  import { screen, plan, largeBatchApproved } from "../store";
 
   let tab: Category | "semua" = "semua";
   let confirming = false;
@@ -149,11 +149,11 @@
    * keeper must still be visible (it carries the badge the whole screen is
    * about), so the keeper is forced into the window and the rest is truncated.
    */
-  function visibleFilesOf(g: PlanDupGroup): FileEntry[] {
-    if (g.files.length <= MAX_ROWS_PER_GROUP) return g.files;
-    const head = g.files.slice(0, MAX_ROWS_PER_GROUP - 1);
-    if (g.keeper < MAX_ROWS_PER_GROUP - 1) return head;
-    return [...head, g.files[g.keeper]];
+  function visibleFilesOf(g: PlanDupGroup): number[] {
+    const count = Math.min(g.files.length, MAX_ROWS_PER_GROUP);
+    const indices = Array.from({ length: count }, (_, index) => index);
+    if (g.keeper >= count && count > 0) indices[count - 1] = g.keeper;
+    return indices;
   }
 
   function isGroupEnabled(groupId: string): boolean {
@@ -224,6 +224,7 @@
         confirming = true;
         return;
       }
+      largeBatchApproved.set(needs && confirming);
       confirming = false;
       screen.set("applying");
     } catch (e) {
@@ -314,7 +315,8 @@
             </div>
 
             <div class="dup-files">
-              {#each visibleFilesOf(g) as f, i (f.path)}
+              {#each visibleFilesOf(g) as i (g.files[i].path)}
+                {@const f = g.files[i]}
                 <div class="dup-file" class:kept={i === g.keeper} class:candidate={i !== g.keeper}>
                   <span class="fpath">{f.path}</span>
                   <span class="fsize">{formatBytes(f.size)}</span>

@@ -65,6 +65,7 @@ pub enum OperationState {
     Moved,
     RestorePending,
     Restored,
+    NotApplied,
     Unknown,
     PurgePending,
     Purged,
@@ -82,6 +83,9 @@ pub struct MoveRecord {
     pub actual_destination: Option<Document>,
     pub restored_document: Option<Document>,
     pub state: OperationState,
+    /// Preserve the interrupted direction; legacy unknown records remain uncertain.
+    #[serde(default)]
+    pub uncertain_from: Option<OperationState>,
     pub prepared_at: i64,
     pub moved_at: Option<i64>,
     pub purged_at: Option<i64>,
@@ -385,16 +389,9 @@ pub fn save_plan(conn: &Connection, plan: &SafPlan) -> Result<()> {
                 if action.destination_by_type.is_some() {
                     return Err(reject("Invalid quarantine destination"));
                 }
-                let keeper_exists = plan.documents.iter().enumerate().any(|(index, keeper)| {
-                    index != action.document_index
-                        && keeper.size == document.size
-                        && keeper.hash == document.hash
-                        && !plan.actions.iter().any(|candidate| {
-                            candidate.document_index == index
-                                && candidate.selected
-                                && candidate.kind == ActionKind::Quarantine
-                        })
-                });
+                let keeper_exists = keeper_candidates(plan, action.document_index)
+                    .next()
+                    .is_some();
                 if !keeper_exists {
                     return Err(Error::EmptyKeeper);
                 }
@@ -411,6 +408,26 @@ pub fn save_plan(conn: &Connection, plan: &SafPlan) -> Result<()> {
         return Err(reject("A saved SAF plan revision is immutable"));
     }
     Ok(())
+}
+
+/// Reviewed copies that are not selected for quarantine in any category.
+pub fn keeper_candidates(plan: &SafPlan, document_index: usize) -> impl Iterator<Item = &Document> {
+    let original = plan.documents.get(document_index);
+    plan.documents
+        .iter()
+        .enumerate()
+        .filter(move |(index, keeper)| {
+            *index != document_index
+                && original.is_some_and(|document| {
+                    keeper.size == document.size && keeper.hash == document.hash
+                })
+                && !plan.actions.iter().any(|action| {
+                    action.document_index == *index
+                        && action.selected
+                        && action.kind == ActionKind::Quarantine
+                })
+        })
+        .map(|(_, document)| document)
 }
 
 pub fn load_plan(conn: &Connection, id: &str, revision: u64) -> Result<SafPlan> {
@@ -559,7 +576,10 @@ pub fn prepare_move(
     // any old operation remains unresolved. Restored operations are safe to scan anew.
     for record in list_all_operations(conn)? {
         if source_identity(&record.original.source)?.1 == source_identity(&original.source)?.1
-            && record.state != OperationState::Restored
+            && !matches!(
+                record.state,
+                OperationState::Restored | OperationState::NotApplied
+            )
         {
             return Err(reject("Document already has a journaled operation"));
         }
@@ -575,6 +595,7 @@ pub fn prepare_move(
         actual_destination: None,
         restored_document: None,
         state: OperationState::Prepared,
+        uncertain_from: None,
         prepared_at: now,
         moved_at: None,
         purged_at: None,
@@ -600,7 +621,7 @@ pub fn load_operation(conn: &Connection, id: i64) -> Result<MoveRecord> {
     Ok(serde_json::from_str(&payload)?)
 }
 
-fn list_all_operations(conn: &Connection) -> Result<Vec<MoveRecord>> {
+pub fn list_all_operations(conn: &Connection) -> Result<Vec<MoveRecord>> {
     let mut statement = conn.prepare("SELECT payload FROM saf_operations ORDER BY id")?;
     let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
     let mut records = Vec::new();
@@ -628,6 +649,7 @@ fn state_name(state: OperationState) -> &'static str {
         OperationState::Moved => "moved",
         OperationState::RestorePending => "restore_pending",
         OperationState::Restored => "restored",
+        OperationState::NotApplied => "not_applied",
         OperationState::Unknown => "unknown",
         OperationState::PurgePending => "purge_pending",
         OperationState::Purged => "purged",
@@ -657,6 +679,7 @@ pub fn mark_moving(
     id: i64,
     current: &Document,
     destination_vacant: bool,
+    live_keeper: Option<&Document>,
 ) -> Result<()> {
     let mut record = load_operation(conn, id)?;
     if record.state != OperationState::Prepared {
@@ -665,6 +688,19 @@ pub fn mark_moving(
     verify_snapshot(&record.original, current)?;
     if !destination_vacant {
         return Err(reject("Destination exists; refusing to overwrite"));
+    }
+    if record.kind == ActionKind::Quarantine {
+        let plan = load_plan(conn, &record.plan_id, record.revision)?;
+        let action = plan
+            .actions
+            .get(record.action_index)
+            .ok_or(Error::EmptyKeeper)?;
+        let keeper = live_keeper.ok_or(Error::EmptyKeeper)?;
+        if !keeper_candidates(&plan, action.document_index)
+            .any(|expected| verify_snapshot(expected, keeper).is_ok())
+        {
+            return Err(Error::EmptyKeeper);
+        }
     }
     record.state = OperationState::Moving;
     transition(conn, &record, OperationState::Prepared)
@@ -742,13 +778,109 @@ pub fn mark_unknown(conn: &Connection, id: i64) -> Result<()> {
     let mut record = load_operation(conn, id)?;
     if matches!(
         record.state,
-        OperationState::Restored | OperationState::Purged
+        OperationState::Restored | OperationState::NotApplied | OperationState::Purged
     ) {
         return Err(reject("A completed operation cannot become unknown"));
     }
     let previous = record.state;
+    if previous != OperationState::Unknown {
+        record.uncertain_from = Some(previous);
+    }
     record.state = OperationState::Unknown;
     transition(conn, &record, previous)
+}
+
+/// Reconcile an interrupted mutation using authoritative provider observations.
+///
+/// `None` means a successful listing proved the location vacant, never an access
+/// failure. This function authorizes no I/O and never replays a native mutation.
+pub fn reconcile_operation(
+    conn: &Connection,
+    id: i64,
+    original: Option<&Document>,
+    destination: Option<&Document>,
+    now: i64,
+) -> Result<MoveRecord> {
+    let mut record = load_operation(conn, id)?;
+    let previous = record.state;
+    if matches!(
+        previous,
+        OperationState::Moved
+            | OperationState::Restored
+            | OperationState::NotApplied
+            | OperationState::Purged
+    ) {
+        return Ok(record);
+    }
+    if now < record.prepared_at {
+        return Err(reject("saf-recovery-clock-invalid"));
+    }
+    let direction = record.uncertain_from.unwrap_or(previous);
+    let original_matches = original.is_some_and(|actual| {
+        verify_move_result(&record.original, actual, &record.original.parent_uri).is_ok()
+    });
+    let destination_matches = destination.is_some_and(|actual| {
+        if let Some(expected) = &record.actual_destination {
+            verify_snapshot(expected, actual).is_ok()
+        } else {
+            verify_move_result(&record.original, actual, &record.target_parent_uri).is_ok()
+        }
+    });
+    record.state = OperationState::Unknown;
+    match direction {
+        OperationState::Prepared => {
+            // Native move authority was never committed.
+            if original.is_some_and(|actual| verify_snapshot(&record.original, actual).is_ok()) {
+                record.state = OperationState::NotApplied;
+            }
+        }
+        OperationState::Moving | OperationState::Unknown => {
+            if original.is_none() && destination_matches {
+                record.actual_destination = destination.cloned();
+                // Recovery time is conservative: it cannot shorten quarantine retention.
+                record.moved_at = Some(record.moved_at.unwrap_or(now));
+                record.state = OperationState::Moved;
+            } else if original_matches && destination.is_none() {
+                if record.actual_destination.is_some() {
+                    record.restored_document = original.cloned();
+                    record.state = OperationState::Restored;
+                } else if original
+                    .is_some_and(|actual| verify_snapshot(&record.original, actual).is_ok())
+                {
+                    record.state = OperationState::NotApplied;
+                }
+            }
+        }
+        OperationState::RestorePending => {
+            if original_matches && destination.is_none() {
+                record.restored_document = original.cloned();
+                record.state = OperationState::Restored;
+            } else if original.is_none() && destination_matches {
+                record.state = OperationState::Moved;
+            }
+        }
+        OperationState::PurgePending => {
+            if record.kind == ActionKind::Quarantine && record.actual_destination.is_some() {
+                if destination.is_none() {
+                    record.state = OperationState::Purged;
+                    record.purged_at = Some(now);
+                } else if destination_matches {
+                    record.state = OperationState::Moved;
+                }
+            }
+        }
+        OperationState::Moved
+        | OperationState::Restored
+        | OperationState::NotApplied
+        | OperationState::Purged => {}
+    }
+    record.uncertain_from = if record.state == OperationState::Unknown {
+        Some(direction)
+    } else {
+        None
+    };
+    transition(conn, &record, previous)?;
+    Ok(record)
 }
 
 pub fn purge_candidate(
@@ -852,7 +984,14 @@ mod tests {
     }
     fn move_item(conn: &Connection, plan: &SafPlan, target: &str) -> (i64, Document) {
         let record = prepare_move(conn, plan, 0, target, 1000).unwrap();
-        mark_moving(conn, record.id, &record.original, true).unwrap();
+        mark_moving(
+            conn,
+            record.id,
+            &record.original,
+            true,
+            Some(&plan.documents[0]),
+        )
+        .unwrap();
         let mut actual = record.original.clone();
         actual.source = SourceId::Saf {
             uri: uri(".Tidyr-quarantine%2Fsession-1%2Fduplicate"),
@@ -906,10 +1045,17 @@ mod tests {
     fn stale_snapshot_and_occupied_target_block_native_move_authority() {
         let (conn, plan, target) = setup();
         let record = prepare_move(&conn, &plan, 0, &target, 1000).unwrap();
-        assert!(mark_moving(&conn, record.id, &record.original, false).is_err());
+        assert!(mark_moving(
+            &conn,
+            record.id,
+            &record.original,
+            false,
+            Some(&plan.documents[0])
+        )
+        .is_err());
         let mut changed = record.original.clone();
         changed.mtime += 1;
-        assert!(mark_moving(&conn, record.id, &changed, true).is_err());
+        assert!(mark_moving(&conn, record.id, &changed, true, Some(&plan.documents[0])).is_err());
         assert_eq!(
             load_operation(&conn, record.id).unwrap().state,
             OperationState::Prepared
@@ -919,14 +1065,28 @@ mod tests {
     fn move_result_must_verify_bytes_and_actual_destination() {
         let (conn, plan, target) = setup();
         let record = prepare_move(&conn, &plan, 0, &target, 1000).unwrap();
-        mark_moving(&conn, record.id, &record.original, true).unwrap();
+        mark_moving(
+            &conn,
+            record.id,
+            &record.original,
+            true,
+            Some(&plan.documents[0]),
+        )
+        .unwrap();
         assert!(mark_moved(&conn, record.id, &record.original, 1001).is_err());
         let mut wrong = record.original.clone();
         wrong.parent_uri = target;
         wrong.hash = blake3::hash(b"xyz").to_hex().to_string();
         assert!(mark_moved(&conn, record.id, &wrong, 1001).is_err());
         mark_unknown(&conn, record.id).unwrap();
-        assert!(mark_moving(&conn, record.id, &record.original, true).is_err());
+        assert!(mark_moving(
+            &conn,
+            record.id,
+            &record.original,
+            true,
+            Some(&plan.documents[0])
+        )
+        .is_err());
     }
     #[test]
     fn restore_never_overwrites_and_preserves_returned_identity() {
@@ -967,5 +1127,127 @@ mod tests {
         let target =
             uri(".Tidyr-quarantine%2Fsession-1").replace("primary%3ATest", "primary%3AOther");
         assert!(prepare_move(&conn, &plan, 0, &target, 1000).is_err());
+    }
+
+    #[test]
+    fn interrupted_move_is_recovered_without_replaying_or_shortening_retention() {
+        let (conn, plan, target) = setup();
+        let record = prepare_move(&conn, &plan, 0, &target, 1000).unwrap();
+        mark_moving(
+            &conn,
+            record.id,
+            &record.original,
+            true,
+            Some(&plan.documents[0]),
+        )
+        .unwrap();
+        let mut actual = record.original.clone();
+        actual.source = SourceId::Saf {
+            uri: uri(".Tidyr-quarantine%2Fsession-1%2Fduplicate"),
+            tree_uri: format!("{AUTHORITY}/tree/primary%3ATest"),
+        };
+        actual.parent_uri = target;
+        let recovered = reconcile_operation(&conn, record.id, None, Some(&actual), 2000).unwrap();
+        assert_eq!(recovered.state, OperationState::Moved);
+        assert_eq!(recovered.actual_destination, Some(actual));
+        assert!(purge_candidate(&conn, record.id, 2000 + 30 * 86_400 - 1, 30).is_err());
+    }
+
+    #[test]
+    fn ambiguous_or_changed_provider_observations_never_authorize_restore() {
+        let (conn, plan, target) = setup();
+        let record = prepare_move(&conn, &plan, 0, &target, 1000).unwrap();
+        mark_moving(
+            &conn,
+            record.id,
+            &record.original,
+            true,
+            Some(&plan.documents[0]),
+        )
+        .unwrap();
+        let mut other = record.original.clone();
+        other.parent_uri = target;
+        other.hash = blake3::hash(b"xyz").to_hex().to_string();
+        let recovered = reconcile_operation(&conn, record.id, None, Some(&other), 2000).unwrap();
+        assert_eq!(recovered.state, OperationState::Unknown);
+        assert!(prepare_restore(&conn, record.id, &other, true).is_err());
+        let recovered =
+            reconcile_operation(&conn, record.id, Some(&record.original), Some(&other), 2001)
+                .unwrap();
+        assert_eq!(recovered.state, OperationState::Unknown);
+    }
+
+    #[test]
+    fn interrupted_restore_and_denied_move_recover_from_verified_locations() {
+        let (conn, plan, target) = setup();
+        let (id, actual) = move_item(&conn, &plan, &target);
+        prepare_restore(&conn, id, &actual, true).unwrap();
+        mark_unknown(&conn, id).unwrap();
+        let recovered =
+            reconcile_operation(&conn, id, Some(&plan.documents[1]), None, 2000).unwrap();
+        assert_eq!(recovered.state, OperationState::Restored);
+        assert_eq!(recovered.restored_document, Some(plan.documents[1].clone()));
+
+        let fresh = prepare_move(&conn, &plan, 0, &target, 2001);
+        // A plan action is immutable and cannot be reused for another operation.
+        assert!(fresh.is_err());
+        let (conn, plan, target) = setup();
+        let record = prepare_move(&conn, &plan, 0, &target, 1000).unwrap();
+        mark_moving(
+            &conn,
+            record.id,
+            &record.original,
+            true,
+            Some(&plan.documents[0]),
+        )
+        .unwrap();
+        let recovered =
+            reconcile_operation(&conn, record.id, Some(&record.original), None, 2000).unwrap();
+        assert_eq!(recovered.state, OperationState::NotApplied);
+    }
+
+    #[test]
+    fn interrupted_purge_requires_a_preexisting_validated_purge_intent() {
+        let (conn, plan, target) = setup();
+        let (id, actual) = move_item(&conn, &plan, &target);
+        let expiry = 1001 + 30 * 86_400;
+        prepare_purge(&conn, id, &actual, expiry, 30).unwrap();
+        let recovered = reconcile_operation(&conn, id, None, None, expiry + 1).unwrap();
+        assert_eq!(recovered.state, OperationState::Purged);
+
+        let (conn, plan, target) = setup();
+        let record = prepare_move(&conn, &plan, 0, &target, 1000).unwrap();
+        mark_moving(
+            &conn,
+            record.id,
+            &record.original,
+            true,
+            Some(&plan.documents[0]),
+        )
+        .unwrap();
+        let recovered = reconcile_operation(&conn, record.id, None, None, expiry + 1).unwrap();
+        assert_eq!(recovered.state, OperationState::Unknown);
+    }
+
+    #[test]
+    fn missing_or_changed_keeper_blocks_quarantine_before_mutation_authority() {
+        let (conn, plan, target) = setup();
+        let record = prepare_move(&conn, &plan, 0, &target, 1000).unwrap();
+        assert!(mark_moving(&conn, record.id, &record.original, true, None).is_err());
+        let mut changed = plan.documents[0].clone();
+        changed.hash = blake3::hash(b"xyz").to_hex().to_string();
+        assert!(mark_moving(&conn, record.id, &record.original, true, Some(&changed)).is_err());
+        assert_eq!(
+            load_operation(&conn, record.id).unwrap().state,
+            OperationState::Prepared
+        );
+        mark_moving(
+            &conn,
+            record.id,
+            &record.original,
+            true,
+            Some(&plan.documents[0]),
+        )
+        .unwrap();
     }
 }

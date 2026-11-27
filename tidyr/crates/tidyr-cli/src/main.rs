@@ -2,12 +2,11 @@
 //!
 //! Usage:
 //!   tidyr scan <folder> [--mode by-type|by-date] [--json]
-//!   tidyr apply <plan.json>
+//!   tidyr apply <plan.json> [--confirm-large-batch]
 //!   tidyr undo <session-id>
 //!   tidyr sessions
 //!   tidyr quarantine list | restore <id> | purge [--retention-days N]
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context};
@@ -39,7 +38,7 @@ fn app_data_dir() -> PathBuf {
 fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  tidyr scan <folder> [--mode by-type|by-date] [--json]");
-    eprintln!("  tidyr apply <plan.json>");
+    eprintln!("  tidyr apply <plan.json> [--confirm-large-batch]");
     eprintln!("  tidyr undo <session-id>");
     eprintln!("  tidyr sessions");
     eprintln!("  tidyr quarantine list | restore <id> | purge [--retention-days N]");
@@ -134,29 +133,24 @@ fn cmd_scan(args: &[String]) -> anyhow::Result<()> {
 
 fn cmd_apply(args: &[String]) -> anyhow::Result<()> {
     let plan_path = args.first().ok_or_else(|| anyhow!("missing plan.json"))?;
+    let mut confirmed_large_batch = false;
+    for arg in &args[1..] {
+        match arg.as_str() {
+            "--confirm-large-batch" => confirmed_large_batch = true,
+            other => return Err(anyhow!("unexpected argument: {other}")),
+        }
+    }
     let data = std::fs::read_to_string(plan_path)?;
     let plan: plan::Plan = serde_json::from_str(&data)?;
     let app_data = app_data_dir();
     safety::check_scan_root(&plan.root, &app_data).map_err(|e| anyhow!("folder ditolak: {e}"))?;
     let journal_conn = journal::open(&app_data.join("journal.db"))?;
     let q = quarantine::Quarantine::open(&app_data)?;
-    // Rebuild fingerprints from current scan? For the CLI we re-scan cheaply.
-    let scanned = scan_folder(
-        &plan.root,
-        &[],
-        &ScanProgress::default(),
-        &CancelFlag::new(),
-    );
-    let fps: HashMap<PathBuf, (u64, i64)> = scanned
-        .files
-        .iter()
-        .map(|f| (f.path.clone(), (f.size, f.mtime)))
-        .collect();
     let ctx = apply::ApplyContext {
         journal_conn: &journal_conn,
         quarantine: &q,
         app_data_dir: &app_data,
-        fingerprints: &fps,
+        large_batch_approved: confirmed_large_batch,
     };
     let res = apply::apply_plan(
         &plan,
@@ -235,6 +229,7 @@ fn cmd_quarantine(args: &[String]) -> anyhow::Result<()> {
                     .ok_or_else(|| anyhow!("missing value"))?
                     .parse()?;
             }
+            quarantine::validate_retention_days(days)?;
             let report = q.purge_expired(days, quarantine::now_secs())?;
             println!(
                 "{} file ({} B) dihapus permanen setelah retensi",

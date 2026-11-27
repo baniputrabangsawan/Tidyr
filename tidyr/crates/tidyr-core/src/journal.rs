@@ -2,7 +2,9 @@
 //! (write-ahead), then marked done. On startup an interrupted session can be
 //! rolled back or finished.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 
 use chrono::Local;
 use rusqlite::{params, Connection};
@@ -129,6 +131,8 @@ pub fn open(db_path: &Path) -> Result<Connection> {
         tx.pragma_update(None, "user_version", 2)?;
         tx.commit()?;
     }
+    // WAL NORMAL commits survive process death; sudden power loss is outside
+    // this recovery contract. Avoid a device flush for every action record.
     conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
     Ok(conn)
 }
@@ -179,12 +183,20 @@ pub fn record_before(
     Ok(conn.last_insert_rowid())
 }
 
+fn require_updated_row(changed: usize) -> Result<()> {
+    if changed != 1 {
+        return Err(Error::Journal(rusqlite::Error::QueryReturnedNoRows));
+    }
+    Ok(())
+}
+
 /// Mark an entry done AFTER successful execution.
 pub fn mark_done(conn: &Connection, entry_id: i64) -> Result<()> {
-    conn.execute(
+    let changed = conn.execute(
         "UPDATE entries SET done = 1 WHERE id = ?1",
         params![entry_id],
     )?;
+    require_updated_row(changed)?;
     Ok(())
 }
 
@@ -196,10 +208,11 @@ pub fn set_undo_data(
     entry_id: i64,
     undo_data: &serde_json::Value,
 ) -> Result<()> {
-    conn.execute(
+    let changed = conn.execute(
         "UPDATE entries SET undo_data = ?1 WHERE id = ?2",
         params![undo_data.to_string(), entry_id],
     )?;
+    require_updated_row(changed)?;
     Ok(())
 }
 
@@ -210,10 +223,11 @@ pub fn finish_session(
     files_moved: usize,
     files_quarantined: usize,
 ) -> Result<()> {
-    conn.execute(
-        "UPDATE sessions SET status = 'done', files_moved = ?1, files_quarantined = ?2 WHERE id = ?3",
+    let changed = conn.execute(
+        "UPDATE sessions SET status = CASE WHEN EXISTS (SELECT 1 FROM entries WHERE session_id = ?3 AND done = 0) THEN 'in_progress' ELSE 'done' END, files_moved = ?1, files_quarantined = ?2 WHERE id = ?3",
         params![files_moved as i64, files_quarantined as i64, session_id],
     )?;
+    require_updated_row(changed)?;
     Ok(())
 }
 
@@ -223,10 +237,11 @@ pub fn set_session_status(
     session_id: &str,
     status: SessionStatus,
 ) -> Result<()> {
-    conn.execute(
+    let changed = conn.execute(
         "UPDATE sessions SET status = ?1 WHERE id = ?2",
         params![status.as_str(), session_id],
     )?;
+    require_updated_row(changed)?;
     Ok(())
 }
 
@@ -271,23 +286,19 @@ pub fn session_entries(conn: &Connection, session_id: &str) -> Result<Vec<Journa
     let mut stmt = conn.prepare(
         "SELECT id, action, category, undo_data, done FROM entries WHERE session_id = ?1 ORDER BY id ASC",
     )?;
-    let rows = stmt.query_map(params![session_id], |row| {
+    let mut rows = stmt.query(params![session_id])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
         let action_json: String = row.get(1)?;
         let cat_json: String = row.get(2)?;
         let undo_json: String = row.get(3)?;
-        Ok(JournalEntry {
+        out.push(JournalEntry {
             id: row.get(0)?,
-            action: serde_json::from_str(&action_json).unwrap_or(Action::DeleteEmptyDir {
-                path: PathBuf::new(),
-            }),
-            category: serde_json::from_str(&cat_json).unwrap_or(Category::Rapikan),
-            undo_data: serde_json::from_str(&undo_json).unwrap_or(serde_json::json!({})),
+            action: serde_json::from_str(&action_json)?,
+            category: serde_json::from_str(&cat_json)?,
+            undo_data: serde_json::from_str(&undo_json)?,
             done: row.get::<_, i64>(4)? != 0,
-        })
-    })?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r.map_err(Error::Journal)?);
+        });
     }
     Ok(out)
 }
@@ -478,5 +489,20 @@ mod tests {
         finish_session(&conn, &sid, 0, 0).unwrap();
         let all = list_sessions(&conn).unwrap();
         assert_eq!(all[0].status, SessionStatus::Done);
+    }
+}
+
+#[cfg(test)]
+mod safety_regressions {
+    use super::*;
+
+    #[test]
+    fn safety_updates_require_an_existing_entry_or_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open(&dir.path().join("journal.db")).unwrap();
+        assert!(mark_done(&conn, 123).is_err());
+        assert!(set_undo_data(&conn, 123, &serde_json::json!({})).is_err());
+        assert!(finish_session(&conn, "missing", 0, 0).is_err());
+        assert!(set_session_status(&conn, "missing", SessionStatus::Undone).is_err());
     }
 }

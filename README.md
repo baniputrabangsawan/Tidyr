@@ -3,7 +3,8 @@
 Tidyr is a safe, friendly, 100% local desktop app (Windows first; macOS/Linux
 compile best-effort) that helps non-technical users clean messy folders like
 Downloads, Desktop, Pictures, and WhatsApp media. All user-facing text is in
-**Indonesian** (see `tidyr/ui/src/lib/i18n/id.ts`; mirror it to add English later).
+**Indonesian**. An English dictionary is available in `tidyr/ui/src/lib/i18n/en.ts`;
+language selection is not yet wired into the interface.
 Code, comments, and docs are in English.
 
 > Screenshots: _placeholder — add `docs/screenshot-*.png` after first release._
@@ -124,6 +125,32 @@ cd tidyr && cargo run -p tidyr-cli -- scan ~/Downloads --json
 
 Note: `src-tauri` is a workspace member but needs OS webviews to compile, so
 local gates use `-p tidyr-core -p tidyr-cli`; CI checks `-p tidyr` on all OSes.
+
+### Reviewed plans and recovery
+
+Plans retain the scan-reviewed file metadata and known duplicate hashes.
+Applying a saved CLI plan does not replace that snapshot with a new scan.
+Legacy plans without the required metadata must be rescanned and reviewed.
+
+Large plans require explicit approval in core, not only in the interface:
+more than 50 quarantines or more than 1 GiB across all selected actions.
+For CLI use, approve deliberately with:
+
+```sh
+tidyr apply /path/to/reviewed-plan.json --confirm-large-batch
+```
+
+Exact inverse destinations and content identities are recorded before
+mutation. Interrupted work is reconciled from verified locations rather than
+blindly replayed. Unverifiable legacy records, changed files, and ambiguous
+partial copies remain unresolved in History instead of being reported as
+successfully restored. Keep original backups until recovery has been verified.
+SQLite WAL uses `synchronous=NORMAL`: this recovery contract covers application
+process death, not sudden power loss or storage failure.
+
+The expansion inventory and prerequisite decisions are recorded in
+[`docs/FEATURE_AUDIT.md`](docs/FEATURE_AUDIT.md).
+
 
 ## Dependencies (justified)
 

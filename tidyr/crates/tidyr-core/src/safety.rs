@@ -31,11 +31,11 @@ pub fn normalize(path: &Path) -> PathBuf {
     }
 }
 
-/// Canonicalize if the path exists, otherwise fall back to an absolute
-/// normalized form. Canonicalization resolves symlinks, which closes the
-/// symlink-escape bypass.
+/// Resolve symlinks in existing ancestors, then normalize any missing suffix.
+/// If resolution fails, retain the legacy lexical fallback. This infallible
+/// helper must not be used to authorize actions; the checks below fail closed.
 pub fn canonicalize_best_effort(path: &Path) -> PathBuf {
-    if let Ok(c) = path.canonicalize() {
+    if let Ok(c) = canonicalize_resolving_ancestors(path) {
         return c;
     }
     let abs = if path.is_absolute() {
@@ -46,6 +46,76 @@ pub fn canonicalize_best_effort(path: &Path) -> PathBuf {
             .join(path)
     };
     normalize(&abs)
+}
+
+/// Only genuinely missing entries may be resolved lexically. In particular,
+/// a dangling symlink exists but cannot be canonicalized: do not discard it.
+fn canonicalize_existing(path: &Path) -> std::io::Result<Option<PathBuf>> {
+    match path.canonicalize() {
+        Ok(canon) => Ok(Some(canon)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match path.symlink_metadata() {
+                Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
+                Ok(_) => Err(error),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn canonicalize_resolving_ancestors(path: &Path) -> std::io::Result<PathBuf> {
+    let absolute;
+    let mut ancestor = if path.is_absolute() {
+        path
+    } else {
+        absolute = std::env::current_dir()?.join(path);
+        if !absolute.is_absolute() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot resolve path to an absolute location",
+            ));
+        }
+        absolute.as_path()
+    };
+    let mut suffix = Vec::new();
+    let mut resolved = loop {
+        if let Some(canon) = canonicalize_existing(ancestor)? {
+            break canon;
+        }
+        let Some(parent) = ancestor.parent() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "path has no resolvable ancestor",
+            ));
+        };
+        suffix.extend(ancestor.components().next_back());
+        ancestor = parent;
+    };
+
+    // Replay rather than normalizing the whole suffix at once: after `..`
+    // cancels missing components, a later component may be an existing symlink.
+    let mut missing_depth = 0usize;
+    for component in suffix.into_iter().rev() {
+        match component {
+            Component::ParentDir => {
+                resolved.pop();
+                missing_depth = missing_depth.saturating_sub(1);
+            }
+            Component::CurDir => {}
+            other => {
+                resolved.push(other.as_os_str());
+                if missing_depth == 0 {
+                    if let Some(canon) = canonicalize_existing(&resolved)? {
+                        resolved = canon;
+                        continue;
+                    }
+                }
+                missing_depth += 1;
+            }
+        }
+    }
+    Ok(resolved)
 }
 
 /// OS/system locations that must never be modified. Checked against the
@@ -167,13 +237,13 @@ pub fn is_filesystem_root(path: &Path) -> bool {
 /// Returns an error if the folder is protected, a filesystem root, the user
 /// profile root itself, or inside the app's data/quarantine dirs.
 pub fn check_scan_root(path: &Path, app_data_dir: &Path) -> Result<PathBuf> {
-    let canon = canonicalize_best_effort(path);
+    let canon = canonicalize_resolving_ancestors(path)?;
     if is_filesystem_root(&canon) {
         return Err(Error::ProtectedPath(canon));
     }
     // User profile root itself (parent of home but home itself): refuse.
     if let Some(home) = dirs_home() {
-        if canon == home {
+        if canon == canonicalize_resolving_ancestors(&home)? {
             return Err(Error::ProtectedPath(canon));
         }
     }
@@ -187,7 +257,7 @@ pub fn check_scan_root(path: &Path, app_data_dir: &Path) -> Result<PathBuf> {
             }
         }
     }
-    let app_canon = canonicalize_best_effort(app_data_dir);
+    let app_canon = canonicalize_resolving_ancestors(app_data_dir)?;
     if is_within(&canon, &app_canon) || is_within(&app_canon, &canon) {
         return Err(Error::ProtectedPath(canon));
     }
@@ -344,5 +414,109 @@ mod tests {
         let app = dir.path().join("app-data");
         std::fs::create_dir(&app).unwrap();
         assert!(check_scan_root(&app, &app).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_descendants_follow_protected_and_allowed_symlink_ancestors() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app-data");
+        let sibling = dir.path().join("app-data-backup");
+        std::fs::create_dir(&app).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        let protected_link = dir.path().join("protected-link");
+        let allowed_link = dir.path().join("allowed-link");
+        std::os::unix::fs::symlink(&app, &protected_link).unwrap();
+        std::os::unix::fs::symlink(&sibling, &allowed_link).unwrap();
+
+        let protected = protected_link.join("missing/descendant");
+        let expected = app.canonicalize().unwrap().join("missing/descendant");
+        assert_eq!(canonicalize_best_effort(&protected), expected);
+        assert!(matches!(
+            check_scan_root(&protected, &app),
+            Err(Error::ProtectedPath(path)) if path == expected
+        ));
+        assert!(matches!(
+            check_action_path(&protected, &app),
+            Err(Error::ProtectedPath(path)) if path == expected
+        ));
+
+        let allowed = allowed_link.join("missing/descendant");
+        let expected = sibling.canonicalize().unwrap().join("missing/descendant");
+        assert_eq!(check_scan_root(&allowed, &app).unwrap(), expected);
+        assert_eq!(check_action_path(&allowed, &app).unwrap(), expected);
+        assert_eq!(
+            check_scan_root(&sibling.join("missing/descendant"), &app).unwrap(),
+            expected
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parent_traversal_resolves_symlinks_before_missing_suffixes() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("storage");
+        let app = storage.join("app-data");
+        std::fs::create_dir_all(&app).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink("storage/app-data", &link).unwrap();
+
+        for path in [
+            link.join("../app-data/missing"),
+            link.join("missing/../../app-data/descendant"),
+            dir.path().join("missing/../link/descendant"),
+        ] {
+            assert!(matches!(
+                check_scan_root(&path, &app),
+                Err(Error::ProtectedPath(_))
+            ));
+            assert!(matches!(
+                check_action_path(&path, &app),
+                Err(Error::ProtectedPath(_))
+            ));
+        }
+
+        let expected = storage.canonicalize().unwrap().join("workspace/missing");
+        for path in [
+            link.join("../workspace/missing"),
+            link.join("missing/../../workspace/missing"),
+        ] {
+            assert_eq!(canonicalize_best_effort(&path), expected);
+            assert_eq!(check_scan_root(&path, &app).unwrap(), expected);
+            assert_eq!(check_action_path(&path, &app).unwrap(), expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unresolvable_ancestors_fail_closed_at_authorization_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app-data");
+        let looping = dir.path().join("looping");
+        let dangling = dir.path().join("dangling");
+        let file = dir.path().join("file");
+        std::os::unix::fs::symlink("looping", &looping).unwrap();
+        std::os::unix::fs::symlink("missing-target", &dangling).unwrap();
+        std::fs::write(&file, b"not a directory").unwrap();
+
+        for path in [
+            looping.join("descendant"),
+            looping.join("../allowed"),
+            dangling.join("descendant"),
+            dangling.join("../allowed"),
+            file.join("descendant"),
+        ] {
+            assert!(matches!(check_scan_root(&path, &app), Err(Error::Io(_))));
+            assert!(matches!(check_action_path(&path, &app), Err(Error::Io(_))));
+        }
+
+        let allowed = dir.path().join("allowed");
+        for app in [looping.join("app-data"), dangling.join("app-data")] {
+            assert!(matches!(check_scan_root(&allowed, &app), Err(Error::Io(_))));
+            assert!(matches!(
+                check_action_path(&allowed, &app),
+                Err(Error::Io(_))
+            ));
+        }
     }
 }

@@ -1,9 +1,10 @@
 <script lang="ts">
   import { onMount, onDestroy } from "svelte";
+  import { get } from "svelte/store";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { api, isTauri } from "../api";
   import { id } from "../i18n/id";
-  import { screen, applyResult } from "../store";
+  import { screen, applyResult, largeBatchApproved } from "../store";
 
   let error = "";
   let done = 0;
@@ -27,11 +28,14 @@
       );
     }
     try {
-      const res = await api.applyPlan();
+      const approved = get(largeBatchApproved);
+      largeBatchApproved.set(false);
+      const res = await api.applyPlan(approved);
       applyResult.set(res);
       screen.set("done");
     } catch (e) {
-      error = String(e);
+      const message = String(e);
+      error = message.includes("large-batch") ? id.plan.confirmBody : message;
     }
   });
 

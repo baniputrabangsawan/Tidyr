@@ -211,3 +211,42 @@ The requested “Phase 1, no architecture change” conflicts with the cross-cut
 4. Then implement F1–F7, F8–F15, F16–F17, F18–F22 in order. Each feature gets its own selective local commit, focused verification, id/en strings, README/safety updates, and skipped/merged notes. Request dependency approvals when needed. No push/deploy.
 
 This document is the mandatory first deliverable, **not completion of the feature phases**. The source findings above describe the pre-implementation baseline; each repaired finding must gain focused regression evidence before being reported as resolved.
+
+## Safety foundation verification checkpoint
+
+Implemented prerequisite repairs for S1–S7 and S9 in the existing desktop,
+CLI, and Android paths. S8 remains the explicit F1 quarantine cutover after
+the backend migration; F1–F22 are not reported complete by this checkpoint.
+
+| Verification actually executed | Result |
+|---|---|
+| `cargo fmt --all -- --check` | Passed |
+| `cargo clippy -p tidyr-core -p tidyr-cli --all-targets --offline -- -D warnings` | Passed |
+| `cargo test -p tidyr-core -p tidyr-cli --offline` | 132 passed; 1 existing ignored benchmark; 4.63 seconds |
+| `npm run check` | 0 errors; 2 pre-existing tsconfig warnings |
+| `node --test tests/keeper-view.test.mjs` | 2 passed: compiled keeper-card identity and dictionary-key parity |
+| `npm run build` | Passed |
+| Isolated CLI scan → apply → undo | Exact file paths and bytes restored in a disposable fixture |
+| Managed browser preview | Actual onboarding, plan review, and keeper-button interaction; no browser errors observed |
+| arm64 Android debug build | APK produced; installed and launched on API 35 |
+| Android recovery UI | History opened through actual UI controls without an application error; unavailable media stayed unknown/not-applied |
+| arm64 Android release build | Unsigned APK produced: 8,279,025 bytes |
+
+The release artifact is 8,712 bytes larger than the artifact measured at audit
+start. This is an artifact-to-artifact comparison, not attribution of every
+byte to one patch. Windows installer size remains unmeasured.
+
+The current incremental debug APK is 317,714,764 bytes, including an
+uncompressed 151,719,456-byte native library and archive overhead. It is not
+the release footprint or a production-budget result.
+
+A regression caused by introducing per-entry SQLite FULL synchronization was
+removed by preserving the original WAL NORMAL process-death threat model.
+The bounded 110-file micro improved from 393/370 ms apply/undo to 52.5/33.8 ms;
+these figures do not claim performance on a 2 GB physical device. Neither
+power-loss recovery nor native SAF move/undo consent was newly proven by the
+history-screen smoke check.
+
+English messages now mirror the Indonesian dictionary, including SAF recovery
+states; language switching and full removal of hardcoded prose remain F7.
+

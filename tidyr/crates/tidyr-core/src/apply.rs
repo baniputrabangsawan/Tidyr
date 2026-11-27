@@ -1,14 +1,13 @@
 //! Apply: execute an approved plan safely in a background task.
 //!
 //! Guarantees:
-//! - Every action is journaled BEFORE execution (write-ahead); marked done after.
-//! - Before every move/quarantine, re-check the file still exists with the
-//!   same size and mtime as at scan time; otherwise skip + report.
-//! - Cancelling mid-way leaves a consistent, fully undoable state.
+//! - Exact inverse destinations and content identities are durable before mutation.
+//! - Reviewed snapshots and surviving duplicate keepers are rechecked at mutation.
+//! - Pending entries are reconciled by identity, never replayed blindly.
 //! - Move destinations never overwrite (auto-suffix).
-//! - Undoing a session restores everything to the original paths.
+//! - Journal failures propagate and leave the session recoverable.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -18,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::dedupe::unchanged_since_scan;
 use crate::journal;
 use crate::plan::{Action, Plan, PlanAction};
-use crate::quarantine::{move_file, Quarantine};
+use crate::quarantine::{move_file, verify_file, Quarantine};
 use crate::rules::suffixed_destination;
 use crate::safety;
 use crate::{Error, Result};
@@ -102,18 +101,31 @@ pub struct ApplyContext<'a> {
     pub journal_conn: &'a rusqlite::Connection,
     pub quarantine: &'a Quarantine,
     pub app_data_dir: &'a Path,
-    /// (size, mtime) captured at scan time, keyed by source path.
-    pub fingerprints: &'a HashMap<PathBuf, (u64, i64)>,
+    /// Explicit approval from the CLI flag or desktop confirmation dialog.
+    pub large_batch_approved: bool,
 }
 
-/// Execute all enabled actions of `plan`. Journal-first, skippable,
-/// cancellable. Always finishes the session record, even on cancel.
+/// Execute enabled actions with durable inverses. Cancellation finishes normal
+/// bookkeeping; journal failures and unresolved mutations stay recoverable.
 pub fn apply_plan(
     plan: &Plan,
     ctx: &ApplyContext<'_>,
     progress: &ApplyProgress,
     cancel: &crate::scan::CancelFlag,
 ) -> Result<ApplyResult> {
+    if crate::plan::needs_confirmation(plan) && !ctx.large_batch_approved {
+        return Err(Error::ActionFailed(
+            "large-batch-requires-explicit-confirmation".to_string(),
+        ));
+    }
+    let mut current_paths = BTreeMap::new();
+    let quarantined: BTreeSet<PathBuf> = plan
+        .enabled_actions()
+        .filter_map(|action| match &action.action {
+            Action::Quarantine { path, .. } => Some(safety::canonicalize_best_effort(path)),
+            _ => None,
+        })
+        .collect();
     let enabled: Vec<&PlanAction> = plan.enabled_actions().collect();
     progress
         .total
@@ -130,7 +142,14 @@ pub fn apply_plan(
             result.cancelled = true;
             break;
         }
-        let outcome = execute_one(&session_id, action, ctx);
+        let outcome = execute_one(
+            &session_id,
+            action,
+            plan,
+            ctx,
+            &mut current_paths,
+            &quarantined,
+        )?;
         match outcome.status {
             ActionStatus::Done => {
                 if matches!(action.action, Action::Move { .. } | Action::Rename { .. }) {
@@ -166,92 +185,159 @@ fn plan_summary_label(plan: &Plan) -> String {
     )
 }
 
-/// Execute a single action: safety check -> journal (write-ahead) ->
-/// re-verify fingerprint -> perform -> mark done.
+/// Allocate and journal the exact inverse before any filesystem mutation.
 fn execute_one(
     session_id: &str,
     plan_action: &PlanAction,
+    plan: &Plan,
     ctx: &ApplyContext<'_>,
-) -> ActionOutcome {
-    let path = plan_action.action.display_target();
-    let done_outcome = |note: &str| ActionOutcome {
+    current_paths: &mut BTreeMap<PathBuf, PathBuf>,
+    quarantined: &BTreeSet<PathBuf>,
+) -> Result<ActionOutcome> {
+    let outcome = |status, note: String| ActionOutcome {
         action_id: plan_action.id.clone(),
-        path: path.clone(),
-        status: ActionStatus::Done,
-        note: note.to_string(),
+        path: plan_action.action.display_target(),
+        status,
+        note,
     };
-    let skip = |note: &str| ActionOutcome {
-        action_id: plan_action.id.clone(),
-        path: path.clone(),
-        status: ActionStatus::Skipped,
-        note: note.to_string(),
-    };
-    let fail = |note: &str| ActionOutcome {
-        action_id: plan_action.id.clone(),
-        path: path.clone(),
-        status: ActionStatus::Failed,
-        note: note.to_string(),
-    };
-
-    // The filesystem executor refuses media before writing any journal entry.
-    let Some(target_path) = plan_action.action.target_path() else {
-        return fail("Aksi media harus dikonfirmasi lewat penyimpanan Android.");
-    };
-    if let Err(e) = safety::check_action_path(target_path, ctx.app_data_dir) {
-        return skip(&format!(
-            "Dilewati (dilindungi): {}",
-            short_path(&e.to_string())
+    let Some(source) = plan_action.action.target_path() else {
+        return Ok(outcome(
+            ActionStatus::Failed,
+            "Aksi media harus dikonfirmasi lewat penyimpanan Android.".to_string(),
         ));
-    }
-
-    // 2. Journal before execution.
-    let undo_stub = serde_json::json!({ "action_id": plan_action.id });
-    let entry_id = match journal::record_before(
+    };
+    let prepared = (|| -> Result<(serde_json::Value, Option<crate::quarantine::QuarantineRecord>)> {
+        safety::check_action_path(source, ctx.app_data_dir)?;
+        match &plan_action.action {
+            Action::Move { from, to } | Action::Rename { from, to } => {
+                let snapshot = checked_snapshot(plan, from)?;
+                safety::check_action_path(to, ctx.app_data_dir)?;
+                let dest = available_destination(to);
+                safety::check_action_path(&dest, ctx.app_data_dir)?;
+                if dest == *from {
+                    return Err(Error::ActionFailed("source-equals-destination".to_string()));
+                }
+                let hash = match snapshot.hash.as_ref() {
+                    Some(hash) => hash.clone(),
+                    None => crate::quarantine::blake3_file(from)?,
+                };
+                if !unchanged_since_scan(from, snapshot.size, snapshot.mtime) {
+                    return Err(Error::ChangedSinceScan(from.clone()));
+                }
+                Ok((serde_json::json!({
+                    "version": 1, "actual_dest": dest,
+                    "hash": hash, "size": snapshot.size,
+                    "created_dirs": missing_parent_dirs(&dest)?
+                }), None))
+            }
+            Action::Quarantine { path, .. } => {
+                let snapshot = checked_snapshot(plan, path)?;
+                validate_surviving_keeper(plan, path, snapshot, current_paths, quarantined)?;
+                let rec = ctx.quarantine.prepare_file(path, snapshot.size, snapshot.mtime, session_id)?;
+                if Some(rec.hash.as_str()) != snapshot.hash.as_deref() {
+                    return Err(Error::ChangedSinceScan(path.clone()));
+                }
+                Ok((serde_json::json!({
+                    "version": 1, "actual_dest": rec.stored_path,
+                    "hash": rec.hash, "size": rec.size, "quarantine_id": rec.id
+                }), Some(rec)))
+            }
+            Action::DeleteEmptyDir { path } => {
+                let metadata = std::fs::symlink_metadata(path)?;
+                if !metadata.is_dir() || std::fs::read_dir(path)?.next().is_some() {
+                    return Err(Error::ChangedSinceScan(path.clone()));
+                }
+                Ok((serde_json::json!({"version": 1, "directory_existed": true}), None))
+            }
+            Action::TrashMedia { .. } => unreachable!(),
+        }
+    })();
+    let (undo_data, quarantine_record) = match prepared {
+        Ok(data) => data,
+        // Database errors must never masquerade as per-file failures.
+        Err(error @ Error::Journal(_)) => return Err(error),
+        Err(error) => return Ok(failure_outcome(outcome, error)),
+    };
+    let entry_id = journal::record_before(
         ctx.journal_conn,
         session_id,
         &plan_action.action,
         plan_action.category,
-        &undo_stub,
-    ) {
-        Ok(id) => id,
-        Err(e) => return fail(&format!("Gagal mencatat: {e}")),
-    };
-
-    // 3. Perform with fingerprint re-checks.
-    // Moves record their ACTUAL destination (possibly suffixed) so undo can
-    // find exactly the file that was moved — never a same-named sibling.
-    let res: Result<(String, Option<PathBuf>)> = match &plan_action.action {
-        Action::Move { from, to } => do_move(from, to, ctx).map(|(n, d)| (n, Some(d))),
-        Action::Rename { from, to } => do_move(from, to, ctx).map(|(n, d)| (n, Some(d))),
-        Action::Quarantine { path, .. } => {
-            do_quarantine(path, session_id, ctx, entry_id).map(|n| (n, None))
-        }
-        Action::DeleteEmptyDir { path } => do_rmdir(path).map(|n| (n, None)),
-        // Unreachable after the typed target-path check above.
-        Action::TrashMedia { .. } => Err(Error::ActionFailed(
-            "trash-media-requires-android-executor".to_string(),
-        )),
-    };
-
-    // 4. Mark done (only on success; failures keep done=0 for recovery).
-    match &res {
-        Ok((note, actual_dest)) => {
-            if let Some(dest) = actual_dest {
-                let _ = journal::set_undo_data(
-                    ctx.journal_conn,
-                    entry_id,
-                    &serde_json::json!({ "actual_dest": dest }),
-                );
+        &undo_data,
+    )?;
+    let mutation = (|| -> Result<()> {
+        // Recheck after allocation and the durable journal write.
+        safety::check_action_path(source, ctx.app_data_dir)?;
+        match &plan_action.action {
+            Action::Move { from, .. } | Action::Rename { from, .. } => {
+                let dest = recorded_destination(&undo_data)?;
+                safety::check_action_path(&dest, ctx.app_data_dir)?;
+                let snapshot = plan
+                    .fingerprints
+                    .get(from)
+                    .ok_or_else(|| Error::ChangedSinceScan(from.clone()))?;
+                if !unchanged_since_scan(from, snapshot.size, snapshot.mtime) {
+                    return Err(Error::ChangedSinceScan(from.clone()));
+                }
+                verify_file(from, snapshot.size, recorded_hash(&undo_data)?)?;
+                move_file(from, &dest)?;
+                verify_file(
+                    &dest,
+                    undo_data["size"].as_u64().unwrap_or(0),
+                    recorded_hash(&undo_data)?,
+                )?;
+                current_paths.insert(from.clone(), dest);
+                Ok(())
             }
-            let _ = journal::mark_done(ctx.journal_conn, entry_id);
-            done_outcome(note)
+            Action::Quarantine { path, .. } => {
+                let snapshot = checked_snapshot(plan, path)?;
+                validate_surviving_keeper(plan, path, snapshot, current_paths, quarantined)?;
+                let rec = quarantine_record
+                    .as_ref()
+                    .ok_or_else(|| Error::ActionFailed("quarantine-mapping-missing".to_string()))?;
+                ctx.quarantine.execute_prepared(rec)
+            }
+            Action::DeleteEmptyDir { path } => std::fs::remove_dir(path).map_err(Error::Io),
+            Action::TrashMedia { .. } => unreachable!(),
         }
-        Err(Error::ChangedSinceScan(_)) => skip("Dilewati: file berubah sejak dipindai"),
-        Err(Error::WouldOverwrite(_)) => skip("Dilewati: nama tujuan sudah dipakai"),
-        Err(Error::ProtectedPath(_)) => skip("Dilewati: lokasi dilindungi"),
-        Err(e) if is_locked_or_in_use(e) => skip("dilewati: sedang dipakai"),
-        Err(e) => fail(&format!("Gagal: {}", short_err(&e.to_string()))),
+    })();
+    match mutation {
+        Ok(()) => {
+            journal::mark_done(ctx.journal_conn, entry_id)?;
+            Ok(outcome(ActionStatus::Done, String::new()))
+        }
+        Err(error @ Error::Journal(_)) => Err(error),
+        Err(error) => Ok(failure_outcome(outcome, error)),
     }
+}
+
+fn failure_outcome(
+    outcome: impl FnOnce(ActionStatus, String) -> ActionOutcome,
+    error: Error,
+) -> ActionOutcome {
+    let (status, note) = match error {
+        Error::ChangedSinceScan(_) => (
+            ActionStatus::Skipped,
+            "Dilewati: file berubah atau identitas pindaian tidak tersedia".to_string(),
+        ),
+        Error::WouldOverwrite(_) => (
+            ActionStatus::Skipped,
+            "Dilewati: nama tujuan sudah dipakai".to_string(),
+        ),
+        Error::ProtectedPath(_) => (
+            ActionStatus::Skipped,
+            "Dilewati: lokasi dilindungi".to_string(),
+        ),
+        error if is_locked_or_in_use(&error) => (
+            ActionStatus::Skipped,
+            "dilewati: sedang dipakai".to_string(),
+        ),
+        error => (
+            ActionStatus::Failed,
+            format!("Gagal: {}", short_err(&error.to_string())),
+        ),
+    };
+    outcome(status, note)
 }
 
 fn is_locked_or_in_use(err: &Error) -> bool {
@@ -280,78 +366,78 @@ fn is_locked_or_in_use(err: &Error) -> bool {
     }
 }
 
-fn fingerprint_ok(ctx: &ApplyContext<'_>, path: &Path) -> bool {
-    match ctx.fingerprints.get(path) {
-        Some((size, mtime)) => unchanged_since_scan(path, *size, *mtime),
-        // No fingerprint (e.g. empty-dir actions): require existence only.
-        None => path.exists(),
-    }
-}
-
-fn do_move(from: &Path, to: &Path, ctx: &ApplyContext<'_>) -> Result<(String, PathBuf)> {
-    if !fingerprint_ok(ctx, from) {
-        return Err(Error::ChangedSinceScan(from.to_path_buf()));
-    }
-    safety::check_action_path(to, ctx.app_data_dir)?;
-    // Auto-suffix when the destination exists; never overwrite.
-    let dest = if to.exists() {
-        let parent = to.parent().unwrap_or_else(|| Path::new("."));
-        let name = to.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-        suffixed_destination(parent, name)
-    } else {
-        to.to_path_buf()
-    };
-    if from == dest {
-        return Ok((String::new(), dest));
-    }
-    move_file(from, &dest)?;
-    if dest != *to {
-        Ok((
-            format!("Dipindah dengan nama baru: {}", dest.display()),
-            dest,
-        ))
-    } else {
-        Ok((String::new(), dest))
-    }
-}
-
-fn do_quarantine(
-    path: &Path,
-    session_id: &str,
-    ctx: &ApplyContext<'_>,
-    entry_id: i64,
-) -> Result<String> {
-    let (size, mtime) = ctx
+fn checked_snapshot<'a>(plan: &'a Plan, path: &Path) -> Result<&'a crate::plan::FileSnapshot> {
+    let snapshot = plan
         .fingerprints
         .get(path)
-        .copied()
         .ok_or_else(|| Error::ChangedSinceScan(path.to_path_buf()))?;
-    if !unchanged_since_scan(path, size, mtime) {
+    if !unchanged_since_scan(path, snapshot.size, snapshot.mtime) {
         return Err(Error::ChangedSinceScan(path.to_path_buf()));
     }
-    let rec = ctx
-        .quarantine
-        .quarantine_file(path, size, mtime, session_id)?;
-    // Attach the quarantine record id to THIS entry by id, so undo restores
-    // exactly this file even when many entries share the same file name.
-    journal::set_undo_data(
-        ctx.journal_conn,
-        entry_id,
-        &serde_json::json!({ "quarantine_id": rec.id }),
-    )?;
-    Ok(String::new())
+    if let Some(hash) = snapshot.hash.as_deref() {
+        match verify_file(path, snapshot.size, hash) {
+            Err(Error::ActionFailed(_)) => return Err(Error::ChangedSinceScan(path.to_path_buf())),
+            result => result?,
+        }
+    }
+    Ok(snapshot)
 }
 
-fn do_rmdir(path: &Path) -> Result<String> {
-    match std::fs::remove_dir(path) {
-        Ok(()) => Ok(String::new()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        // Directory not empty anymore (user added files mid-apply): skip silently.
-        Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
-            Err(Error::ChangedSinceScan(path.to_path_buf()))
+fn validate_surviving_keeper(
+    plan: &Plan,
+    path: &Path,
+    snapshot: &crate::plan::FileSnapshot,
+    current_paths: &BTreeMap<PathBuf, PathBuf>,
+    quarantined: &BTreeSet<PathBuf>,
+) -> Result<()> {
+    let source_identity = safety::canonicalize_best_effort(path);
+    // Check every quarantine, irrespective of category/group metadata supplied
+    // by a custom or deserialized plan. A moved keeper is tracked by its exact
+    // journaled destination; it is never guessed from a filename.
+    for (original, keeper) in &plan.fingerprints {
+        if keeper.size != snapshot.size || keeper.hash != snapshot.hash {
+            continue;
         }
-        Err(e) => Err(Error::Io(e)),
+        let identity = safety::canonicalize_best_effort(original);
+        if identity == source_identity || quarantined.contains(&identity) {
+            continue;
+        }
+        let current = current_paths.get(original).unwrap_or(original);
+        if let Some(hash) = keeper.hash.as_deref() {
+            if verify_file(current, keeper.size, hash).is_ok() {
+                return Ok(());
+            }
+        }
     }
+    Err(Error::EmptyKeeper)
+}
+
+fn available_destination(path: &Path) -> PathBuf {
+    if path.exists() {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+        suffixed_destination(parent, name)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn recorded_destination(data: &serde_json::Value) -> Result<PathBuf> {
+    data.get("actual_dest")
+        .and_then(|value| value.as_str())
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            Error::ActionFailed("exact-destination-missing; recovery-requires-review".to_string())
+        })
+}
+
+fn recorded_hash(data: &serde_json::Value) -> Result<&str> {
+    data.get("hash")
+        .and_then(|value| value.as_str())
+        .filter(|hash| hash.len() == 64)
+        .ok_or_else(|| {
+            Error::ActionFailed("content-identity-missing; recovery-requires-review".to_string())
+        })
 }
 
 /// Undo a whole session: reverse the journaled entries.
@@ -362,28 +448,27 @@ fn do_rmdir(path: &Path) -> Result<String> {
 /// every remaining file still moved, while the UI reported a bare failure.
 /// Failures are reported per entry so the user can see exactly what came back.
 ///
-/// The session becomes `Undone` only when every entry was restored. If some
-/// failed it becomes `Done` again: the session is still not undone, and the
-/// journal keeps pointing at the entries that may yet be recoverable.
+/// The session becomes `Undone` only when every entry was restored. Unresolved
+/// entries keep it `InProgress`, including failed identity reconciliation.
 pub fn undo_session(
     journal_conn: &rusqlite::Connection,
     quarantine: &Quarantine,
     session_id: &str,
 ) -> Result<Vec<ActionOutcome>> {
     let mut entries = journal::session_entries(journal_conn, session_id)?;
-    entries.retain(|e| e.done);
     entries.reverse();
 
     let mut outcomes = Vec::new();
     let mut all_restored = true;
     for entry in entries {
-        let (status, note) = match undo_one(quarantine, &entry) {
+        let (status, note) = match undo_one(journal_conn, quarantine, session_id, &entry) {
             Ok((status, note)) => {
                 if status != ActionStatus::Done {
                     all_restored = false;
                 }
                 (status, note)
             }
+            Err(error @ Error::Journal(_)) => return Err(error),
             Err(e) => {
                 all_restored = false;
                 (
@@ -403,7 +488,7 @@ pub fn undo_session(
     let final_status = if all_restored {
         journal::SessionStatus::Undone
     } else {
-        journal::SessionStatus::Done
+        journal::SessionStatus::InProgress
     };
     journal::set_session_status(journal_conn, session_id, final_status)?;
     Ok(outcomes)
@@ -415,177 +500,182 @@ pub fn undo_session(
 /// string: callers must never have to pattern-match Indonesian prose to learn
 /// whether the file actually came back.
 fn undo_one(
+    conn: &rusqlite::Connection,
     quarantine: &Quarantine,
+    session_id: &str,
     entry: &journal::JournalEntry,
 ) -> Result<(ActionStatus, String)> {
+    let mut data = entry.undo_data.clone();
+    if !data.is_object() {
+        return Err(Error::ActionFailed("invalid-inverse-record".to_string()));
+    }
+    let app_data = quarantine.dir().parent().unwrap_or(quarantine.dir());
+    if let Some(path) = entry.action.target_path() {
+        safety::check_action_path(path, app_data)?;
+    }
+    if let Some(path) = data.get("restore_dest").and_then(|value| value.as_str()) {
+        safety::check_action_path(Path::new(path), app_data)?;
+    }
     match &entry.action {
-        Action::Move { from, to } | Action::Rename { from, to } => {
-            // Prefer the recorded actual destination (exact file, even when
-            // suffixed at apply time). The heuristic search is only a
-            // fallback for entries written before actual_dest was recorded.
-            let current = entry
-                .undo_data
-                .get("actual_dest")
-                .and_then(|v| v.as_str())
-                .map(PathBuf::from)
-                .filter(|p| p.exists())
-                .or_else(|| locate_moved_file(from, to));
-            match current {
-                Some(cur) => {
-                    // Restore to `from`; suffix again if occupied now.
-                    let dest = if from.exists() {
-                        let parent = from.parent().unwrap_or_else(|| Path::new("."));
-                        let name = from.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-                        suffixed_destination(parent, name)
-                    } else {
-                        from.clone()
-                    };
-                    let suffixed = dest != *from;
-                    move_file(&cur, &dest)?;
-                    // The move created its destination folder (e.g. "Dokumen").
-                    // Once the last file leaves, drop it so undo restores the
-                    // original tree exactly instead of leaving empty shells.
-                    prune_empty_parents(cur.parent(), from.parent());
-                    if suffixed {
-                        Ok((
-                            ActionStatus::Done,
-                            format!("Dikembalikan dengan nama baru: {}", dest.display()),
-                        ))
-                    } else {
-                        Ok((ActionStatus::Done, String::new()))
-                    }
+        Action::Move { from, .. } | Action::Rename { from, .. } => {
+            let current = recorded_destination(&data)?;
+            safety::check_action_path(&current, app_data)?;
+            let created_dirs: Vec<PathBuf> = match data.get("created_dirs") {
+                Some(value) => serde_json::from_value(value.clone())?,
+                None => Vec::new(), // Historical entries cannot prove directory ownership.
+            };
+            for dir in &created_dirs {
+                safety::check_action_path(dir, app_data)?;
+            }
+            restore_exact(conn, entry.id, &mut data, from, &current)?;
+            for dir in created_dirs {
+                match std::fs::remove_dir(dir) {
+                    Ok(()) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                        ) => {}
+                    Err(error) => return Err(Error::Io(error)),
                 }
-                None => Ok((
-                    ActionStatus::Skipped,
-                    "Dilewati: file sudah tidak ada".to_string(),
-                )),
             }
         }
         Action::Quarantine { path, .. } => {
-            // Prefer the recorded quarantine id; fall back to path+session search.
-            if let Some(qid) = entry
-                .undo_data
-                .get("quarantine_id")
-                .and_then(|v| v.as_i64())
-            {
-                match quarantine.restore(qid) {
-                    Ok(o) => Ok((ActionStatus::Done, describe_restore(o))),
-                    Err(_) => restore_by_search(quarantine, path),
-                }
+            // Legacy quarantine records already carry a full content hash.
+            // Resolve only a unique mapping in this exact session, never a
+            // path-only search or a fallback after an identity failure.
+            let rec = if let Some(id) = data.get("quarantine_id").and_then(|v| v.as_i64()) {
+                quarantine.get(id)?
             } else {
-                restore_by_search(quarantine, path)
+                let mut matching = quarantine
+                    .list()?
+                    .into_iter()
+                    .filter(|rec| rec.original_path == *path && rec.session_id == session_id);
+                let first = matching.next();
+                if matching.next().is_some() {
+                    return Err(Error::ActionFailed(
+                        "ambiguous-quarantine-mapping".to_string(),
+                    ));
+                }
+                first
+            };
+            if let Some(rec) = rec {
+                quarantine.validate_record(&rec)?;
+                if rec.original_path != *path || rec.session_id != session_id {
+                    return Err(Error::ActionFailed(
+                        "quarantine-mapping-mismatch".to_string(),
+                    ));
+                }
+                if data.get("hash").is_none() {
+                    data["hash"] = serde_json::json!(rec.hash);
+                    data["size"] = serde_json::json!(rec.size);
+                    data["actual_dest"] = serde_json::json!(rec.stored_path);
+                    journal::set_undo_data(conn, entry.id, &data)?;
+                }
+                if recorded_destination(&data)? != rec.stored_path
+                    || recorded_hash(&data)? != rec.hash
+                    || data.get("size").and_then(|v| v.as_u64()) != Some(rec.size)
+                {
+                    return Err(Error::ActionFailed(
+                        "quarantine-identity-mismatch".to_string(),
+                    ));
+                }
+                restore_exact(conn, entry.id, &mut data, path, &rec.stored_path)?;
+                quarantine.forget_restored(rec.id)?;
+            } else {
+                let current = recorded_destination(&data)?;
+                restore_exact(conn, entry.id, &mut data, path, &current)?;
             }
         }
         Action::DeleteEmptyDir { path } => {
-            // Recreate the directory (it was empty, so nothing to restore inside).
-            match std::fs::create_dir_all(path) {
-                Ok(()) => Ok((ActionStatus::Done, String::new())),
-                // Failing to recreate a folder IS a failed restore; it used to
-                // be returned as Ok(...), so the session was still marked
-                // "Undone" while the folder stayed gone.
-                Err(e) => Ok((
-                    ActionStatus::Failed,
-                    format!(
-                        "Tidak bisa membuat ulang folder: {}",
-                        short_err(&e.to_string())
-                    ),
-                )),
+            if !entry.done && data.get("directory_existed").and_then(|v| v.as_bool()) != Some(true)
+            {
+                return Err(Error::ActionFailed(
+                    "directory-inverse-missing; recovery-requires-review".to_string(),
+                ));
             }
+            if path.try_exists()? {
+                if !std::fs::symlink_metadata(path)?.is_dir() {
+                    return Err(Error::WouldOverwrite(path.clone()));
+                }
+            } else {
+                std::fs::create_dir_all(path)?;
+            }
+            data["restored"] = serde_json::json!(true);
+            journal::set_undo_data(conn, entry.id, &data)?;
         }
-        // Trashing media is undone by the Android coordinator (untrash via
-        // createTrashRequest(false)); the filesystem undo path cannot do it,
-        // so it reports the entry honestly instead of pretending success.
-        Action::TrashMedia { .. } => Ok((
-            ActionStatus::Failed,
-            "Pemulihan media dilakukan lewat aplikasi Android.".to_string(),
-        )),
+        Action::TrashMedia { .. } => {
+            return Err(Error::ActionFailed(
+                "Pemulihan media dilakukan lewat aplikasi Android.".to_string(),
+            ))
+        }
     }
+    let note = data
+        .get("restore_dest")
+        .and_then(|v| v.as_str())
+        .filter(|dest| Some(Path::new(dest)) != entry.action.target_path())
+        .map(|dest| format!("Dikembalikan dengan nama baru: {dest}"))
+        .unwrap_or_default();
+    Ok((ActionStatus::Done, note))
 }
 
-/// Remove now-empty directories walking up from `start`, stopping at `stop`
-/// (exclusive) so we never touch the user's scan root. Only directories that
-/// are genuinely empty are removed; `remove_dir` refuses otherwise, which is
-/// exactly the guard we want.
-fn prune_empty_parents(start: Option<&Path>, stop: Option<&Path>) {
-    let (Some(mut cur), Some(stop)) = (start, stop) else {
-        return;
+/// Reconcile both sides of a pending forward/inverse move by full content
+/// identity. A partial copy or unknown occupant is retained and reported.
+fn restore_exact(
+    conn: &rusqlite::Connection,
+    entry_id: i64,
+    data: &mut serde_json::Value,
+    original: &Path,
+    current: &Path,
+) -> Result<()> {
+    let size = data
+        .get("size")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| Error::ActionFailed("content-size-missing".to_string()))?;
+    let hash = recorded_hash(data)?.to_string();
+    let already_restored = data.get("restored").and_then(|v| v.as_bool()) == Some(true);
+    let dest = if let Some(dest) = data.get("restore_dest").and_then(|v| v.as_str()) {
+        PathBuf::from(dest)
+    } else if original.try_exists()? && verify_file(original, size, &hash).is_ok() {
+        original.to_path_buf()
+    } else {
+        available_destination(original)
     };
-    while cur != stop && cur.starts_with(stop) {
-        if std::fs::remove_dir(cur).is_err() {
+    if already_restored {
+        return verify_file(&dest, size, &hash);
+    }
+    // The restore destination itself is write-ahead, including any suffix.
+    data["restore_dest"] = serde_json::json!(dest);
+    journal::set_undo_data(conn, entry_id, data)?;
+    if dest.try_exists()? {
+        verify_file(&dest, size, &hash)?;
+        if current.try_exists()? && current != dest {
+            verify_file(current, size, &hash)?;
+            std::fs::remove_file(current)?;
+        }
+    } else {
+        verify_file(current, size, &hash)?;
+        move_file(current, &dest)?;
+        verify_file(&dest, size, &hash)?;
+    }
+    data["restored"] = serde_json::json!(true);
+    journal::set_undo_data(conn, entry_id, data)?;
+    Ok(())
+}
+
+/// Record only absent destination ancestors; undo never guesses ownership of
+/// existing empty directories.
+fn missing_parent_dirs(destination: &Path) -> Result<Vec<PathBuf>> {
+    let mut directories = Vec::new();
+    let mut parent = destination.parent();
+    while let Some(path) = parent {
+        if path.as_os_str().is_empty() || path.try_exists()? {
             break;
         }
-        match cur.parent() {
-            Some(p) => cur = p,
-            None => break,
-        }
+        directories.push(path.to_path_buf());
+        parent = path.parent();
     }
-}
-
-fn describe_restore(o: crate::quarantine::RestoreOutcome) -> String {
-    match o {
-        crate::quarantine::RestoreOutcome::Restored(_) => String::new(),
-        crate::quarantine::RestoreOutcome::RestoredWithSuffix(p) => {
-            format!("Dikembalikan dengan nama baru: {}", p.display())
-        }
-    }
-}
-
-fn restore_by_search(quarantine: &Quarantine, original: &Path) -> Result<(ActionStatus, String)> {
-    let records = quarantine.list()?;
-    let hit = records.iter().find(|r| r.original_path == original);
-    match hit {
-        Some(rec) => {
-            let rec = rec.clone();
-            match quarantine.restore_record(&rec) {
-                Ok(o) => Ok((ActionStatus::Done, describe_restore(o))),
-                Err(e) => Ok((
-                    ActionStatus::Failed,
-                    format!("Gagal dikembalikan: {}", short_err(&e.to_string())),
-                )),
-            }
-        }
-        None => Ok((
-            ActionStatus::Skipped,
-            "Dilewati: file karantina tidak ditemukan".to_string(),
-        )),
-    }
-}
-
-/// Find where a moved file actually ended up: exact `to`, or a suffixed sibling.
-fn locate_moved_file(from: &Path, to: &Path) -> Option<PathBuf> {
-    if to.exists() {
-        // Verify it is plausibly ours: same file name stem.
-        return Some(to.to_path_buf());
-    }
-    let parent = to.parent()?;
-    let file_name = to.file_name()?.to_str()?;
-    let (stem, ext) = match file_name.rfind('.') {
-        Some(i) if i > 0 => (&file_name[..i], Some(&file_name[i + 1..])),
-        _ => (file_name, None),
-    };
-    let from_size = std::fs::metadata(from).ok().map(|m| m.len());
-    let _ = from_size;
-    let mut best: Option<(PathBuf, std::time::SystemTime)> = None;
-    for n in 2..100u32 {
-        let candidate = match ext {
-            Some(e) => parent.join(format!("{stem} ({n}).{e}")),
-            None => parent.join(format!("{stem} ({n})")),
-        };
-        if candidate.exists() {
-            let mtime = std::fs::metadata(&candidate)
-                .and_then(|m| m.modified())
-                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-            // Most recently modified wins (it was moved by our apply).
-            if best.as_ref().map(|(_, t)| mtime > *t).unwrap_or(true) {
-                best = Some((candidate, mtime));
-            }
-        }
-    }
-    best.map(|(p, _)| p)
-}
-
-fn short_path(msg: &str) -> String {
-    msg.chars().take(80).collect()
+    Ok(directories)
 }
 
 fn short_err(msg: &str) -> String {
@@ -602,13 +692,6 @@ mod tests {
     use crate::rules::{OrganizeMode, RulesConfig};
     use crate::scan::{scan_folder, CancelFlag, ScanProgress};
     use std::fs;
-
-    fn collect_fingerprints(files: &[crate::scan::FileEntry]) -> HashMap<PathBuf, (u64, i64)> {
-        files
-            .iter()
-            .map(|f| (f.path.clone(), (f.size, f.mtime)))
-            .collect()
-    }
 
     #[test]
     fn apply_then_undo_restores_tree() {
@@ -640,12 +723,11 @@ mod tests {
         )
         .unwrap();
 
-        let fps = collect_fingerprints(&scanned.files);
         let ctx = ApplyContext {
             journal_conn: &journal_conn,
             quarantine: &quarantine,
             app_data_dir: &app_data,
-            fingerprints: &fps,
+            large_batch_approved: false,
         };
         let res = apply_plan(&plan, &ctx, &ApplyProgress::default(), &CancelFlag::new()).unwrap();
         assert!(!res.cancelled);
@@ -698,12 +780,11 @@ mod tests {
             1_700_000_000,
         )
         .unwrap();
-        let fps = collect_fingerprints(&scanned.files);
         let ctx = ApplyContext {
             journal_conn: &journal_conn,
             quarantine: &quarantine,
             app_data_dir: &app_data,
-            fingerprints: &fps,
+            large_batch_approved: false,
         };
 
         let ticks: Arc<std::sync::Mutex<Vec<ApplyTick>>> =
@@ -757,12 +838,11 @@ mod tests {
             1_700_000_000,
         )
         .unwrap();
-        let fps = collect_fingerprints(&scanned.files);
         let ctx = ApplyContext {
             journal_conn: &journal_conn,
             quarantine: &quarantine,
             app_data_dir: &app_data,
-            fingerprints: &fps,
+            large_batch_approved: false,
         };
         let res = apply_plan(&plan, &ctx, &ApplyProgress::default(), &CancelFlag::new()).unwrap();
         // The tampered file must not have been moved.
@@ -837,12 +917,11 @@ mod tests {
         )
         .unwrap();
 
-        let fps = collect_fingerprints(&scanned.files);
         let ctx = ApplyContext {
             journal_conn: &journal_conn,
             quarantine: &quarantine,
             app_data_dir: &app_data,
-            fingerprints: &fps,
+            large_batch_approved: false,
         };
 
         let res = apply_plan(&plan, &ctx, &ApplyProgress::default(), &CancelFlag::new()).unwrap();

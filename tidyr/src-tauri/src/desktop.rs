@@ -5,7 +5,6 @@
 //! Cancellation is cooperative through shared [`CancelFlag`] handles kept in
 //! managed state.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -216,20 +215,9 @@ async fn scan_folder_cmd(
             symlink_count: scanned.symlinks.len(),
             empty_count: scanned.empty_files.len(),
         };
-        // Persist the plan + fingerprints for the apply step.
-        let fps: HashMap<PathBuf, (u64, i64)> = scanned
-            .files
-            .iter()
-            .map(|f| (f.path.clone(), (f.size, f.mtime)))
-            .collect();
         std::fs::write(
             dir.join("last-plan.json"),
             serde_json::to_string(&outcome.plan).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
-        std::fs::write(
-            dir.join("last-fingerprints.json"),
-            serde_json::to_string(&fps).map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
         Ok::<_, String>(outcome)
@@ -319,13 +307,13 @@ async fn plan_needs_confirmation(app: AppHandle) -> Result<bool, String> {
 async fn preview_tree_cmd(app: AppHandle) -> Result<plan::PreviewTree, String> {
     let dir = app_data_dir(&app)?;
     let stored: plan::Plan = read_plan(&dir)?;
-    let fps = read_fingerprints(&dir)?;
-    let files: Vec<scan::FileEntry> = fps
-        .into_iter()
-        .map(|(path, (size, mtime))| scan::FileEntry {
-            path,
-            size,
-            mtime,
+    let files: Vec<scan::FileEntry> = stored
+        .fingerprints
+        .iter()
+        .map(|(path, snapshot)| scan::FileEntry {
+            path: path.clone(),
+            size: snapshot.size,
+            mtime: snapshot.mtime,
             is_readonly: false,
             file_id: None,
         })
@@ -338,10 +326,10 @@ async fn preview_tree_cmd(app: AppHandle) -> Result<plan::PreviewTree, String> {
 async fn apply_plan_cmd(
     app: AppHandle,
     state: State<'_, TaskState>,
+    confirmed_large_batch: bool,
 ) -> Result<apply::ApplyResult, String> {
     let dir = app_data_dir(&app)?;
     let stored: plan::Plan = read_plan(&dir)?;
-    let fps: HashMap<PathBuf, (u64, i64)> = read_fingerprints(&dir)?;
     let cancel = CancelFlag::new();
     *state
         .apply_cancel
@@ -356,7 +344,7 @@ async fn apply_plan_cmd(
             journal_conn: &journal_conn,
             quarantine: &q,
             app_data_dir: &dir,
-            fingerprints: &fps,
+            large_batch_approved: confirmed_large_batch,
         };
         let progress = apply::ApplyProgress {
             on_tick: Some(Box::new(move |tick: apply::ApplyTick| {
@@ -449,6 +437,7 @@ async fn purge_quarantine(
     app: AppHandle,
     retention_days: i64,
 ) -> Result<quarantine::PurgeReport, String> {
+    quarantine::validate_retention_days(retention_days).map_err(|e| e.to_string())?;
     let dir = app_data_dir(&app)?;
     let q = quarantine::Quarantine::open(&dir).map_err(|e| e.to_string())?;
     q.purge_expired(retention_days, quarantine::now_secs())
@@ -467,12 +456,6 @@ fn write_plan(dir: &std::path::Path, stored: &plan::Plan) -> Result<(), String> 
         serde_json::to_string(stored).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())
-}
-
-fn read_fingerprints(dir: &std::path::Path) -> Result<HashMap<PathBuf, (u64, i64)>, String> {
-    let data = std::fs::read_to_string(dir.join("last-fingerprints.json"))
-        .map_err(|_| "Data pindaian tidak ditemukan.".to_string())?;
-    serde_json::from_str(&data).map_err(|_| "Data pindaian rusak.".to_string())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -554,13 +537,20 @@ async fn get_settings(app: AppHandle) -> Result<Settings, String> {
     let dir = app_data_dir(&app)?;
     let path = dir.join("settings.json");
     match std::fs::read_to_string(&path) {
-        Ok(data) => serde_json::from_str(&data).map_err(|_| "Pengaturan rusak.".to_string()),
+        Ok(data) => {
+            let settings: Settings =
+                serde_json::from_str(&data).map_err(|_| "Pengaturan rusak.".to_string())?;
+            quarantine::validate_retention_days(settings.retention_days)
+                .map_err(|e| e.to_string())?;
+            Ok(settings)
+        }
         Err(_) => Ok(Settings::default()),
     }
 }
 
 #[tauri::command]
 async fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
+    quarantine::validate_retention_days(settings.retention_days).map_err(|e| e.to_string())?;
     let dir = app_data_dir(&app)?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     std::fs::write(

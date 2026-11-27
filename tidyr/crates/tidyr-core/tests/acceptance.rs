@@ -10,7 +10,7 @@
 //! NEVER run against real user folders: everything lives in tempdirs.
 
 use proptest::prelude::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,7 +21,7 @@ use tidyr_core::keeper::KeeperConfig;
 use tidyr_core::plan;
 use tidyr_core::quarantine::{self, Quarantine};
 use tidyr_core::rules::{OrganizeMode, RulesConfig};
-use tidyr_core::scan::{scan_folder, CancelFlag, FileEntry, ScanProgress};
+use tidyr_core::scan::{scan_folder, CancelFlag, ScanProgress};
 
 /// Deterministic pseudo-random bytes (xorshift64) so fixtures are stable.
 struct Rng(u64);
@@ -118,13 +118,6 @@ fn list_dirs(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn fingerprints_of(files: &[FileEntry]) -> HashMap<PathBuf, (u64, i64)> {
-    files
-        .iter()
-        .map(|f| (f.path.clone(), (f.size, f.mtime)))
-        .collect()
-}
-
 #[test]
 fn acceptance_plan_matches_ground_truth() {
     let dir = tempfile::tempdir().unwrap();
@@ -192,12 +185,11 @@ fn acceptance_apply_then_undo_restores_tree() {
         1_700_000_000,
     )
     .unwrap();
-    let fps = fingerprints_of(&scanned.files);
     let ctx = ApplyContext {
         journal_conn: &journal_conn,
         quarantine: &q,
         app_data_dir: &app_data,
-        fingerprints: &fps,
+        large_batch_approved: true,
     };
     let res = apply::apply_plan(
         &built,
@@ -256,12 +248,11 @@ fn acceptance_undo_restores_directories_not_just_files() {
     // already/a, already/a/b, already/a/b/c.
     assert_eq!(built.summary.empty_dirs, 4);
 
-    let fps = fingerprints_of(&scanned.files);
     let ctx = ApplyContext {
         journal_conn: &journal_conn,
         quarantine: &q,
         app_data_dir: &app_data,
-        fingerprints: &fps,
+        large_batch_approved: false,
     };
     let res = apply::apply_plan(
         &built,
@@ -342,21 +333,15 @@ fn crash_recovery_mid_apply_and_rollback() {
     )
     .unwrap();
 
-    let fps = fingerprints_of(&scanned.files);
-    let _ctx = ApplyContext {
-        journal_conn: &journal_conn,
-        quarantine: &q,
-        app_data_dir: &app_data,
-        fingerprints: &fps,
-    };
-
     // Simulate crash after applying partial actions:
     let sid = journal::begin_session(&journal_conn, root.to_str().unwrap()).unwrap();
     let first = &built.actions[0];
     let undo_data = match &first.action {
         plan::Action::Move { from, to } => {
+            let hash = quarantine::blake3_file(from).unwrap();
+            let size = fs::metadata(from).unwrap().len();
             quarantine::move_file(from, to).unwrap();
-            serde_json::json!({ "actual_dest": to })
+            serde_json::json!({ "actual_dest": to, "hash": hash, "size": size })
         }
         plan::Action::Quarantine { path, .. } => {
             let meta = fs::metadata(path).unwrap();
@@ -446,12 +431,11 @@ fn acceptance_cancel_mid_apply_leaves_consistent_and_undo_restores() {
 
     assert!(built.actions.len() >= 10);
 
-    let fps = fingerprints_of(&scanned.files);
     let ctx = ApplyContext {
         journal_conn: &journal_conn,
         quarantine: &q,
         app_data_dir: &app_data,
-        fingerprints: &fps,
+        large_batch_approved: false,
     };
 
     let cancel = CancelFlag::new();
@@ -528,10 +512,9 @@ proptest! {
             &root, &scanned.files, &scanned.empty_files, &scanned.dirs, &groups,
             OrganizeMode::ByType, &RulesConfig::default(), &KeeperConfig::default(), 1_700_000_000,
         ).unwrap();
-        let fps = fingerprints_of(&scanned.files);
         let ctx = ApplyContext {
             journal_conn: &journal_conn, quarantine: &q,
-            app_data_dir: &app_data, fingerprints: &fps,
+            app_data_dir: &app_data, large_batch_approved: false,
         };
         let res = apply::apply_plan(&built, &ctx, &apply::ApplyProgress::default(), &CancelFlag::new()).unwrap();
         prop_assert!(!res.cancelled);
@@ -630,4 +613,754 @@ fn bench_100k_files() {
             }
         }
     }
+}
+
+fn reviewed_plan(root: &Path) -> plan::Plan {
+    let scanned = scan_folder(root, &[], &ScanProgress::default(), &CancelFlag::new());
+    let groups = tidyr_core::dedupe::find_duplicates(&scanned.files, None);
+    plan::build_plan(
+        root,
+        &scanned.files,
+        &scanned.empty_files,
+        &scanned.dirs,
+        &groups,
+        OrganizeMode::ByType,
+        &RulesConfig::default(),
+        &KeeperConfig::default(),
+        quarantine::now_secs(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn safety_pending_moves_reconcile_before_after_link_copy_and_partial_copy() {
+    for phase in ["before", "moved", "linked", "copied", "partial"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("files");
+        let app_data = dir.path().join("appdata");
+        fs::create_dir(&root).unwrap();
+        let source = root.join("source.txt");
+        let destination = root.join("organized/source.txt");
+        fs::write(&source, b"reviewed payload").unwrap();
+        let before = snapshot_tree(&root);
+        let conn = journal::open(&app_data.join("journal.db")).unwrap();
+        let session = journal::begin_session(&conn, phase).unwrap();
+        let hash = quarantine::blake3_file(&source).unwrap();
+        journal::record_before(
+            &conn,
+            &session,
+            &plan::Action::Move {
+                from: source.clone(),
+                to: destination.clone(),
+            },
+            plan::Category::Rapikan,
+            &serde_json::json!({
+                "version": 1, "actual_dest": destination, "hash": hash,
+                "size": fs::metadata(&source).unwrap().len()
+            }),
+        )
+        .unwrap();
+        match phase {
+            "moved" => quarantine::move_file(&source, &destination).unwrap(),
+            "linked" | "copied" | "partial" => {
+                fs::create_dir_all(destination.parent().unwrap()).unwrap();
+                match phase {
+                    "linked" => fs::hard_link(&source, &destination).unwrap(),
+                    "copied" => {
+                        fs::copy(&source, &destination).unwrap();
+                    }
+                    _ => fs::write(&destination, b"partial").unwrap(),
+                }
+            }
+            _ => {}
+        }
+        // No completion write: reopen both stores as after process death.
+        drop(conn);
+        let conn = journal::open(&app_data.join("journal.db")).unwrap();
+        let q = Quarantine::open(&app_data).unwrap();
+        let outcomes = apply::undo_session(&conn, &q, &session).unwrap();
+        assert_eq!(outcomes.len(), 1);
+        if phase == "partial" {
+            assert_eq!(outcomes[0].status, apply::ActionStatus::Failed);
+            assert_eq!(fs::read(&source).unwrap(), b"reviewed payload");
+            assert_eq!(fs::read(&destination).unwrap(), b"partial");
+            assert_eq!(journal::interrupted_sessions(&conn).unwrap().len(), 1);
+        } else {
+            assert_eq!(outcomes[0].status, apply::ActionStatus::Done);
+            assert_eq!(snapshot_tree(&root), before);
+            let repeated = apply::undo_session(&conn, &q, &session).unwrap();
+            assert_eq!(repeated[0].status, apply::ActionStatus::Done);
+            assert_eq!(snapshot_tree(&root), before);
+        }
+    }
+}
+
+#[test]
+fn safety_apply_completion_failure_keeps_durable_inverse_and_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("files");
+    let app_data = dir.path().join("appdata");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("doc.txt"), b"reviewed payload").unwrap();
+    let before = snapshot_tree(&root);
+    let reviewed = reviewed_plan(&root);
+    let conn = journal::open(&app_data.join("journal.db")).unwrap();
+    let q = Quarantine::open(&app_data).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER deny_completion BEFORE UPDATE OF done ON entries
+         BEGIN SELECT RAISE(ABORT, 'completion unavailable'); END;",
+    )
+    .unwrap();
+    let ctx = ApplyContext {
+        journal_conn: &conn,
+        quarantine: &q,
+        app_data_dir: &app_data,
+        large_batch_approved: false,
+    };
+    assert!(apply::apply_plan(
+        &reviewed,
+        &ctx,
+        &apply::ApplyProgress::default(),
+        &CancelFlag::new()
+    )
+    .is_err());
+    let session = journal::interrupted_sessions(&conn).unwrap()[0].id.clone();
+    let entries = journal::session_entries(&conn, &session).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert!(!entries[0].done);
+    assert_eq!(entries[0].undo_data["hash"].as_str().unwrap().len(), 64);
+    let destination = PathBuf::from(entries[0].undo_data["actual_dest"].as_str().unwrap());
+    assert!(destination.exists());
+    assert!(!root.join("doc.txt").exists());
+    drop(conn);
+    drop(q);
+    let conn = journal::open(&app_data.join("journal.db")).unwrap();
+    let q = Quarantine::open(&app_data).unwrap();
+    let outcomes = apply::undo_session(&conn, &q, &session).unwrap();
+    assert_eq!(outcomes[0].status, apply::ActionStatus::Done);
+    assert_eq!(snapshot_tree(&root), before);
+}
+
+#[test]
+fn safety_reviewed_snapshot_survives_serialization_and_rejects_changes_or_missing_identity() {
+    for missing in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("files");
+        let app_data = dir.path().join("appdata");
+        fs::create_dir(&root).unwrap();
+        let source = root.join("doc.txt");
+        fs::write(&source, b"reviewed").unwrap();
+        fs::write(root.join("reviewed-copy.txt"), b"reviewed").unwrap();
+        let reviewed = reviewed_plan(&root);
+        let mut reviewed: plan::Plan =
+            serde_json::from_str(&serde_json::to_string(&reviewed).unwrap()).unwrap();
+        // Duplicate content already has a reviewed full hash, so even a
+        // same-size rewrite with a preserved mtime must fail closed.
+        reviewed
+            .actions
+            .retain(|action| action.action.target_path() == Some(source.as_path()));
+        if missing {
+            reviewed.fingerprints.clear();
+        } else {
+            let mtime =
+                filetime::FileTime::from_last_modification_time(&fs::metadata(&source).unwrap());
+            fs::write(&source, b"tampered").unwrap();
+            filetime::set_file_mtime(&source, mtime).unwrap();
+        }
+        let before = snapshot_tree(&root);
+        let conn = journal::open(&app_data.join("journal.db")).unwrap();
+        let q = Quarantine::open(&app_data).unwrap();
+        let ctx = ApplyContext {
+            journal_conn: &conn,
+            quarantine: &q,
+            app_data_dir: &app_data,
+            large_batch_approved: false,
+        };
+        let result = apply::apply_plan(
+            &reviewed,
+            &ctx,
+            &apply::ApplyProgress::default(),
+            &CancelFlag::new(),
+        )
+        .unwrap();
+        assert_eq!(result.files_moved, 0);
+        assert!(result
+            .outcomes
+            .iter()
+            .all(|o| o.status != apply::ActionStatus::Done));
+        assert_eq!(snapshot_tree(&root), before);
+        assert!(journal::session_entries(&conn, &result.session_id)
+            .unwrap()
+            .is_empty());
+    }
+}
+
+#[test]
+fn safety_keeper_must_survive_even_in_custom_cross_category_plans() {
+    for mode in [
+        "all_quarantined",
+        "keeper_changed",
+        "alias_only",
+        "keeper_moved_first",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("files");
+        let app_data = dir.path().join("appdata");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("a.txt"), b"same bytes").unwrap();
+        fs::write(root.join("b.txt"), b"same bytes").unwrap();
+        let mut reviewed = reviewed_plan(&root);
+        let group = reviewed.dup_groups[0].clone();
+        let keeper = group.files[group.keeper].path.clone();
+        let duplicate = group.files[1 - group.keeper].path.clone();
+        reviewed
+            .actions
+            .retain(|a| matches!(a.action, plan::Action::Quarantine { .. }));
+        match mode {
+            "all_quarantined" => reviewed.actions.push(plan::PlanAction {
+                id: "custom-installer".to_string(),
+                action: plan::Action::Quarantine {
+                    path: keeper.clone(),
+                    reason: String::new(),
+                },
+                category: plan::Category::Installer,
+                reason: String::new(),
+                bytes_affected: 10,
+                enabled: true,
+                group_id: None,
+            }),
+            "keeper_changed" => fs::write(&keeper, b"other data").unwrap(),
+            "alias_only" => {
+                reviewed.fingerprints.remove(&keeper);
+                let alias = root.join(".").join(duplicate.file_name().unwrap());
+                let identity = reviewed.fingerprints[&duplicate].clone();
+                reviewed.fingerprints.insert(alias, identity);
+            }
+            "keeper_moved_first" => reviewed.actions.insert(
+                0,
+                plan::PlanAction {
+                    id: "move-keeper".to_string(),
+                    action: plan::Action::Move {
+                        from: keeper.clone(),
+                        to: root.join("kept/keeper.txt"),
+                    },
+                    category: plan::Category::Rapikan,
+                    reason: String::new(),
+                    bytes_affected: 10,
+                    enabled: true,
+                    group_id: None,
+                },
+            ),
+            _ => unreachable!(),
+        }
+        // The executor must enforce the invariant even without group metadata.
+        reviewed.dup_groups.clear();
+        for action in &mut reviewed.actions {
+            action.group_id = None;
+        }
+        let reviewed: plan::Plan =
+            serde_json::from_str(&serde_json::to_string(&reviewed).unwrap()).unwrap();
+        let before = snapshot_tree(&root);
+        let conn = journal::open(&app_data.join("journal.db")).unwrap();
+        let q = Quarantine::open(&app_data).unwrap();
+        let ctx = ApplyContext {
+            journal_conn: &conn,
+            quarantine: &q,
+            app_data_dir: &app_data,
+            large_batch_approved: false,
+        };
+        let result = apply::apply_plan(
+            &reviewed,
+            &ctx,
+            &apply::ApplyProgress::default(),
+            &CancelFlag::new(),
+        )
+        .unwrap();
+        if mode == "keeper_moved_first" {
+            assert_eq!(result.files_quarantined, 1);
+            assert!(root.join("kept/keeper.txt").exists());
+            assert!(apply::undo_session(&conn, &q, &result.session_id)
+                .unwrap()
+                .iter()
+                .all(|outcome| outcome.status == apply::ActionStatus::Done));
+            assert_eq!(snapshot_tree(&root), before);
+        } else {
+            assert_eq!(result.files_quarantined, 0);
+            assert_eq!(snapshot_tree(&root), before);
+            assert!(q.list().unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+fn safety_undo_rejects_same_size_replacement_and_never_guesses_siblings() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("files");
+    let app_data = dir.path().join("appdata");
+    fs::create_dir(&root).unwrap();
+    let source = root.join("doc.txt");
+    let destination = root.join("sorted/doc.txt");
+    fs::write(&source, b"original").unwrap();
+    let hash = quarantine::blake3_file(&source).unwrap();
+    let conn = journal::open(&app_data.join("journal.db")).unwrap();
+    let q = Quarantine::open(&app_data).unwrap();
+    let session = journal::begin_session(&conn, "identity").unwrap();
+    let id = journal::record_before(
+        &conn,
+        &session,
+        &plan::Action::Move {
+            from: source.clone(),
+            to: destination.clone(),
+        },
+        plan::Category::Rapikan,
+        &serde_json::json!({"actual_dest": destination, "hash": hash, "size": 8}),
+    )
+    .unwrap();
+    quarantine::move_file(&source, &destination).unwrap();
+    journal::mark_done(&conn, id).unwrap();
+    fs::write(&destination, b"impostor").unwrap();
+    fs::write(root.join("sorted/doc (2).txt"), b"original").unwrap();
+    let before = snapshot_tree(&root);
+    let outcomes = apply::undo_session(&conn, &q, &session).unwrap();
+    assert_eq!(outcomes[0].status, apply::ActionStatus::Failed);
+    assert_eq!(snapshot_tree(&root), before);
+    assert!(!source.exists());
+}
+
+#[test]
+fn safety_legacy_move_without_hash_is_readable_but_never_blindly_replayed() {
+    let dir = tempfile::tempdir().unwrap();
+    let app_data = dir.path().join("appdata");
+    let source = dir.path().join("old.txt");
+    let destination = dir.path().join("new.txt");
+    fs::write(&destination, b"not proven to be the old file").unwrap();
+    let conn = journal::open(&app_data.join("journal.db")).unwrap();
+    let q = Quarantine::open(&app_data).unwrap();
+    let session = journal::begin_session(&conn, "old").unwrap();
+    let id = journal::record_before(
+        &conn,
+        &session,
+        &plan::Action::Move {
+            from: source.clone(),
+            to: destination.clone(),
+        },
+        plan::Category::Rapikan,
+        &serde_json::json!({"actual_dest": destination}),
+    )
+    .unwrap();
+    journal::mark_done(&conn, id).unwrap();
+    assert_eq!(journal::session_entries(&conn, &session).unwrap().len(), 1);
+    let outcomes = apply::undo_session(&conn, &q, &session).unwrap();
+    assert_eq!(outcomes[0].status, apply::ActionStatus::Failed);
+    assert!(!source.exists());
+    assert_eq!(
+        fs::read(&destination).unwrap(),
+        b"not proven to be the old file"
+    );
+    assert_eq!(
+        journal::list_sessions(&conn).unwrap()[0].status,
+        journal::SessionStatus::InProgress
+    );
+}
+
+#[test]
+fn safety_corrupt_action_category_or_inverse_json_errors_before_undo() {
+    for column in ["action", "category", "undo_data"] {
+        let dir = tempfile::tempdir().unwrap();
+        let app_data = dir.path().join("appdata");
+        let conn = journal::open(&app_data.join("journal.db")).unwrap();
+        let q = Quarantine::open(&app_data).unwrap();
+        let session = journal::begin_session(&conn, "corrupt").unwrap();
+        let path = dir.path().join("must-not-be-created");
+        let id = journal::record_before(
+            &conn,
+            &session,
+            &plan::Action::DeleteEmptyDir { path: path.clone() },
+            plan::Category::FolderKosong,
+            &serde_json::json!({}),
+        )
+        .unwrap();
+        journal::mark_done(&conn, id).unwrap();
+        conn.execute(
+            &format!("UPDATE entries SET {column} = '{{bad-json' WHERE id = ?1"),
+            [id],
+        )
+        .unwrap();
+        assert!(journal::session_entries(&conn, &session).is_err());
+        assert!(apply::undo_session(&conn, &q, &session).is_err());
+        assert!(!path.exists());
+    }
+}
+
+#[test]
+fn safety_large_batch_requires_explicit_approval_and_counts_moves() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("files");
+    let app_data = dir.path().join("appdata");
+    fs::create_dir(&root).unwrap();
+    for index in 0..52 {
+        fs::write(
+            root.join(format!("copy-{index}.txt")),
+            b"same reviewed content",
+        )
+        .unwrap();
+    }
+    let reviewed = reviewed_plan(&root);
+    assert!(plan::needs_confirmation(&reviewed));
+    let before = snapshot_tree(&root);
+    let conn = journal::open(&app_data.join("journal.db")).unwrap();
+    let q = Quarantine::open(&app_data).unwrap();
+    let mut ctx = ApplyContext {
+        journal_conn: &conn,
+        quarantine: &q,
+        app_data_dir: &app_data,
+        large_batch_approved: false,
+    };
+    assert!(apply::apply_plan(
+        &reviewed,
+        &ctx,
+        &apply::ApplyProgress::default(),
+        &CancelFlag::new()
+    )
+    .is_err());
+    assert!(journal::list_sessions(&conn).unwrap().is_empty());
+    assert_eq!(snapshot_tree(&root), before);
+    ctx.large_batch_approved = true;
+    let result = apply::apply_plan(
+        &reviewed,
+        &ctx,
+        &apply::ApplyProgress::default(),
+        &CancelFlag::new(),
+    )
+    .unwrap();
+    assert_eq!(result.files_quarantined, 51);
+    assert!(apply::undo_session(&conn, &q, &result.session_id)
+        .unwrap()
+        .iter()
+        .all(|outcome| outcome.status == apply::ActionStatus::Done));
+    assert_eq!(snapshot_tree(&root), before);
+    let mut moves = reviewed_plan(&root);
+    moves
+        .actions
+        .retain(|a| matches!(a.action, plan::Action::Move { .. }));
+    moves.actions[0].bytes_affected = 1024 * 1024 * 1024 + 1;
+    ctx.large_batch_approved = false;
+    assert!(
+        plan::needs_confirmation(&moves),
+        "moves also count toward 1 GiB"
+    );
+    assert!(apply::apply_plan(
+        &moves,
+        &ctx,
+        &apply::ApplyProgress::default(),
+        &CancelFlag::new()
+    )
+    .is_err());
+    assert_eq!(snapshot_tree(&root), before);
+    assert!(!plan::batch_needs_confirmation(50, 1024 * 1024 * 1024));
+    assert!(plan::batch_needs_confirmation(51, 0));
+    assert!(plan::batch_needs_confirmation(0, 1024 * 1024 * 1024 + 1));
+}
+
+#[test]
+fn safety_journal_failures_propagate_before_apply_and_undo_mutations() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("files");
+    let app_data = dir.path().join("appdata");
+    fs::create_dir(&root).unwrap();
+    let source = root.join("doc.txt");
+    fs::write(&source, b"reviewed").unwrap();
+    let reviewed = reviewed_plan(&root);
+    let conn = journal::open(&app_data.join("journal.db")).unwrap();
+    let q = Quarantine::open(&app_data).unwrap();
+    let ctx = ApplyContext {
+        journal_conn: &conn,
+        quarantine: &q,
+        app_data_dir: &app_data,
+        large_batch_approved: false,
+    };
+    conn.execute_batch(
+        "CREATE TRIGGER deny_entry BEFORE INSERT ON entries
+         BEGIN SELECT RAISE(ABORT, 'journal unavailable'); END;",
+    )
+    .unwrap();
+    assert!(apply::apply_plan(
+        &reviewed,
+        &ctx,
+        &apply::ApplyProgress::default(),
+        &CancelFlag::new()
+    )
+    .is_err());
+    assert_eq!(fs::read(&source).unwrap(), b"reviewed");
+    conn.execute_batch("DROP TRIGGER deny_entry;").unwrap();
+    let result = apply::apply_plan(
+        &reviewed,
+        &ctx,
+        &apply::ApplyProgress::default(),
+        &CancelFlag::new(),
+    )
+    .unwrap();
+    assert!(!source.exists());
+    let before = snapshot_tree(&root);
+    conn.execute_batch(
+        "CREATE TRIGGER deny_inverse BEFORE UPDATE OF undo_data ON entries
+         BEGIN SELECT RAISE(ABORT, 'inverse unavailable'); END;",
+    )
+    .unwrap();
+    assert!(apply::undo_session(&conn, &q, &result.session_id).is_err());
+    assert_eq!(
+        snapshot_tree(&root),
+        before,
+        "restore must not precede its durable inverse"
+    );
+    conn.execute_batch("DROP TRIGGER deny_inverse;").unwrap();
+    assert!(apply::undo_session(&conn, &q, &result.session_id)
+        .unwrap()
+        .iter()
+        .all(|outcome| outcome.status == apply::ActionStatus::Done));
+    assert_eq!(fs::read(&source).unwrap(), b"reviewed");
+}
+
+#[test]
+fn safety_quarantine_completion_failure_recovers_pending_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("files");
+    let app_data = dir.path().join("appdata");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("a.txt"), b"same reviewed bytes").unwrap();
+    fs::write(root.join("b.txt"), b"same reviewed bytes").unwrap();
+    let before = snapshot_tree(&root);
+    let reviewed = reviewed_plan(&root);
+    let conn = journal::open(&app_data.join("journal.db")).unwrap();
+    let q = Quarantine::open(&app_data).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER deny_completion BEFORE UPDATE OF done ON entries
+         BEGIN SELECT RAISE(ABORT, 'completion unavailable'); END;",
+    )
+    .unwrap();
+    let ctx = ApplyContext {
+        journal_conn: &conn,
+        quarantine: &q,
+        app_data_dir: &app_data,
+        large_batch_approved: false,
+    };
+    assert!(apply::apply_plan(
+        &reviewed,
+        &ctx,
+        &apply::ApplyProgress::default(),
+        &CancelFlag::new()
+    )
+    .is_err());
+    let session = journal::interrupted_sessions(&conn).unwrap()[0].id.clone();
+    let entries = journal::session_entries(&conn, &session).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert!(!entries[0].done);
+    let record = q
+        .get(entries[0].undo_data["quarantine_id"].as_i64().unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(!record.original_path.exists());
+    assert!(record.stored_path.exists());
+    drop(conn);
+    drop(q);
+    let conn = journal::open(&app_data.join("journal.db")).unwrap();
+    let q = Quarantine::open(&app_data).unwrap();
+    assert!(apply::undo_session(&conn, &q, &session)
+        .unwrap()
+        .iter()
+        .all(|outcome| outcome.status == apply::ActionStatus::Done));
+    assert_eq!(snapshot_tree(&root), before);
+    assert!(q.list().unwrap().is_empty());
+}
+
+#[test]
+fn safety_exact_inverse_preserves_preexisting_directories_and_collision_occupants() {
+    for occupied in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("files");
+        let app_data = dir.path().join("appdata");
+        fs::create_dir_all(root.join("sorted")).unwrap();
+        let source = root.join("doc.txt");
+        let requested = root.join("sorted/doc.txt");
+        fs::write(&source, b"reviewed payload").unwrap();
+        if occupied {
+            fs::write(&requested, b"unrelated occupant").unwrap();
+        }
+        let before = snapshot_tree(&root);
+        let before_dirs = list_dirs(&root);
+        let mut reviewed = reviewed_plan(&root);
+        reviewed.actions = vec![plan::PlanAction {
+            id: "custom-move".to_string(),
+            action: plan::Action::Move {
+                from: source.clone(),
+                to: requested.clone(),
+            },
+            category: plan::Category::Rapikan,
+            reason: String::new(),
+            bytes_affected: 16,
+            enabled: true,
+            group_id: None,
+        }];
+        let conn = journal::open(&app_data.join("journal.db")).unwrap();
+        let q = Quarantine::open(&app_data).unwrap();
+        let ctx = ApplyContext {
+            journal_conn: &conn,
+            quarantine: &q,
+            app_data_dir: &app_data,
+            large_batch_approved: false,
+        };
+        let result = apply::apply_plan(
+            &reviewed,
+            &ctx,
+            &apply::ApplyProgress::default(),
+            &CancelFlag::new(),
+        )
+        .unwrap();
+        assert_eq!(result.files_moved, 1);
+        let entries = journal::session_entries(&conn, &result.session_id).unwrap();
+        let actual = PathBuf::from(entries[0].undo_data["actual_dest"].as_str().unwrap());
+        assert_eq!(actual == requested, !occupied);
+        assert_eq!(fs::read(&actual).unwrap(), b"reviewed payload");
+        assert!(apply::undo_session(&conn, &q, &result.session_id)
+            .unwrap()
+            .iter()
+            .all(|outcome| outcome.status == apply::ActionStatus::Done));
+        assert_eq!(snapshot_tree(&root), before);
+        assert_eq!(list_dirs(&root), before_dirs);
+    }
+}
+
+#[test]
+fn safety_legacy_quarantine_without_entry_hash_uses_verified_session_mapping() {
+    let dir = tempfile::tempdir().unwrap();
+    let app_data = dir.path().join("appdata");
+    let source = dir.path().join("original.txt");
+    fs::write(&source, b"historical bytes").unwrap();
+    let conn = journal::open(&app_data.join("journal.db")).unwrap();
+    let q = Quarantine::open(&app_data).unwrap();
+    let session = journal::begin_session(&conn, "legacy").unwrap();
+    let rec = q.quarantine_file(&source, 16, 123, &session).unwrap();
+    let id = journal::record_before(
+        &conn,
+        &session,
+        &plan::Action::Quarantine {
+            path: source.clone(),
+            reason: String::new(),
+        },
+        plan::Category::Duplikat,
+        &serde_json::json!({}),
+    )
+    .unwrap();
+    journal::mark_done(&conn, id).unwrap();
+    let outcomes = apply::undo_session(&conn, &q, &session).unwrap();
+    assert_eq!(outcomes[0].status, apply::ActionStatus::Done);
+    assert_eq!(fs::read(&source).unwrap(), b"historical bytes");
+    assert!(!rec.stored_path.exists());
+    assert!(q.list().unwrap().is_empty());
+}
+
+#[test]
+fn safety_plan_reuses_duplicate_hashes_and_captures_unique_inverse_only_at_apply() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("files");
+    let app_data = dir.path().join("appdata");
+    fs::create_dir(&root).unwrap();
+    let unique = root.join("unique.txt");
+    fs::write(&unique, b"unique reviewed metadata").unwrap();
+    fs::write(root.join("a.txt"), b"matching duplicate").unwrap();
+    fs::write(root.join("b.txt"), b"matching duplicate").unwrap();
+    let before = snapshot_tree(&root);
+    let mut reviewed = reviewed_plan(&root);
+    assert!(reviewed.fingerprints[&unique].hash.is_none());
+    for group in &reviewed.dup_groups {
+        for file in &group.files {
+            assert_eq!(
+                reviewed.fingerprints[&file.path].hash.as_deref(),
+                Some(group.hash.as_str())
+            );
+        }
+    }
+    reviewed
+        .actions
+        .retain(|action| action.action.target_path() == Some(unique.as_path()));
+    let reviewed: plan::Plan =
+        serde_json::from_str(&serde_json::to_string(&reviewed).unwrap()).unwrap();
+    let expected_hash = quarantine::blake3_file(&unique).unwrap();
+    let conn = journal::open(&app_data.join("journal.db")).unwrap();
+    let q = Quarantine::open(&app_data).unwrap();
+    let ctx = ApplyContext {
+        journal_conn: &conn,
+        quarantine: &q,
+        app_data_dir: &app_data,
+        large_batch_approved: false,
+    };
+    let result = apply::apply_plan(
+        &reviewed,
+        &ctx,
+        &apply::ApplyProgress::default(),
+        &CancelFlag::new(),
+    )
+    .unwrap();
+    assert_eq!(result.files_moved, 1);
+    let entries = journal::session_entries(&conn, &result.session_id).unwrap();
+    assert_eq!(
+        entries[0].undo_data["hash"].as_str(),
+        Some(expected_hash.as_str())
+    );
+    assert!(apply::undo_session(&conn, &q, &result.session_id)
+        .unwrap()
+        .iter()
+        .all(|outcome| outcome.status == apply::ActionStatus::Done));
+    assert_eq!(snapshot_tree(&root), before);
+}
+
+#[test]
+fn safety_bounded_apply_undo_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("files");
+    let app_data = dir.path().join("appdata");
+    fs::create_dir_all(&root).unwrap();
+    for index in 0..100 {
+        fs::write(
+            root.join(format!("doc-{index}.txt")),
+            format!("unique payload {index}"),
+        )
+        .unwrap();
+    }
+    for index in 0..10 {
+        fs::write(
+            root.join(format!("copy-{index}.txt")),
+            format!("unique payload {index}"),
+        )
+        .unwrap();
+    }
+    let before = snapshot_tree(&root);
+    let start = std::time::Instant::now();
+    let reviewed = reviewed_plan(&root);
+    let plan_elapsed = start.elapsed();
+    let conn = journal::open(&app_data.join("journal.db")).unwrap();
+    let q = Quarantine::open(&app_data).unwrap();
+    let ctx = ApplyContext {
+        journal_conn: &conn,
+        quarantine: &q,
+        app_data_dir: &app_data,
+        large_batch_approved: false,
+    };
+    let start = std::time::Instant::now();
+    let result = apply::apply_plan(
+        &reviewed,
+        &ctx,
+        &apply::ApplyProgress::default(),
+        &CancelFlag::new(),
+    )
+    .unwrap();
+    let apply_elapsed = start.elapsed();
+    let start = std::time::Instant::now();
+    let outcomes = apply::undo_session(&conn, &q, &result.session_id).unwrap();
+    let undo_elapsed = start.elapsed();
+    assert!(outcomes
+        .iter()
+        .all(|outcome| outcome.status == apply::ActionStatus::Done));
+    assert_eq!(snapshot_tree(&root), before);
+    println!("110-file plan={plan_elapsed:?} apply={apply_elapsed:?} undo={undo_elapsed:?}");
 }

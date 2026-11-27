@@ -58,6 +58,7 @@ export interface PlanSummary {
 
 export interface Plan {
   root: string;
+  fingerprints: Record<string, { size: number; mtime: number; hash: string | null }>;
   actions: PlanAction[];
   dup_groups: PlanDupGroup[];
   summary: PlanSummary;
@@ -204,6 +205,7 @@ try {
 function createSamplePlan(root: string): Plan {
   return {
     root,
+    fingerprints: {},
     actions: [
       {
         id: "dup-0-q1",
@@ -521,8 +523,8 @@ export const api = {
     }
     return { root: p.root, dirs };
   },
-  applyPlan: async (): Promise<ApplyResult> => {
-    if (isTauri()) return invoke<ApplyResult>("apply_plan_cmd");
+  applyPlan: async (confirmedLargeBatch = false): Promise<ApplyResult> => {
+    if (isTauri()) return invoke<ApplyResult>("apply_plan_cmd", { confirmedLargeBatch });
     await delay(800);
     return {
       session_id: "demo-session-web",

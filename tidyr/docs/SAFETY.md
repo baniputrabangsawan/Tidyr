@@ -38,9 +38,9 @@ Tauri shell and the CLI inherit them automatically.
 
 ### 3. No action may overwrite an existing file
 
-- `move_file` checks `to.exists()` BEFORE `rename` (rename(2) silently
-  replaces on Unix). The cross-volume copy fallback opens the destination
-  with `create_new`.
+- `move_file` uses atomic no-replace hard linking, with verified `create_new`
+  copies where linking is unavailable. A destination collision is never
+  permission to truncate an existing file.
 - Organization moves auto-suffix (`name (2).ext`); restores suffix when the
   original path is occupied.
 - Enforced by:
@@ -51,11 +51,17 @@ Tauri shell and the CLI inherit them automatically.
   - `rules::tests::conflict_suffixing`
 ### 4. All operations are journaled before execution and are reversible
 
-- `record_before` runs BEFORE every action; `mark_done` only after success.
-  Moves record their `actual_dest` (post-suffix) so undo moves back exactly
-  the right file even when siblings share a name. Quarantines record the
-  quarantine row id by entry id (never by filename LIKE-match).
-- Interrupted (`in_progress`) sessions are listed on startup for rollback.
+- Exact destinations, verified inverse hashes, and directory ownership are
+  persisted before mutation. Pending entries are reconciled from verified
+  source/destination identities rather than dropped because `done` is false.
+- Quarantine mappings precede moves; direct suffixed restores retain their
+  chosen destination until the mapping is safely removed.
+- Journal write errors propagate and unresolved sessions remain `InProgress`.
+- Legacy move records without a provable content identity are readable but
+  cannot authorize a guessed restore.
+- Journal and quarantine databases retain WAL `synchronous=NORMAL`, matching
+  the existing process-death recovery contract. This is not a guarantee
+  against sudden power loss or storage hardware failure.
 - Enforced by:
   - `journal::tests::write_ahead_and_recovery`
   - `journal::tests::entries_roundtrip_in_order`
@@ -63,6 +69,10 @@ Tauri shell and the CLI inherit them automatically.
   - `acceptance crash_recovery_mid_apply_and_rollback`
   - `acceptance acceptance_cancel_mid_apply_leaves_consistent_and_undo_restores`
   - `acceptance acceptance_apply_then_undo_restores_tree`
+  - `tests/acceptance.rs::safety_pending_moves_reconcile_before_after_link_copy_and_partial_copy`
+  - `tests/acceptance.rs::safety_apply_completion_failure_keeps_durable_inverse_and_recovers`
+  - `tests/acceptance.rs::safety_journal_failures_propagate_before_apply_and_undo_mutations`
+  - `quarantine::safety_regressions::safety_quarantine_mapping_is_durable_before_move_and_recovers_pending_states`
 ### 5. Dry-run is the default
 
 - `scan` only reads; `plan::build_plan` is a pure function of scan results.
@@ -89,9 +99,55 @@ Tauri shell and the CLI inherit them automatically.
   - `safety::tests::allows_normal_folder`
   - `safety::tests::macos_temp_and_system_paths_behavior`
   - `scan::tests::honors_excluded_folders`
+  - `safety::tests` also exercises missing descendants beneath symlink
+    ancestors and rejects unresolved or inaccessible authority.
 ## Other hardening
 
 - No `unwrap()`/`expect()` in non-test code paths that touch user data
   (error paths return `Error` with Indonesian UI strings produced upstream).
 - File content is never held fully in memory (streaming hash/copy).
 - Logs carry counts and error kinds, not full file paths.
+
+## Android SAF recovery authority
+
+- Native storage errors and revoked grants are never interpreted as proof of
+  absence. Only successful provider listings may report a vacant source or
+  destination during reconciliation.
+- Interrupted move, restore, and purge directions are retained in the existing
+  operation payload. Recovery observes and verifies locations/content; it never
+  replays a potentially completed native mutation.
+- Both locations occupied, both missing after a move, or changed content remain
+  `Unknown`. They never become a successful restore based on a matching name.
+- A recovered move starts retention no earlier than its verified recovery time
+  when its original completion time was not committed.
+- Quarantine authority requires a freshly verified keeper that the reviewed
+  plan does not select for quarantine in another category.
+- Native mutation consent and folder grants remain separate: FileBackend work
+  must not replace MediaStore consent with filesystem-like authority.
+- Regression coverage in `saf::tests`:
+  - `interrupted_move_is_recovered_without_replaying_or_shortening_retention`
+  - `ambiguous_or_changed_provider_observations_never_authorize_restore`
+  - `interrupted_restore_and_denied_move_recover_from_verified_locations`
+  - `interrupted_purge_requires_a_preexisting_validated_purge_intent`
+  - `missing_or_changed_keeper_blocks_quarantine_before_mutation_authority`
+
+## Reviewed snapshots, retention, and approval
+
+- The plan stores scan-time size/mtime and reuses already-known duplicate
+  hashes. Unique-file inverse hashes are captured only at an approved
+  mutation, not by eagerly hashing all scan results.
+- CLI apply consumes that reviewed plan; it never substitutes a fresh scan.
+- A missing required file snapshot fails closed. Keepers must still match
+  their reviewed identity before any matching source is quarantined.
+- Core purge validates retention within 1–3650 days before computing a cutoff;
+  SAF retains its separate minimum of 30 days.
+- More than 50 quarantine actions or more than 1 GiB across all selected
+  actions requires explicit approval in core, including CLI and Android.
+- Relevant regressions:
+  - `safety_reviewed_snapshot_survives_serialization_and_rejects_changes_or_missing_identity`
+  - `safety_plan_reuses_duplicate_hashes_and_captures_unique_inverse_only_at_apply`
+  - `safety_keeper_must_survive_even_in_custom_cross_category_plans`
+  - `safety_purge_rejects_out_of_bounds_and_overflow_without_deleting`
+  - `safety_restore_checks_full_hash_not_size_at_original_or_store`
+  - `safety_corrupt_action_category_or_inverse_json_errors_before_undo`
+  - `safety_large_batch_requires_explicit_approval_and_counts_moves`

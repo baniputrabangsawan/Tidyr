@@ -140,6 +140,15 @@ impl PlanSummary {
     }
 }
 
+/// Scan-reviewed metadata, plus the full hash already established for duplicate
+/// candidates. Unique files are hashed only immediately before approved mutation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileSnapshot {
+    pub size: u64,
+    pub mtime: i64,
+    pub hash: Option<String>,
+}
+
 /// A complete, approvable plan. Dry-run by construction: building it only
 /// reads the filesystem (plus the hash cache).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -148,6 +157,8 @@ pub struct Plan {
     pub actions: Vec<PlanAction>,
     pub dup_groups: Vec<PlanDupGroup>,
     pub summary: PlanSummary,
+    #[serde(default)]
+    pub fingerprints: BTreeMap<PathBuf, FileSnapshot>,
 }
 
 impl Plan {
@@ -240,10 +251,28 @@ pub fn build_plan(
         root: root.to_path_buf(),
         ..Default::default()
     };
+    for file in files {
+        // Planning does not read file contents: dedupe owns candidate hashing.
+        plan.fingerprints.insert(
+            file.path.clone(),
+            FileSnapshot {
+                size: file.size,
+                mtime: file.mtime,
+                hash: None,
+            },
+        );
+    }
 
     // Duplicate groups -> quarantine actions for non-keepers.
     let mut keepers = Vec::with_capacity(groups.len());
     for (gi, g) in groups.iter().enumerate() {
+        for file in &g.files {
+            if let Some(snapshot) = plan.fingerprints.get_mut(&file.path) {
+                if snapshot.size == file.size && snapshot.mtime == file.mtime {
+                    snapshot.hash = Some(g.hash.clone());
+                }
+            }
+        }
         let (keeper, reason) = keeper::recommend(g, keeper_config, now_secs)?;
         keepers.push(keeper);
         let gid = format!("dup-{gi}");
@@ -551,14 +580,25 @@ pub fn preview_tree(root: &Path, files: &[FileEntry], plan: &Plan) -> PreviewTre
 /// Large destructive batches need explicit confirmation:
 /// > 50 quarantine actions or > 1 GB affected.
 pub fn needs_confirmation(plan: &Plan) -> bool {
-    let q: Vec<&PlanAction> = plan
-        .enabled_actions()
-        .filter(|a| matches!(a.action, Action::Quarantine { .. }))
-        .collect();
-    if q.len() > 50 {
-        return true;
+    let mut quarantines = 0usize;
+    let mut bytes = 0u64;
+    for action in plan.enabled_actions() {
+        if matches!(action.action, Action::Quarantine { .. }) {
+            quarantines += 1;
+        }
+        let recorded = action
+            .action
+            .target_path()
+            .and_then(|path| plan.fingerprints.get(path))
+            .map(|snapshot| snapshot.size)
+            .unwrap_or(0);
+        bytes = bytes.saturating_add(action.bytes_affected.max(recorded));
     }
-    q.iter().map(|a| a.bytes_affected).sum::<u64>() > 1024 * 1024 * 1024
+    batch_needs_confirmation(quarantines, bytes)
+}
+
+pub fn batch_needs_confirmation(quarantines: usize, affected_bytes: u64) -> bool {
+    quarantines > 50 || affected_bytes > 1024 * 1024 * 1024
 }
 
 #[cfg(test)]

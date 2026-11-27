@@ -461,6 +461,7 @@ pub async fn mobile_apply(
     app: AppHandle,
     plan_id: String,
     revision: u64,
+    confirmed_large_batch: bool,
 ) -> Result<Operation, String> {
     worker(app, move |app, tasks, cancel| {
         let mut plan = tasks
@@ -472,6 +473,16 @@ pub async fn mobile_apply(
         plan.validate().map_err(|e| e.to_string())?;
         if plan.id != plan_id || plan.revision != revision {
             return Err("Rencana telah berubah. Tinjau ulang.".into());
+        }
+        let selected = plan.actions.iter().filter(|action| action.enabled);
+        let (count, bytes) = selected.fold((0usize, 0u64), |(count, bytes), action| {
+            (
+                count + 1,
+                bytes.saturating_add(plan.items[action.index].size),
+            )
+        });
+        if tidyr_core::plan::batch_needs_confirmation(count, bytes) && !confirmed_large_batch {
+            return Err("large-batch-confirmation-required".into());
         }
         // Every keeper needs the same hash proof as its nonkeeper members.
         let reader = NativeReader(app.clone());

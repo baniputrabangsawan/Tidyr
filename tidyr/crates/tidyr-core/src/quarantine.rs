@@ -61,6 +61,7 @@ impl Quarantine {
         let dir = app_data_dir.join("quarantine");
         fs::create_dir_all(dir.join("files"))?;
         let conn = Connection::open(dir.join("quarantine.db"))?;
+        // Match the journal's process-death contract, not power-loss durability.
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
@@ -75,6 +76,14 @@ impl Quarantine {
                 quarantined_at INTEGER NOT NULL
             );",
         )?;
+        let columns = {
+            let mut stmt = conn.prepare("PRAGMA table_info(records)")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        if !columns.iter().any(|name| name == "restore_path") {
+            conn.execute("ALTER TABLE records ADD COLUMN restore_path TEXT", [])?;
+        }
         Ok(Self { dir, conn })
     }
 
@@ -90,14 +99,27 @@ impl Quarantine {
         mtime: i64,
         session_id: &str,
     ) -> Result<QuarantineRecord> {
-        let meta = fs::metadata(path).map_err(|_| Error::ChangedSinceScan(path.to_path_buf()))?;
-        if meta.len() != size {
+        let rec = self.prepare_file(path, size, mtime, session_id)?;
+        self.execute_prepared(&rec)?;
+        Ok(rec)
+    }
+
+    /// Persist the exact mapping and identity before the original can move.
+    /// Pending records remain visible and can be restored after process death.
+    pub(crate) fn prepare_file(
+        &self,
+        path: &Path,
+        size: u64,
+        mtime: i64,
+        session_id: &str,
+    ) -> Result<QuarantineRecord> {
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.is_file() || meta.len() != size {
             return Err(Error::ChangedSinceScan(path.to_path_buf()));
         }
         let hash = blake3_file(path)?;
         let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
         let stored = self.unique_stored_name(file_name)?;
-        move_file(path, &stored)?;
         let now = now_secs();
         self.conn.execute(
             "INSERT INTO records
@@ -125,6 +147,13 @@ impl Quarantine {
         })
     }
 
+    pub(crate) fn execute_prepared(&self, rec: &QuarantineRecord) -> Result<()> {
+        self.validate_record(rec)?;
+        verify_file(&rec.original_path, rec.size, &rec.hash)?;
+        move_file(&rec.original_path, &rec.stored_path)?;
+        verify_file(&rec.stored_path, rec.size, &rec.hash)
+    }
+
     /// Restore one record by id. If the original path is occupied, restore
     /// with a suffix and report it (never overwrite).
     pub fn restore(&self, id: i64) -> Result<RestoreOutcome> {
@@ -138,19 +167,19 @@ impl Quarantine {
 
     /// Restore using an already-loaded record (used by session undo).
     pub fn restore_record(&self, rec: &QuarantineRecord) -> Result<RestoreOutcome> {
-        if !rec.stored_path.exists() {
-            // Stored file is gone: if the original is back with the right
-            // size, treat it as already restored; otherwise report loss.
-            if fs::metadata(&rec.original_path)
-                .map(|m| m.len())
-                .unwrap_or(u64::MAX)
-                == rec.size
-            {
-                return Ok(RestoreOutcome::Restored(rec.original_path.clone()));
-            }
-            return Err(Error::ActionFailed("quarantined-file-missing".to_string()));
-        }
-        let dest = if rec.original_path.exists() {
+        self.validate_record(rec)?;
+        let saved: Option<String> = self.conn.query_row(
+            "SELECT restore_path FROM records WHERE id = ?1",
+            params![rec.id],
+            |row| row.get(0),
+        )?;
+        let dest = if let Some(path) = saved {
+            PathBuf::from(path)
+        } else if rec.original_path.try_exists()?
+            && verify_file(&rec.original_path, rec.size, &rec.hash).is_ok()
+        {
+            rec.original_path.clone()
+        } else if rec.original_path.try_exists()? {
             let parent = rec.original_path.parent().unwrap_or_else(|| Path::new("."));
             let name = rec
                 .original_path
@@ -161,13 +190,23 @@ impl Quarantine {
         } else {
             rec.original_path.clone()
         };
-        let suffixed = dest != rec.original_path;
-        move_file(&rec.stored_path, &dest)?;
-        // Defense in depth: restored size must match the record.
-        let back = fs::metadata(&dest).map(|m| m.len()).unwrap_or(u64::MAX);
-        if back != rec.size {
-            return Err(Error::ActionFailed("restore-size-mismatch".to_string()));
+        crate::safety::check_action_path(&dest, self.dir.parent().unwrap_or(&self.dir))?;
+        self.conn.execute(
+            "UPDATE records SET restore_path = ?1 WHERE id = ?2",
+            params![dest.to_string_lossy(), rec.id],
+        )?;
+        if dest.try_exists()? {
+            verify_file(&dest, rec.size, &rec.hash)?;
+            if rec.stored_path.try_exists()? {
+                verify_file(&rec.stored_path, rec.size, &rec.hash)?;
+                fs::remove_file(&rec.stored_path)?;
+            }
+        } else {
+            verify_file(&rec.stored_path, rec.size, &rec.hash)?;
+            move_file(&rec.stored_path, &dest)?;
+            verify_file(&dest, rec.size, &rec.hash)?;
         }
+        let suffixed = dest != rec.original_path;
         if suffixed {
             Ok(RestoreOutcome::RestoredWithSuffix(dest))
         } else {
@@ -205,7 +244,10 @@ impl Quarantine {
     /// ONLY place in the app where files are permanently deleted.
     /// Returns a PurgeReport with counts, bytes freed, and original paths.
     pub fn purge_expired(&self, retention_days: i64, now_secs: i64) -> Result<PurgeReport> {
-        let cutoff = now_secs - retention_days * 86_400;
+        validate_retention_days(retention_days)?;
+        let cutoff = now_secs
+            .checked_sub(retention_days * 86_400)
+            .ok_or_else(|| Error::ActionFailed("retention-time-out-of-range".to_string()))?;
         let mut stmt = self.conn.prepare(
             "SELECT id, original_path, stored_path, size, mtime, hash, session_id, quarantined_at
              FROM records WHERE quarantined_at <= ?1",
@@ -218,6 +260,15 @@ impl Quarantine {
         let mut purged_paths = Vec::new();
         let mut bytes = 0u64;
         for rec in expired {
+            self.validate_record(&rec)?;
+            // Unknown/replaced content is never permanently deleted.
+            if rec.stored_path.try_exists()? {
+                verify_file(&rec.stored_path, rec.size, &rec.hash)?;
+            } else {
+                // Keep unknown/pending mappings recoverable; absence at both
+                // locations is not evidence that a file was purged.
+                continue;
+            }
             match fs::remove_file(&rec.stored_path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -232,6 +283,25 @@ impl Quarantine {
             bytes,
             purged_paths,
         })
+    }
+
+    pub(crate) fn forget_restored(&self, id: i64) -> Result<()> {
+        self.delete_record(id)
+    }
+
+    pub(crate) fn validate_record(&self, rec: &QuarantineRecord) -> Result<()> {
+        let files = crate::safety::canonicalize_best_effort(&self.dir.join("files"));
+        let store = crate::safety::canonicalize_best_effort(&self.dir);
+        let parent = rec
+            .stored_path
+            .parent()
+            .map(crate::safety::canonicalize_best_effort);
+        if !files.starts_with(store) || parent.as_ref() != Some(&files) {
+            return Err(Error::ActionFailed(
+                "quarantine-store-path-mismatch".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     fn delete_record(&self, id: i64) -> Result<()> {
@@ -352,6 +422,7 @@ fn copy_verify_delete(from: &Path, to: &Path) -> Result<()> {
         let _ = fs::remove_file(to);
         return Err(Error::Io(e));
     }
+    dst.sync_all()?;
     drop(dst);
     let dst_hash = blake3_file(to)?;
     if dst_hash != src_hash {
@@ -362,6 +433,10 @@ fn copy_verify_delete(from: &Path, to: &Path) -> Result<()> {
     let mtime = filetime::FileTime::from_last_modification_time(&src_meta);
     let atime = filetime::FileTime::from_last_access_time(&src_meta);
     let _ = filetime::set_file_times(to, atime, mtime);
+
+    // A successful copy does not authorize deleting a source that changed
+    // during copying (or whose directory entry was replaced).
+    verify_file(from, src_meta.len(), &src_hash)?;
 
     // Handle read-only source: clear read-only on the source before deleting it
     if src_meta.permissions().readonly() {
@@ -381,7 +456,7 @@ fn copy_verify_delete(from: &Path, to: &Path) -> Result<()> {
 pub fn blake3_file(path: &Path) -> Result<String> {
     let mut file = fs::File::open(path)?;
     let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; 256 * 1024];
+    let mut buf = [0u8; 64 * 1024];
     loop {
         let n = io::Read::read(&mut file, &mut buf)?;
         if n == 0 {
@@ -390,6 +465,32 @@ pub fn blake3_file(path: &Path) -> Result<String> {
         hasher.update(&buf[..n]);
     }
     Ok(hasher.finalize().to_hex().to_string())
+}
+
+/// The desktop/CLI contract permits 1 day through 10 years, inclusive.
+/// Android SAF additionally enforces its existing minimum of 30 days.
+pub fn validate_retention_days(days: i64) -> Result<()> {
+    if !(1..=3650).contains(&days) {
+        return Err(Error::ActionFailed(
+            "retention-days-must-be-1-through-3650".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_file(path: &Path, size: u64, hash: &str) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file()
+        || metadata.len() != size
+        || hash.len() != 64
+        || blake3_file(path)? != hash
+    {
+        return Err(Error::ActionFailed(format!(
+            "file-identity-mismatch: {}",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 pub fn now_secs() -> i64 {
@@ -522,5 +623,155 @@ mod tests {
         assert!(!a.exists());
         assert!(b.exists());
         assert_eq!(fs::read(&b).unwrap(), b"Read only source data");
+    }
+}
+
+#[cfg(test)]
+mod safety_regressions {
+    use super::*;
+
+    #[test]
+    fn safety_quarantine_mapping_is_durable_before_move_and_recovers_pending_states() {
+        for phase in ["before", "moved", "linked", "copied", "partial"] {
+            let dir = tempfile::tempdir().unwrap();
+            let app_data = dir.path().join("appdata");
+            let source = dir.path().join("source.txt");
+            fs::write(&source, b"reviewed content").unwrap();
+            let q = Quarantine::open(&app_data).unwrap();
+            let rec = q.prepare_file(&source, 16, 123, "interrupted").unwrap();
+            assert!(source.exists(), "mapping precedes mutation");
+            assert_eq!(
+                q.get(rec.id).unwrap().unwrap().hash,
+                blake3_file(&source).unwrap()
+            );
+            match phase {
+                "moved" => q.execute_prepared(&rec).unwrap(),
+                "linked" => fs::hard_link(&source, &rec.stored_path).unwrap(),
+                "copied" => {
+                    fs::copy(&source, &rec.stored_path).unwrap();
+                }
+                "partial" => fs::write(&rec.stored_path, b"partial").unwrap(),
+                _ => {}
+            }
+            drop(q);
+            let q = Quarantine::open(&app_data).unwrap();
+            let restored = q.restore(rec.id);
+            if phase == "partial" {
+                assert!(restored.is_err());
+                assert_eq!(fs::read(&source).unwrap(), b"reviewed content");
+                assert_eq!(fs::read(&rec.stored_path).unwrap(), b"partial");
+                assert!(q.get(rec.id).unwrap().is_some());
+            } else {
+                assert_eq!(restored.unwrap(), RestoreOutcome::Restored(source.clone()));
+                assert_eq!(fs::read(&source).unwrap(), b"reviewed content");
+                assert!(!rec.stored_path.exists());
+                assert!(q.get(rec.id).unwrap().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn safety_restore_checks_full_hash_not_size_at_original_or_store() {
+        for replace_store in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let app_data = dir.path().join("appdata");
+            let source = dir.path().join("source.txt");
+            fs::write(&source, b"original").unwrap();
+            let q = Quarantine::open(&app_data).unwrap();
+            let rec = q.quarantine_file(&source, 8, 123, "test").unwrap();
+            if replace_store {
+                fs::write(&rec.stored_path, b"impostor").unwrap();
+            } else {
+                fs::remove_file(&rec.stored_path).unwrap();
+                fs::write(&source, b"impostor").unwrap();
+            }
+            assert!(q.restore(rec.id).is_err());
+            assert!(q.get(rec.id).unwrap().is_some());
+            if replace_store {
+                assert!(!source.exists());
+                assert_eq!(fs::read(&rec.stored_path).unwrap(), b"impostor");
+            } else {
+                assert_eq!(fs::read(&source).unwrap(), b"impostor");
+            }
+        }
+    }
+
+    #[test]
+    fn safety_suffixed_restore_reconciles_death_before_record_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_data = dir.path().join("appdata");
+        let source = dir.path().join("source.txt");
+        fs::write(&source, b"original").unwrap();
+        let q = Quarantine::open(&app_data).unwrap();
+        let rec = q.quarantine_file(&source, 8, 123, "test").unwrap();
+        fs::write(&source, b"new occupant").unwrap();
+        let first = q.restore_record(&rec).unwrap();
+        let restored_path = first.path().to_path_buf();
+        assert_ne!(restored_path, source);
+        drop(q);
+        let q = Quarantine::open(&app_data).unwrap();
+        assert_eq!(q.restore(rec.id).unwrap().path(), restored_path);
+        assert_eq!(fs::read(&source).unwrap(), b"new occupant");
+        assert_eq!(fs::read(&restored_path).unwrap(), b"original");
+        assert!(q.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn safety_purge_rejects_out_of_bounds_and_overflow_without_deleting() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_data = dir.path().join("appdata");
+        let source = dir.path().join("source.txt");
+        fs::write(&source, b"original").unwrap();
+        let q = Quarantine::open(&app_data).unwrap();
+        let rec = q.quarantine_file(&source, 8, 123, "test").unwrap();
+        for retention in [i64::MIN, -1, 0, 3651, i64::MAX] {
+            assert!(q
+                .purge_expired(retention, rec.quarantined_at + 100 * 86_400)
+                .is_err());
+            assert_eq!(fs::read(&rec.stored_path).unwrap(), b"original");
+            assert!(q.get(rec.id).unwrap().is_some());
+        }
+        assert!(q.purge_expired(1, i64::MIN).is_err());
+        assert!(validate_retention_days(1).is_ok());
+        assert!(validate_retention_days(3650).is_ok());
+        fs::write(&rec.stored_path, b"impostor").unwrap();
+        assert!(q.purge_expired(1, rec.quarantined_at + 2 * 86_400).is_err());
+        assert_eq!(fs::read(&rec.stored_path).unwrap(), b"impostor");
+        assert!(q.get(rec.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn safety_mapping_insert_failure_never_moves_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.txt");
+        fs::write(&source, b"original").unwrap();
+        let q = Quarantine::open(&dir.path().join("appdata")).unwrap();
+        q.conn
+            .execute_batch(
+                "CREATE TRIGGER deny_mapping BEFORE INSERT ON records
+             BEGIN SELECT RAISE(ABORT, 'mapping unavailable'); END;",
+            )
+            .unwrap();
+        assert!(q.quarantine_file(&source, 8, 123, "test").is_err());
+        assert_eq!(fs::read(&source).unwrap(), b"original");
+        assert!(q.list().unwrap().is_empty());
+        assert_eq!(fs::read_dir(q.dir.join("files")).unwrap().count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod cross_volume_safety {
+    use super::*;
+
+    #[test]
+    fn safety_copy_fallback_preserves_hash_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let destination = dir.path().join("destination");
+        fs::write(&source, b"copied and verified bytes").unwrap();
+        let hash = blake3_file(&source).unwrap();
+        copy_verify_delete(&source, &destination).unwrap();
+        assert!(!source.exists());
+        assert_eq!(blake3_file(&destination).unwrap(), hash);
     }
 }

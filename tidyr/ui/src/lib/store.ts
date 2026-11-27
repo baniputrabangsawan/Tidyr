@@ -16,6 +16,8 @@ export const screen = writable<Screen>("home");
 export const scanOutcome = writable<ScanOutcome | null>(null);
 export const plan = writable<Plan | null>(null);
 export const applyResult = writable<ApplyResult | null>(null);
+// One-shot approval set only by the plan confirmation flow.
+export const largeBatchApproved = writable(false);
 export const settings = writable<Settings | null>(null);
 export const onboarded = writable<boolean>(
   typeof localStorage !== "undefined" &&
