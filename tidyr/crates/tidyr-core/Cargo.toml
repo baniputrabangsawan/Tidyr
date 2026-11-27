@@ -1,3 +1,6 @@
+[lib]
+crate-type = ["rlib", "cdylib"]
+
 [package]
 name = "tidyr-core"
 version.workspace = true
