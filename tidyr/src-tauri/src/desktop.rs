@@ -177,11 +177,16 @@ async fn scan_folder_cmd(
     };
     let app_for_events = app.clone();
     let settings_path = dir.join("settings.json");
-    let mut excluded: Vec<PathBuf> = FsBackend::read_to_string(&settings_path)
-        .ok()
-        .and_then(|d| serde_json::from_str::<Settings>(&d).ok())
-        .map(|s| s.excluded_folders.into_iter().map(PathBuf::from).collect())
-        .unwrap_or_default();
+    // One read for both exclusion paths and review thresholds. A missing or
+    // corrupt file yields defaults, exactly as before: scanning must still
+    // work when settings cannot be loaded.
+    let settings = read_settings(&settings_path).unwrap_or_default();
+    let review_policy = settings.review;
+    let mut excluded: Vec<PathBuf> = settings
+        .excluded_folders
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
     excluded.push(dir.clone());
     let handle = tokio::task::spawn_blocking(move || {
         let profile = FsBackend.device_profile();
@@ -226,11 +231,12 @@ async fn scan_folder_cmd(
                 }
             })?;
         store
-            .build_plan(
+            .build_plan_reviewed(
                 &root,
                 organize_mode,
                 &rules::RulesConfig::default(),
                 &keeper::KeeperConfig::default(),
+                &review_policy,
                 quarantine::now_secs(),
                 &cancel,
             )
@@ -333,7 +339,70 @@ async fn set_keeper(
         .map_err(|e| e.to_string())
 }
 
-/// Whether the current plan needs the big-batch confirmation dialog.
+/// Read one page of large/old review suggestions. Sorting and keyset paging
+/// are executed by SQLite in the catalog; this command only forwards them.
+#[tauri::command]
+async fn review_suggestions_page(
+    app: AppHandle,
+    sort: Option<String>,
+    after: Option<catalog::SuggestionCursor>,
+    limit: Option<usize>,
+) -> Result<catalog::SuggestionPage, String> {
+    let sort = match sort.as_deref() {
+        Some("mtime_asc") => catalog::SuggestionSort::MtimeAsc,
+        Some("name_asc") => catalog::SuggestionSort::NameAsc,
+        _ => catalog::SuggestionSort::SizeDesc,
+    };
+    read_store(&app_data_dir(&app)?)?
+        .suggestions_page(sort, after.as_ref(), limit.unwrap_or(catalog::PAGE_SIZE))
+        .map_err(|e| e.to_string())
+}
+
+/// Read the saved review thresholds. Old settings files load the off default.
+#[tauri::command]
+async fn get_review_settings(app: AppHandle) -> Result<rules::LargeOldReviewConfig, String> {
+    let dir = app_data_dir(&app)?;
+    let path = dir.join("settings.json");
+    Ok(read_settings(&path)?.review)
+}
+
+/// Validate and persist new review thresholds without disturbing other
+/// settings. Re-analysis is required because suggestions are scan-derived.
+#[tauri::command]
+async fn save_review_settings(
+    app: AppHandle,
+    review: rules::LargeOldReviewConfig,
+) -> Result<rules::LargeOldReviewConfig, String> {
+    review.validate().map_err(|e| e.to_string())?;
+    let dir = app_data_dir(&app)?;
+    let path = dir.join("settings.json");
+    let mut settings = read_settings(&path)?;
+    settings.review = review;
+    FsBackend::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    FsBackend::write(
+        path,
+        serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(settings.review)
+}
+
+/// Load settings, falling back to defaults when the file is absent. A corrupt
+/// file is refused so a partial save never silently resets safety settings.
+fn read_settings(path: &std::path::Path) -> Result<Settings, String> {
+    match FsBackend::read_to_string(path) {
+        Ok(data) => {
+            let settings: Settings =
+                serde_json::from_str(&data).map_err(|_| "Pengaturan rusak.".to_string())?;
+            quarantine::validate_retention_days(settings.retention_days)
+                .map_err(|e| e.to_string())?;
+            settings.review.validate().map_err(|e| e.to_string())?;
+            Ok(settings)
+        }
+        Err(_) => Ok(Settings::default()),
+    }
+}
+
 #[tauri::command]
 async fn plan_needs_confirmation(app: AppHandle) -> Result<bool, String> {
     read_store(&app_data_dir(&app)?)?
@@ -621,6 +690,9 @@ pub struct Settings {
     /// offer "Analisis ulang". `serde(default)` keeps old settings files valid.
     #[serde(default)]
     pub last_folder: Option<String>,
+    /// Large/old review thresholds (F2). Both rules default to off.
+    #[serde(default)]
+    pub review: tidyr_core::rules::LargeOldReviewConfig,
 }
 
 impl Default for Settings {
@@ -634,6 +706,7 @@ impl Default for Settings {
             last_update_check_secs: 0,
             skipped_version: None,
             last_folder: None,
+            review: tidyr_core::rules::LargeOldReviewConfig::default(),
         }
     }
 }
@@ -641,22 +714,13 @@ impl Default for Settings {
 #[tauri::command]
 async fn get_settings(app: AppHandle) -> Result<Settings, String> {
     let dir = app_data_dir(&app)?;
-    let path = dir.join("settings.json");
-    match FsBackend::read_to_string(&path) {
-        Ok(data) => {
-            let settings: Settings =
-                serde_json::from_str(&data).map_err(|_| "Pengaturan rusak.".to_string())?;
-            quarantine::validate_retention_days(settings.retention_days)
-                .map_err(|e| e.to_string())?;
-            Ok(settings)
-        }
-        Err(_) => Ok(Settings::default()),
-    }
+    read_settings(&dir.join("settings.json"))
 }
 
 #[tauri::command]
 async fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
     quarantine::validate_retention_days(settings.retention_days).map_err(|e| e.to_string())?;
+    settings.review.validate().map_err(|e| e.to_string())?;
     let dir = app_data_dir(&app)?;
     FsBackend::create_dir_all(&dir).map_err(|e| e.to_string())?;
     FsBackend::write(
@@ -688,6 +752,7 @@ pub fn run() {
             set_group_enabled,
             apply_outcomes_page,
             undo_outcomes_page,
+            review_suggestions_page,
             plan_needs_confirmation,
             preview_tree_cmd,
             apply_plan_cmd,
@@ -701,6 +766,8 @@ pub fn run() {
             open_quarantine_folder,
             get_settings,
             save_settings,
+            get_review_settings,
+            save_review_settings,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

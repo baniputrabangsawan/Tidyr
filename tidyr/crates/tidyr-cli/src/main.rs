@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, Context};
 
 use tidyr_core::backend::FsBackend;
+use tidyr_core::classify::FileCategory;
 use tidyr_core::scan::{CancelFlag, ScanProgress};
 use tidyr_core::{apply, catalog, journal, keeper, plan, quarantine, rules, safety};
 
@@ -39,10 +40,15 @@ fn app_data_dir() -> PathBuf {
 fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  tidyr scan <folder> [--mode by-type|by-date] [--json]");
+    eprintln!("      [--large-mb N] [--old-days N] [--review-category CAT]...");
+    eprintln!("      [--review-sort size|mtime|name] [--review-page N]");
     eprintln!("  tidyr apply <plan.json> [--confirm-large-batch]");
     eprintln!("  tidyr undo <session-id>");
     eprintln!("  tidyr sessions");
     eprintln!("  tidyr quarantine list | restore <id> | purge [--retention-days N]");
+    eprintln!();
+    eprintln!("Review flags only produce disabled suggestions; nothing is enabled");
+    eprintln!("or touched until a review action is turned on explicitly.");
 }
 
 fn main() -> anyhow::Result<()> {
@@ -68,6 +74,9 @@ fn cmd_scan(args: &[String]) -> anyhow::Result<()> {
     let mut folder: Option<PathBuf> = None;
     let mut mode = rules::OrganizeMode::ByType;
     let mut json_out = false;
+    let mut review = rules::LargeOldReviewConfig::default();
+    let mut review_sort = catalog::SuggestionSort::default();
+    let mut review_pages: Option<usize> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -81,6 +90,60 @@ fn cmd_scan(args: &[String]) -> anyhow::Result<()> {
                 };
             }
             "--json" => json_out = true,
+            "--large-mb" => {
+                i += 1;
+                let mb: u64 = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("missing value"))?
+                    .parse()
+                    .context("--large-mb must be a whole number of MiB")?;
+                review.large_files = true;
+                review.large_bytes = mb.saturating_mul(1024 * 1024);
+            }
+            "--old-days" => {
+                i += 1;
+                review.old_files = true;
+                review.old_days = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("missing value"))?
+                    .parse()
+                    .context("--old-days must be a whole number of days")?;
+            }
+            "--review-category" => {
+                i += 1;
+                let name = args.get(i).ok_or_else(|| anyhow!("missing value"))?.clone();
+                let category = match name.as_str() {
+                    "dokumen" => FileCategory::Dokumen,
+                    "gambar" => FileCategory::Gambar,
+                    "video" => FileCategory::Video,
+                    "audio" => FileCategory::Audio,
+                    "arsip" => FileCategory::Arsip,
+                    "installer" => FileCategory::Installer,
+                    "lainnya" => FileCategory::Lainnya,
+                    other => return Err(anyhow!("unknown review category: {other}")),
+                };
+                if !review.categories.contains(&category) {
+                    review.categories.push(category);
+                }
+            }
+            "--review-sort" => {
+                i += 1;
+                review_sort = match args.get(i).map(|s| s.as_str()).unwrap_or("") {
+                    "mtime" => catalog::SuggestionSort::MtimeAsc,
+                    "name" => catalog::SuggestionSort::NameAsc,
+                    "size" => catalog::SuggestionSort::SizeDesc,
+                    other => return Err(anyhow!("unknown review sort: {other}")),
+                };
+            }
+            "--review-page" => {
+                i += 1;
+                review_pages = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("missing value"))?
+                        .parse()
+                        .context("--review-page must be a positive whole number")?,
+                );
+            }
             other => {
                 if folder.is_none() {
                     folder = Some(PathBuf::from(other));
@@ -112,11 +175,12 @@ fn cmd_scan(args: &[String]) -> anyhow::Result<()> {
         &cancel,
     )?;
     store.dedupe(&FsBackend, &cancel, &|_, _| {})?;
-    store.build_plan(
+    store.build_plan_reviewed(
         &root,
         mode,
         &rules::RulesConfig::default(),
         &keeper::KeeperConfig::default(),
+        &review,
         chrono_now(),
         &cancel,
     )?;
@@ -127,7 +191,14 @@ fn cmd_scan(args: &[String]) -> anyhow::Result<()> {
         serde_json::to_string_pretty(&store.manifest(&catalog_path)?)?,
     )?;
     if json_out {
-        println!("{}", serde_json::to_string(&summary)?);
+        let suggestions = page_suggestions(&store, review_sort, review_pages)?;
+        println!(
+            "{}",
+            serde_json::json!({
+                "summary": summary,
+                "suggestions": suggestions,
+            })
+        );
     } else {
         println!("{}", summary.sentence_id());
         println!("Rencana disimpan di {}", plan_path.display());
@@ -135,8 +206,42 @@ fn cmd_scan(args: &[String]) -> anyhow::Result<()> {
             "Tidak bisa dibaca: {}, symlink: {}, file kosong: {}",
             scanned.unreadable, scanned.symlinks, scanned.empty
         );
+        if summary.suggestions > 0 {
+            println!(
+                "Tinjauan besar/lama: {} saran (tidak dipilih otomatis). \
+                 Gunakan --json --review-sort size|mtime|name untuk melihat.",
+                summary.suggestions
+            );
+        }
     }
     Ok(())
+}
+
+/// Read up to `pages` suggestion pages (all rows when `pages` is `None`).
+/// Paging itself is SQLite keyset paging; nothing is sorted in memory.
+fn page_suggestions(
+    store: &catalog::PlanStore,
+    sort: catalog::SuggestionSort,
+    pages: Option<usize>,
+) -> anyhow::Result<Vec<catalog::SuggestionRow>> {
+    let mut rows = Vec::new();
+    let mut cursor = None;
+    let mut page = 0usize;
+    loop {
+        if let Some(limit) = pages {
+            if page >= limit {
+                break;
+            }
+        }
+        let result = store.suggestions_page(sort, cursor.as_ref(), catalog::PAGE_SIZE)?;
+        rows.extend(result.items);
+        page += 1;
+        match result.next {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    Ok(rows)
 }
 
 fn cmd_apply(args: &[String]) -> anyhow::Result<()> {

@@ -20,7 +20,7 @@ No complete F1–F22 requirement qualifies as EXISTS unchanged. Numerous underly
 | ID | Requested feature | Status | Existing evidence and required extension |
 |---|---|---|---|
 | F1 | Empty files and cascading empty folders, quarantined | **EXISTS** | Zero-byte files and cascading empty folders are quarantined, never deleted: `catalog::build_empty_files`/`build_empty_directories`, `Action::QuarantineEmptyDir`, `Quarantine::prepare_directory`, atomic no-replace empty-dir move on Linux/Windows, and identity+child-count dependency proof rechecked on restore and purge. `DeleteEmptyDir` is history-only and refuses forward execution. Android SAF mirrors this with `quarantine_empty_file`/`quarantine_empty_directory` plus explicit `empty_directory` proof. Regressions: `tests/empty_cleanup.rs` (4), `tests/saf_empty_cleanup.rs` (7). |
-| F2 | Configurable, sortable large/old-file suggestions | PARTIAL | `tidyr/crates/tidyr-core/src/mobile.rs:35–57,238–255` and `tidyr/ui/src/AndroidApp.svelte:187–190` implement configurable old/large-video suggestions, disabled by default. General-file discovery, sorting, and desktop review are missing. Extend the existing scan/plan data, not another filesystem walk. |
+| F2 | Configurable, sortable large/old-file suggestions | **EXISTS** | `rules::LargeOldReviewConfig` (bounded 1 MiB..1 TiB, 1..36500 days, optional category scope) is persisted in desktop `Settings.review`; `catalog::build_review_suggestions` emits always-disabled `Category::Tinjauan` move suggestions into the review folder, bounded and paged. `PlanStore::suggestions_page` sorts by SQLite (size desc / mtime asc / name asc) with a keyset cursor and a page total. CLI: `--large-mb`, `--old-days`, `--review-category`. Defaults are OFF and produce byte-identical plans to before. Regressions: `tests/large_old_review.rs` (11). |
 | F3 | Persisted folder and glob exclusions | PARTIAL | `tidyr/crates/tidyr-core/src/scan.rs:156–177` skips canonicalized directory prefixes. `tidyr/src-tauri/src/desktop.rs:153–161,522–550` persists and applies excluded folders; `tidyr/ui/src/lib/components/SettingsView.svelte:29–56` edits them. Add glob/file matching and mobile support; retain working folder exclusions. CLI currently passes no exclusions (`tidyr/crates/tidyr-cli/src/main.rs:101,144–149`). |
 | F4 | Multi-folder scan and cross-folder duplicates | PARTIAL | `tidyr/crates/tidyr-core/src/dedupe.rs:61–82,128–143` already accepts a combined file slice. `ScanResult.root` and `Plan.root` remain singular (`scan.rs:85–95`, `plan.rs:146–151`). Desktop Home takes only the first dropped path (`tidyr/ui/src/lib/components/Home.svelte:60`); SAF accepts several parent URIs, but UI supplies one (`tidyr/src-tauri/src/android_saf.rs:221–235`, `tidyr/ui/src/AndroidApp.svelte:104–105`). Add multi-root orchestration, root ownership, alias/overlap handling, and review using the same dedupe engine. |
 | F5 | Oldest/newest/shortest/preferred-folder keeper strategies | PARTIAL | `tidyr/crates/tidyr-core/src/keeper.rs:22–40,66–96,130–190` implements weighted recommendations, reasons, and keeper validation. Manual selection exists in `plan.rs:176–213`, desktop and Android UI. Explicit named policies, preferred-folder configuration, and strategy selectors are missing. Extend this module; preserve meaningful reason badges and apply-time keeper protection. |
@@ -319,3 +319,20 @@ again exited before the accessibility-tree/screenshot capture completed.
 Current native paging/low-battery UI is therefore compiled and core-tested,
 not claimed to have passed on-device end-to-end verification.
 Feature phases F1–F22 remain separate from this foundation checkpoint.
+
+### F1 on-device verification status
+
+Real emulator (API 35) evidence for F1 SAF path:
+`ACTION_OPEN_DOCUMENT_TREE` picker opened, `Documents/TidyrF1` selected,
+`USE THIS FOLDER` then the system consent dialog
+"Allow Tidyr to access files in TidyrF1?" -> `ALLOW` granted and persisted.
+The subsequent scan/apply interaction could not be completed: the emulator
+process is terminated by the environment right after boot
+(`stop: Not implemented`, "Wait for emulator to shutdown gracefully") on
+every attempt, including a supervised service and a single-call run.
+
+Therefore F1's Android mutation path is covered only by the 7 core
+`tests/saf_empty_cleanup.rs` regressions (directory proof is not a hash,
+provider identity reconciliation without replay, hidden/unreadable/unselected
+descendants block ancestors, bounded pages and stable selection ids). It is
+not claimed as on-device verified.

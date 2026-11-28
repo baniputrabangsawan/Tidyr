@@ -46,6 +46,60 @@ pub struct PlanManifest {
     pub revision: i64,
 }
 
+/// Folder that receives files a user explicitly approves from the large/old
+/// review tab. Suggestions never quarantine: approving one is a reversible
+/// move, so unique files are never removed from the user's tree. Defined once
+/// in the plan module and reused here for catalog-side suggestion rows.
+pub use crate::plan::REVIEW_FOLDER;
+
+/// Sort order for the large/old review page. Applied by SQLite, never in
+/// memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SuggestionSort {
+    /// Largest first.
+    #[default]
+    SizeDesc,
+    /// Oldest modification time first.
+    MtimeAsc,
+    /// Path ascending.
+    NameAsc,
+}
+
+/// Keyset cursor for one suggestion page. Carries its sort so a cursor can
+/// never be replayed against a different ordering.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuggestionCursor {
+    pub sort: SuggestionSort,
+    /// Numeric key: bytes for `size_desc`, mtime for `mtime_asc`, 0 otherwise.
+    pub key_num: i64,
+    /// Textual key: path for `name_asc`, empty otherwise.
+    pub key_text: String,
+    /// Stable scan_actions row id used as the final tiebreak.
+    pub seq: i64,
+}
+
+/// One review suggestion. `id` is the plan action id used by `set_enabled`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SuggestionRow {
+    pub seq: i64,
+    pub id: String,
+    pub path: PathBuf,
+    pub size: u64,
+    pub mtime: i64,
+    pub reason: String,
+    pub enabled: bool,
+}
+
+/// One bounded page of review suggestions plus the match total.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SuggestionPage {
+    pub items: Vec<SuggestionRow>,
+    pub next: Option<SuggestionCursor>,
+    pub total: usize,
+    pub sort: SuggestionSort,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ScanCounts {
     pub files: u64,
@@ -118,25 +172,36 @@ impl PlanStore {
              CREATE TABLE IF NOT EXISTS scan_dirs (id INTEGER PRIMARY KEY, source_key TEXT UNIQUE NOT NULL, source TEXT NOT NULL, path TEXT NOT NULL, depth INTEGER NOT NULL, visited INTEGER NOT NULL DEFAULT 0, blocked INTEGER NOT NULL DEFAULT 0, identity TEXT, parent TEXT);
              CREATE TABLE IF NOT EXISTS scan_issues (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, path TEXT NOT NULL, reason TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS scan_groups (cursor INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, hash TEXT NOT NULL, size INTEGER NOT NULL, count INTEGER NOT NULL, keeper INTEGER, reason TEXT NOT NULL DEFAULT '');
-             CREATE TABLE IF NOT EXISTS scan_actions (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, action TEXT NOT NULL, enabled INTEGER NOT NULL, category TEXT NOT NULL, group_id TEXT, source_path TEXT, destination TEXT, bytes INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS scan_actions (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, action TEXT NOT NULL, enabled INTEGER NOT NULL, category TEXT NOT NULL, group_id TEXT, source_path TEXT, destination TEXT, bytes INTEGER NOT NULL, mtime INTEGER NOT NULL DEFAULT 0);
              CREATE INDEX IF NOT EXISTS scan_action_source ON scan_actions(source_path,enabled);
              CREATE TABLE IF NOT EXISTS scan_outcomes (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, outcome TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS scan_undo_outcomes (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, outcome TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS scan_preview (id INTEGER PRIMARY KEY,path TEXT UNIQUE NOT NULL,before_count INTEGER NOT NULL DEFAULT 0,after_count INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE IF NOT EXISTS scan_dir_snapshots (path TEXT PRIMARY KEY, identity TEXT NOT NULL, child_count INTEGER NOT NULL);",
          )?;
-        for (table, column) in [
-            ("scan_dirs", "identity"),
-            ("scan_entries", "parent"),
-            ("scan_dirs", "parent"),
+        for (table, column, kind) in [
+            ("scan_dirs", "identity", "TEXT"),
+            ("scan_entries", "parent", "TEXT"),
+            ("scan_dirs", "parent", "TEXT"),
+            // INTEGER affinity: review paging orders by this column, so its
+            // numeric type must survive migration of an existing catalog.
+            ("scan_actions", "mtime", "INTEGER"),
         ] {
             let probe = format!("SELECT {column} FROM {table} LIMIT 0");
             if conn.prepare(&probe).is_err() {
-                conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"), [])?;
+                conn.execute(
+                    &format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"),
+                    [],
+                )?;
             }
         }
         conn.execute(
             "CREATE INDEX IF NOT EXISTS scan_dirs_parent ON scan_dirs(parent,id)",
+            [],
+        )?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS scan_action_review
+             ON scan_actions(category,bytes,mtime,source_path,seq)",
             [],
         )?;
         Ok(Self {
@@ -707,12 +772,37 @@ impl PlanStore {
         now: i64,
         cancel: &CancelFlag,
     ) -> Result<()> {
+        self.build_plan_reviewed(
+            root,
+            mode,
+            rules,
+            config,
+            &crate::rules::LargeOldReviewConfig::default(),
+            now,
+            cancel,
+        )
+    }
+
+    /// Build a plan with an explicit large/old review policy (F2). Suggestions
+    /// are always inserted disabled and never enter `Rapikan` selection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_plan_reviewed(
+        &self,
+        root: &Path,
+        mode: OrganizeMode,
+        rules: &RulesConfig,
+        config: &KeeperConfig,
+        review: &crate::rules::LargeOldReviewConfig,
+        now: i64,
+        cancel: &CancelFlag,
+    ) -> Result<()> {
+        review.validate()?;
         self.require_phase("deduped")?;
         self.conn.execute(
             "UPDATE scan_state SET phase='planning',root=?1,config=?2 WHERE id=1",
             params![
                 serde_json::to_string(root)?,
-                serde_json::to_string(&(mode, rules, config, now))?
+                serde_json::to_string(&(mode, rules, config, now, review))?
             ],
         )?;
         let mut cursor = 0;
@@ -752,7 +842,7 @@ impl PlanStore {
         let mut ordinal = 0;
         loop {
             interrupted(cancel)?;
-            let ids:Vec<i64>=self.conn.prepare_cached("SELECT e.id FROM scan_entries e WHERE e.id>?1 AND e.size>0 AND NOT EXISTS(SELECT 1 FROM scan_actions a WHERE a.source_path=e.path AND a.group_id IS NOT NULL) ORDER BY e.id LIMIT 128")?.query_map([after],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            let ids:Vec<i64>=self.conn.prepare_cached("SELECT e.id FROM scan_entries e WHERE e.id>?1 AND e.size>0 AND NOT EXISTS(SELECT 1 FROM scan_actions a WHERE a.source_path=e.path AND a.group_id IS NOT NULL) AND NOT EXISTS(SELECT 1 FROM scan_actions a WHERE a.source_path=e.path AND json_extract(a.action,'$.action.kind') IN ('quarantine','quarantine_empty_dir')) ORDER BY e.id LIMIT 128")?.query_map([after],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
             if ids.is_empty() {
                 break;
             }
@@ -772,6 +862,8 @@ impl PlanStore {
         }
         self.build_empty_files(cancel)?;
         self.build_empty_directories(root, cancel)?;
+        // Review is planned last so it never competes with a real action above.
+        self.build_review_suggestions(root, review, now, cancel)?;
         interrupted(cancel)?;
         self.conn
             .execute("UPDATE scan_state SET phase='ready' WHERE id=1", [])?;
@@ -821,7 +913,9 @@ impl PlanStore {
             }
             _ => None,
         };
-        self.conn.prepare_cached("INSERT INTO scan_actions(id,action,enabled,category,group_id,source_path,destination,bytes) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")?.execute(params![action.id,serde_json::to_string(action)?,action.enabled,serde_json::to_string(&action.category)?,action.group_id,action.action.target_path().map(|p|p.to_string_lossy().into_owned()),destination,action.bytes_affected as i64])?;
+        // `mtime` stays 0 for ordinary actions: it only orders review rows,
+        // which are inserted directly with their scanned value.
+        self.conn.prepare_cached("INSERT INTO scan_actions(id,action,enabled,category,group_id,source_path,destination,bytes,mtime) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0)")?.execute(params![action.id,serde_json::to_string(action)?,action.enabled,serde_json::to_string(&action.category)?,action.group_id,action.action.target_path().map(|p|p.to_string_lossy().into_owned()),destination,action.bytes_affected as i64])?;
         Ok(())
     }
 
@@ -1024,6 +1118,7 @@ impl PlanStore {
                 Category::Installer => summary.installers_archived = count,
                 Category::FolderKosong => {}
                 Category::Rapikan => {}
+                Category::Tinjauan => summary.suggestions = count,
             }
         }
         summary.empty_dirs = self.conn.query_row(
@@ -1041,6 +1136,11 @@ impl PlanStore {
         summary.photos_to_move = self.conn.query_row(
             "SELECT count(*) FROM scan_actions WHERE category=?1 AND instr(destination,'Gambar')>0",
             [serde_json::to_string(&Category::Rapikan)?],
+            |r| r.get(0),
+        )?;
+        summary.suggestions_bytes = self.conn.query_row(
+            "SELECT coalesce(sum(bytes),0) FROM scan_actions WHERE category=?1",
+            [serde_json::to_string(&Category::Tinjauan)?],
             |r| r.get(0),
         )?;
         Ok(summary)
@@ -1183,6 +1283,43 @@ impl PlanStore {
         })
     }
 
+    /// Config persisted by `build_plan`. Catalogs written before the review
+    /// policy existed carry a four-element tuple; those get the default
+    /// (disabled) policy, so old databases stay readable.
+    fn planned_config(
+        &self,
+    ) -> Result<(
+        OrganizeMode,
+        RulesConfig,
+        i64,
+        crate::rules::LargeOldReviewConfig,
+    )> {
+        let config: String =
+            self.conn
+                .query_row("SELECT config FROM scan_state WHERE id=1", [], |r| r.get(0))?;
+        let parsed: serde_json::Value = serde_json::from_str(&config)?;
+        let len = parsed.as_array().map(|a| a.len()).unwrap_or(0);
+        if len >= 5 {
+            let (mode, rules, _, now, review) = serde_json::from_value::<(
+                OrganizeMode,
+                RulesConfig,
+                KeeperConfig,
+                i64,
+                crate::rules::LargeOldReviewConfig,
+            )>(parsed)?;
+            Ok((mode, rules, now, review))
+        } else {
+            let (mode, rules, _, now) =
+                serde_json::from_value::<(OrganizeMode, RulesConfig, KeeperConfig, i64)>(parsed)?;
+            Ok((
+                mode,
+                rules,
+                now,
+                crate::rules::LargeOldReviewConfig::default(),
+            ))
+        }
+    }
+
     pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<PlanSummary> {
         self.require_phase("ready")?;
         self.conn.execute(
@@ -1232,11 +1369,7 @@ impl PlanStore {
             return Err(Error::EmptyKeeper);
         }
         let file = self.member(member)?.file;
-        let config: String =
-            self.conn
-                .query_row("SELECT config FROM scan_state WHERE id=1", [], |r| r.get(0))?;
-        let (mode, rules, _, now): (OrganizeMode, RulesConfig, KeeperConfig, i64) =
-            serde_json::from_str(&config)?;
+        let (mode, rules, now, review) = self.planned_config()?;
         let root = self.root()?;
         self.conn.execute(
             "UPDATE scan_state SET phase='planning',revision=revision+1 WHERE id=1",
@@ -1293,9 +1426,220 @@ impl PlanStore {
              WHERE category=?1",
             [serde_json::to_string(&Category::FolderKosong)?],
         )?;
+        // Review suggestions are rebuilt from the same policy, so keep the
+        // user's per-file choice by path exactly as folder actions do.
+        self.conn.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS review_toggles(
+                 source_path TEXT PRIMARY KEY, enabled INTEGER NOT NULL);
+             DELETE FROM review_toggles;",
+        )?;
+        self.conn.execute(
+            "INSERT INTO review_toggles SELECT source_path,enabled FROM scan_actions
+               WHERE category=?1 AND source_path IS NOT NULL",
+            [serde_json::to_string(&Category::Tinjauan)?],
+        )?;
+        self.build_review_suggestions(&root, &review, now, &CancelFlag::new())?;
+        self.conn.execute(
+            "UPDATE scan_actions SET enabled=coalesce(
+                 (SELECT enabled FROM review_toggles r WHERE r.source_path=scan_actions.source_path),
+                 enabled)
+             WHERE category=?1",
+            [serde_json::to_string(&Category::Tinjauan)?],
+        )?;
         self.conn
             .execute("UPDATE scan_state SET phase='ready' WHERE id=1", [])?;
         self.summary()
+    }
+
+    /// Insert suggest-only review actions for large/old files. Every action is
+    /// created disabled: a suggestion is a review prompt, not a removal.
+    fn build_review_suggestions(
+        &self,
+        root: &Path,
+        review: &crate::rules::LargeOldReviewConfig,
+        now: i64,
+        cancel: &CancelFlag,
+    ) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM scan_actions WHERE category=?1",
+            [serde_json::to_string(&Category::Tinjauan)?],
+        )?;
+        if !review.is_enabled() {
+            return Ok(());
+        }
+        let mut after = 0i64;
+        loop {
+            interrupted(cancel)?;
+            let rows: Vec<i64> = self
+                .conn
+                .prepare_cached(
+                    "SELECT id FROM scan_entries WHERE id>?1 AND size>0 ORDER BY id LIMIT 128",
+                )?
+                .query_map([after], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            if rows.is_empty() {
+                break;
+            }
+            let tx = self.conn.unchecked_transaction()?;
+            for id in rows {
+                interrupted(cancel)?;
+                after = id;
+                let member = self.member(id)?;
+                let Some(reason) = review.reason_for(&member.file, now) else {
+                    continue;
+                };
+                // Already filed under the review folder: never suggest it twice.
+                if member.file.path.parent() == Some(root.join(REVIEW_FOLDER).as_path()) {
+                    continue;
+                }
+                // Only a removal intention outranks review. An organize move
+                // is replaced by the opt-in review suggestion instead of
+                // silently suppressing it; organization runs afterwards and
+                // skips anything already claimed here.
+                let removed: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM scan_actions WHERE source_path=?1
+                       AND json_extract(action,'$.action.kind')
+                           IN ('quarantine','quarantine_empty_dir'))",
+                    [member.file.path.to_string_lossy()],
+                    |r| r.get(0),
+                )?;
+                if removed {
+                    continue;
+                }
+                tx.prepare_cached(
+                    "INSERT OR IGNORE INTO scan_actions
+                       (id,action,enabled,category,group_id,source_path,destination,bytes,mtime)
+                     VALUES(?1,?2,0,?3,NULL,?4,?5,?6,?7)",
+                )?
+                .execute(params![
+                    format!("review-{id}"),
+                    serde_json::to_string(&PlanAction {
+                        id: format!("review-{id}"),
+                        action: Action::Move {
+                            from: member.file.path.clone(),
+                            to: root.join(REVIEW_FOLDER).join(
+                                member
+                                    .file
+                                    .path
+                                    .file_name()
+                                    .and_then(|name| name.to_str())
+                                    .unwrap_or("file")
+                            ),
+                        },
+                        category: Category::Tinjauan,
+                        reason,
+                        bytes_affected: member.file.size,
+                        enabled: false,
+                        group_id: None,
+                    })?,
+                    serde_json::to_string(&Category::Tinjauan)?,
+                    member.file.path.to_string_lossy(),
+                    root.join(REVIEW_FOLDER)
+                        .join(member.file.path.file_name().unwrap_or_default())
+                        .to_string_lossy(),
+                    member.file.size as i64,
+                    member.file.mtime,
+                ])?;
+            }
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    /// One bounded page of large/old review suggestions. Ordering and the
+    /// keyset are pushed into SQLite, so no whole-tree list is materialised.
+    pub fn suggestions_page(
+        &self,
+        sort: SuggestionSort,
+        after: Option<&SuggestionCursor>,
+        limit: usize,
+    ) -> Result<SuggestionPage> {
+        self.require_phase("ready")?;
+        let limit = bounded(limit);
+        let category = serde_json::to_string(&Category::Tinjauan)?;
+        // A cursor only applies to the ordering that produced it.
+        let cursor = after.filter(|cursor| cursor.sort == sort);
+        let (order, filter) = match sort {
+            SuggestionSort::SizeDesc => (
+                "bytes DESC, seq DESC",
+                "(?2 IS NULL OR bytes < ?2 OR (bytes = ?2 AND seq < ?3))",
+            ),
+            SuggestionSort::MtimeAsc => (
+                "mtime ASC, seq ASC",
+                "(?2 IS NULL OR mtime > ?2 OR (mtime = ?2 AND seq > ?3))",
+            ),
+            SuggestionSort::NameAsc => (
+                "source_path ASC, seq ASC",
+                "(?4 IS NULL OR source_path > ?4 OR (source_path = ?4 AND seq > ?3))",
+            ),
+        };
+        // `None` binds SQL NULL, which makes the filter match every row: the
+        // first page needs no special case and each sort keeps one stable form.
+        let num: Option<i64> = cursor.map(|cursor| cursor.key_num);
+        let seq: i64 = cursor.map(|cursor| cursor.seq).unwrap_or(-1);
+        let text: Option<String> = cursor.map(|cursor| cursor.key_text.clone());
+        let sql = format!(
+            "SELECT seq,id,source_path,bytes,mtime,action,enabled FROM scan_actions
+             WHERE category=?1 AND {filter} ORDER BY {order} LIMIT ?5"
+        );
+        let rows: Vec<(i64, String, String, i64, i64, String, bool)> = self
+            .conn
+            .prepare_cached(&sql)?
+            .query_map(params![category, num, seq, text, (limit + 1) as i64], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+
+        let has_more = rows.len() > limit;
+        let mut items = Vec::with_capacity(limit);
+        let mut next = None;
+        for (seq, id, path, bytes, mtime, action_json, enabled) in rows.into_iter().take(limit) {
+            let action: PlanAction = serde_json::from_str(&action_json)?;
+            next = Some(SuggestionCursor {
+                sort,
+                key_num: match sort {
+                    SuggestionSort::SizeDesc => bytes,
+                    SuggestionSort::MtimeAsc => mtime,
+                    SuggestionSort::NameAsc => 0,
+                },
+                key_text: match sort {
+                    SuggestionSort::NameAsc => path.clone(),
+                    _ => String::new(),
+                },
+                seq,
+            });
+            items.push(SuggestionRow {
+                seq,
+                id,
+                path: PathBuf::from(path),
+                size: bytes.max(0) as u64,
+                mtime,
+                reason: action.reason,
+                enabled,
+            });
+        }
+        if !has_more {
+            next = None;
+        }
+        let total: usize = self.conn.query_row(
+            "SELECT count(*) FROM scan_actions WHERE category=?1",
+            [category],
+            |r| r.get(0),
+        )?;
+        Ok(SuggestionPage {
+            items,
+            next,
+            total,
+            sort,
+        })
     }
 
     pub fn needs_confirmation(&self) -> Result<bool> {

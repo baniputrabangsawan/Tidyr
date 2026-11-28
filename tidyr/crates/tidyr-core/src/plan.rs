@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::classify::format_bytes_id;
 use crate::dedupe::DuplicateGroup;
 use crate::keeper::{self, KeeperConfig};
-use crate::rules::{self, OrganizeMode, RulesConfig};
+use crate::rules::{self, LargeOldReviewConfig, OrganizeMode, RulesConfig};
 use crate::scan::FileEntry;
 use crate::{Error, Result};
 
@@ -20,6 +20,11 @@ pub enum Category {
     Rapikan,
     Installer,
     FolderKosong,
+    /// Suggest-only review entries for large or old files (F2). Deliberately
+    /// separate from `Rapikan` so "enable all Rapikan" can never turn a
+    /// suggestion into an executable removal, and the UI can show review as
+    /// its own tab.
+    Tinjauan,
 }
 
 impl Category {
@@ -29,9 +34,15 @@ impl Category {
             Category::Rapikan => "Rapikan",
             Category::Installer => "Installer lama",
             Category::FolderKosong => "Folder kosong",
+            Category::Tinjauan => "Tinjauan besar/lama",
         }
     }
 }
+
+/// Folder that receives a file the user explicitly approves from the large/old
+/// review tab. Approving a suggestion is a reversible move, never a
+/// quarantine: a unique file stays inside the user's tree.
+pub const REVIEW_FOLDER: &str = "Tinjauan";
 
 /// One proposed filesystem change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +144,12 @@ pub struct PlanSummary {
     pub empty_files: usize,
     pub total_actions: usize,
     pub enabled_actions: usize,
+    /// Disabled large/old review suggestions (never enabled by the planner).
+    #[serde(default)]
+    pub suggestions: usize,
+    /// Total bytes covered by those suggestions.
+    #[serde(default)]
+    pub suggestions_bytes: u64,
 }
 
 impl PlanSummary {
@@ -255,6 +272,39 @@ pub fn build_plan(
     keeper_config: &KeeperConfig,
     now_secs: i64,
 ) -> Result<Plan> {
+    build_plan_with_review(
+        root,
+        files,
+        empty_files,
+        dirs,
+        groups,
+        mode,
+        rules,
+        keeper_config,
+        &LargeOldReviewConfig::default(),
+        now_secs,
+    )
+}
+
+/// Same as [`build_plan`], with an explicit large/old review policy.
+///
+/// The policy only adds `Category::Tinjauan` actions that start disabled, so
+/// enabling it can never start a mutation by itself. A file already covered by
+/// an executable action is never suggested twice.
+#[allow(clippy::too_many_arguments)]
+pub fn build_plan_with_review(
+    root: &Path,
+    files: &[FileEntry],
+    empty_files: &[PathBuf],
+    dirs: &[PathBuf],
+    groups: &[DuplicateGroup],
+    mode: OrganizeMode,
+    rules: &RulesConfig,
+    keeper_config: &KeeperConfig,
+    review: &LargeOldReviewConfig,
+    now_secs: i64,
+) -> Result<Plan> {
+    review.validate()?;
     let mut plan = Plan {
         root: root.to_path_buf(),
         ..Default::default()
@@ -467,6 +517,46 @@ pub fn build_plan(
         });
     }
 
+    // Large/old review suggestions (F2). Always disabled: the user must enable
+    // each one (or the whole category) explicitly. A file already carrying an
+    // action is skipped so a suggestion never shadows a real plan entry, and a
+    // file already inside the review folder is not suggested again.
+    let review_dir = root.join(REVIEW_FOLDER);
+    let mut suggested = 0usize;
+    let mut suggested_bytes = 0u64;
+    for f in files {
+        let Some(reason) = review.reason_for(f, now_secs) else {
+            continue;
+        };
+        if plan
+            .actions
+            .iter()
+            .any(|a| a.action.target_path() == Some(f.path.as_path()))
+        {
+            continue;
+        }
+        if f.path.parent() == Some(review_dir.as_path()) {
+            continue;
+        }
+        let Some(name) = f.path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        suggested += 1;
+        suggested_bytes = suggested_bytes.saturating_add(f.size);
+        plan.actions.push(PlanAction {
+            id: format!("review-{suggested}"),
+            action: Action::Move {
+                from: f.path.clone(),
+                to: review_dir.join(name),
+            },
+            category: Category::Tinjauan,
+            reason,
+            bytes_affected: f.size,
+            enabled: false,
+            group_id: None,
+        });
+    }
+
     plan.summary = PlanSummary {
         files_found: files.len(),
         duplicate_files: plan
@@ -492,7 +582,9 @@ pub fn build_plan(
         empty_dirs: plan.directory_snapshots.len(),
         empty_files: empty_files.len(),
         total_actions: plan.actions.len(),
-        enabled_actions: plan.actions.len(),
+        enabled_actions: plan.actions.iter().filter(|a| a.enabled).count(),
+        suggestions: suggested,
+        suggestions_bytes: suggested_bytes,
     };
     Ok(plan)
 }
@@ -542,10 +634,12 @@ pub(crate) fn organization_action(
     now: i64,
     ordinal: usize,
 ) -> Option<PlanAction> {
-    let dest_dir = rules::destination_for(file, mode, config, now)?;
-    if rules::already_organized(file, root, &dest_dir) {
+    // Files the user already filed under the review folder are sorted on
+    // purpose; reorganizing them would fight the review decision.
+    if file.path.parent() == Some(root.join(REVIEW_FOLDER).as_path()) {
         return None;
     }
+    let dest_dir = rules::destination_for(file, mode, config, now)?;
     let name = file.path.file_name()?.to_str()?;
     let to = root.join(&dest_dir).join(name);
     if to == file.path {

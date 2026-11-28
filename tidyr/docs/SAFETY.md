@@ -177,6 +177,22 @@ Tauri shell and the CLI inherit them automatically.
   cancellation without creating an output, symlink identity, URI rejection,
   quarantine-root purge containment, and streaming short reads/writes.
 
+## Large/old review suggestions
+
+- Suggestions are review prompts, never removals: every generated action is
+  created `enabled = false`, and enabling one is a reversible move into the
+  review folder, not a quarantine.
+- Defaults are off, so enabling F2 cannot change an existing user's plan.
+- One file carries one intention: a file the plan already quarantines is never
+  also suggested, and organization skips files claimed by review.
+- A missing mtime (`0`) is "unknown" and is never called old.
+- Enforced by `tests/large_old_review.rs`: `default_policy_produces_no_suggestions_and_changes_no_behavior`,
+  `thresholds_are_strict_and_category_scope_is_applied`,
+  `a_suggestion_never_removes_or_overwrites_anything`,
+  `enabled_suggestion_apply_and_undo_restores_identity`,
+  `old_file_review_ignores_unknown_mtime_and_keeps_fresh_files`,
+  `sorting_pages_are_stable_and_cover_every_row`.
+
 ## Bounded catalog review
 
 - Catalog pages use stable row IDs; a displayed index is never a provider or

@@ -18,7 +18,114 @@ pub enum OrganizeMode {
     ByDate,
 }
 
-/// Tunable thresholds for organization rules.
+/// Smallest accepted large-file threshold: 1 MiB.
+pub const LARGE_REVIEW_BYTES_MIN: u64 = 1024 * 1024;
+/// Largest accepted large-file threshold: 1 TiB.
+pub const LARGE_REVIEW_BYTES_MAX: u64 = 1024 * 1024 * 1024 * 1024;
+/// Shortest accepted age threshold, in days.
+pub const OLD_REVIEW_DAYS_MIN: i64 = 1;
+/// Longest accepted age threshold, in days (100 years).
+pub const OLD_REVIEW_DAYS_MAX: i64 = 36_500;
+
+/// Suggest-only policy for reviewing large and old files (F2).
+///
+/// Both rules are **off** by default, and every suggestion they produce is
+/// created disabled. A plan built with the default policy is identical to one
+/// built before this policy existed, so existing users see no new actions.
+/// Suggestions never quarantine or delete anything: enabling one only makes
+/// its explicit, reversible review action executable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "snake_case")]
+pub struct LargeOldReviewConfig {
+    /// Propose files strictly larger than [`Self::large_bytes`].
+    pub large_files: bool,
+    /// Byte threshold for large files; valid 1 MiB ..= 1 TiB.
+    pub large_bytes: u64,
+    /// Propose files strictly older than [`Self::old_days`].
+    pub old_files: bool,
+    /// Age threshold in days; valid 1 ..= 36500.
+    pub old_days: i64,
+    /// Optional category scope. Empty means every file category.
+    pub categories: Vec<crate::classify::FileCategory>,
+}
+
+impl Default for LargeOldReviewConfig {
+    fn default() -> Self {
+        Self {
+            large_files: false,
+            large_bytes: 512 * 1024 * 1024,
+            old_files: false,
+            old_days: 365,
+            categories: Vec::new(),
+        }
+    }
+}
+
+impl LargeOldReviewConfig {
+    /// Reject thresholds outside the reviewed bounds with a clear error code.
+    pub fn validate(&self) -> crate::Result<()> {
+        if !(LARGE_REVIEW_BYTES_MIN..=LARGE_REVIEW_BYTES_MAX).contains(&self.large_bytes) {
+            return Err(crate::Error::ActionFailed(
+                "large-review-bytes-must-be-1-mib-through-1-tib".to_string(),
+            ));
+        }
+        if !(OLD_REVIEW_DAYS_MIN..=OLD_REVIEW_DAYS_MAX).contains(&self.old_days) {
+            return Err(crate::Error::ActionFailed(
+                "large-review-days-must-be-1-through-36500".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.large_files || self.old_files
+    }
+
+    /// Cheap optional category scoping, using the shared classifier.
+    pub fn accepts_category(&self, path: &Path) -> bool {
+        self.categories.is_empty() || self.categories.contains(&classify_by_extension(path))
+    }
+
+    /// Explicit Indonesian review reason for one scanned file, or `None`.
+    ///
+    /// Both comparisons are strict: a file exactly at a threshold is not
+    /// suggested. Files without a usable modification time are never called
+    /// old.
+    pub fn reason_for(&self, entry: &FileEntry, now_secs: i64) -> Option<String> {
+        if !self.is_enabled() || !self.accepts_category(&entry.path) {
+            return None;
+        }
+        let mut parts: Vec<String> = Vec::new();
+        if self.large_files && entry.size > self.large_bytes {
+            parts.push(format!(
+                "File besar {} (batas {})",
+                crate::classify::format_bytes_id(entry.size),
+                crate::classify::format_bytes_id(self.large_bytes),
+            ));
+        }
+        // A zero mtime means "unknown" (never set), not "1970": every other
+        // value is a real timestamp and may legitimately precede the epoch.
+        if self.old_files && entry.mtime != 0 {
+            let age = now_secs.saturating_sub(entry.mtime);
+            let limit = self.old_days.saturating_mul(86_400);
+            if age > limit {
+                parts.push(format!(
+                    "File lama, terakhir diubah {} hari lalu (batas {} hari)",
+                    age / 86_400,
+                    self.old_days,
+                ));
+            }
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "{}. Disarankan untuk ditinjau, tidak dipilih otomatis.",
+            parts.join("; ")
+        ))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RulesConfig {
     /// Installers older than this many days are proposed to "Installer lama".

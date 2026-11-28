@@ -288,3 +288,27 @@ fn disabling_folder_cleanup_survives_a_keeper_change() {
         "a deliberate folder opt-out must survive keeper changes"
     );
 }
+
+#[test]
+fn empty_quarantine_uses_real_filesystem_paths_and_survives_restart() {
+    let fixture = Fixture::new();
+    FsBackend::write(fixture.root.join("keep.bin"), b"keep me").unwrap();
+    FsBackend::write(fixture.root.join("zero.bin"), b"").unwrap();
+    FsBackend::create_dir_all(fixture.root.join("outer/inner")).unwrap();
+    fixture.build();
+    let result = fixture.apply(true);
+    assert_eq!(result.empty_dirs_quarantined, 2);
+    assert_eq!(result.files_quarantined, 1);
+    assert_eq!(result.not_applied_count, 0, "{:?}", result.outcomes);
+
+    // Drop every handle (process-death analogue), reopen, and undo.
+    drop(fixture.store);
+    let store = PlanStore::open(&fixture.app.join("cache.db")).unwrap();
+    let conn = journal::open(&fixture.app.join("journal.db")).unwrap();
+    let q = quarantine::Quarantine::open(&fixture.app).unwrap();
+    let undone = apply::undo_session_store(&conn, &q, &result.session_id, &store).unwrap();
+    assert_eq!(undone.failed_count, 0, "{:?}", undone.outcomes);
+    assert!(fixture.root.join("zero.bin").is_file());
+    assert!(fixture.root.join("outer/inner").is_dir());
+    assert!(fixture.root.join("keep.bin").is_file());
+}
