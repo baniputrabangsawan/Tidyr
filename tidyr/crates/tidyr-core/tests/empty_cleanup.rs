@@ -254,3 +254,37 @@ fn legacy_forward_directory_delete_requires_review() {
         "a persisted destructive action must not delete without review"
     );
 }
+
+#[test]
+fn disabling_folder_cleanup_survives_a_keeper_change() {
+    let fixture = Fixture::new();
+    FsBackend::write(fixture.root.join("dup-a.txt"), b"same bytes here").unwrap();
+    FsBackend::write(fixture.root.join("dup-b.txt"), b"same bytes here").unwrap();
+    FsBackend::create_dir_all(fixture.root.join("empty")).unwrap();
+    fixture.build();
+    let group = fixture.store.groups_page(0, 128).unwrap().items[0].clone();
+    let members = fixture.store.members_page(&group.id, 0, 128).unwrap();
+    let other = members
+        .items
+        .iter()
+        .find(|member| member.id != group.keeper)
+        .unwrap()
+        .id;
+
+    fixture
+        .store
+        .set_all_enabled(Some(Category::FolderKosong), false)
+        .unwrap();
+    fixture.store.set_keeper(&group.id, other).unwrap();
+
+    let folder_actions = fixture.actions();
+    let folders: Vec<&PlanAction> = folder_actions
+        .iter()
+        .filter(|action| action.category == Category::FolderKosong)
+        .collect();
+    assert!(!folders.is_empty(), "the folder action is rebuilt");
+    assert!(
+        folders.iter().all(|action| !action.enabled),
+        "a deliberate folder opt-out must survive keeper changes"
+    );
+}

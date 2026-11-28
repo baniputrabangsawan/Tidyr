@@ -1272,17 +1272,27 @@ impl PlanStore {
                 }
             }
         }
-        self.conn.execute_batch("CREATE TEMP TABLE IF NOT EXISTS directory_toggles(id TEXT PRIMARY KEY,enabled INTEGER); DELETE FROM directory_toggles;")?;
-        self.conn.execute(
-            "INSERT INTO directory_toggles SELECT id,enabled FROM scan_actions WHERE category=?1",
-            [serde_json::to_string(&Category::FolderKosong)?],
+        // Folder actions are rebuilt with new ids, so preserve the user's
+        // enable/disable choice by reviewed path, never by the old action id.
+        self.conn.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS directory_toggles(
+                 category TEXT NOT NULL, source_path TEXT NOT NULL, enabled INTEGER NOT NULL,
+                 PRIMARY KEY(category, source_path));
+             DELETE FROM directory_toggles;",
         )?;
         self.conn.execute(
-            "DELETE FROM scan_actions WHERE category=?1",
+            "INSERT INTO directory_toggles SELECT category,source_path,enabled
+             FROM scan_actions WHERE category=?1 AND source_path IS NOT NULL",
             [serde_json::to_string(&Category::FolderKosong)?],
         )?;
         self.build_empty_directories(&root, &CancelFlag::new())?;
-        self.conn.execute("UPDATE scan_actions SET enabled=coalesce((SELECT enabled FROM directory_toggles d WHERE d.id=scan_actions.id),enabled) WHERE category=?1",[serde_json::to_string(&Category::FolderKosong)?])?;
+        self.conn.execute(
+            "UPDATE scan_actions SET enabled=coalesce((SELECT enabled FROM directory_toggles d
+               WHERE d.category=scan_actions.category AND d.source_path=scan_actions.source_path),
+               enabled)
+             WHERE category=?1",
+            [serde_json::to_string(&Category::FolderKosong)?],
+        )?;
         self.conn
             .execute("UPDATE scan_state SET phase='ready' WHERE id=1", [])?;
         self.summary()
