@@ -126,6 +126,159 @@ impl LargeOldReviewConfig {
     }
 }
 
+/// One scanner exclusion. Folder prefixes stay exact and cheap; glob patterns
+/// match `/`-separated paths relative to the scan root, so a user can exclude
+/// `*.tmp` or `Photos/2024/**`.
+///
+/// Matching is purely lexical: it never follows symlinks or reads contents, so
+/// an exclusion cannot be used to probe the filesystem.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ExclusionRule {
+    Folder { path: PathBuf },
+    Glob { pattern: String },
+}
+
+impl ExclusionRule {
+    pub fn validate(&self) -> crate::Result<()> {
+        match self {
+            ExclusionRule::Folder { path } => {
+                if path.as_os_str().is_empty() {
+                    return Err(crate::Error::ActionFailed(
+                        "exclusion-folder-must-not-be-empty".to_string(),
+                    ));
+                }
+                Ok(())
+            }
+            ExclusionRule::Glob { pattern } => {
+                let trimmed = pattern.trim();
+                if trimmed.is_empty() || trimmed == "**" || trimmed == "*" {
+                    return Err(crate::Error::ActionFailed(
+                        "exclusion-glob-must-be-specific".to_string(),
+                    ));
+                }
+                if trimmed.split('/').any(|segment| segment == "..") {
+                    return Err(crate::Error::ActionFailed(
+                        "exclusion-glob-must-not-escape-root".to_string(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn matches(&self, relative: &str, canonical: &Path, folders: &[PathBuf]) -> bool {
+        match self {
+            ExclusionRule::Folder { .. } => {
+                folders.iter().any(|folder| canonical.starts_with(folder))
+            }
+            ExclusionRule::Glob { pattern } => {
+                if glob_matches(pattern, relative) {
+                    return true;
+                }
+                !pattern.contains('/')
+                    && relative
+                        .rsplit('/')
+                        .next()
+                        .is_some_and(|name| glob_matches(pattern, name))
+            }
+        }
+    }
+}
+
+/// Minimal glob matcher: `*` within a segment, `**` across segments, `?` for one
+/// character. No new dependency and no regular-expression backtracking.
+pub fn glob_matches(pattern: &str, text: &str) -> bool {
+    fn segments(pattern: &[&str], text: &[&str]) -> bool {
+        match pattern.split_first() {
+            None => text.is_empty(),
+            Some((&"**", rest)) => (0..=text.len()).any(|skip| segments(rest, &text[skip..])),
+            Some((head, rest)) => match text.split_first() {
+                Some((candidate, tail)) if segment_matches(head, candidate) => segments(rest, tail),
+                _ => false,
+            },
+        }
+    }
+    fn segment_matches(pattern: &str, text: &str) -> bool {
+        let pattern: Vec<char> = pattern.chars().collect();
+        let text: Vec<char> = text.chars().collect();
+        let mut memo = vec![vec![None; text.len() + 1]; pattern.len() + 1];
+        fn walk(
+            p: usize,
+            t: usize,
+            pattern: &[char],
+            text: &[char],
+            memo: &mut [Vec<Option<bool>>],
+        ) -> bool {
+            if let Some(done) = memo[p][t] {
+                return done;
+            }
+            let result = if p == pattern.len() {
+                t == text.len()
+            } else if pattern[p] == '*' {
+                walk(p + 1, t, pattern, text, memo)
+                    || (t < text.len() && walk(p, t + 1, pattern, text, memo))
+            } else if t < text.len() && (pattern[p] == '?' || pattern[p] == text[t]) {
+                walk(p + 1, t + 1, pattern, text, memo)
+            } else {
+                false
+            };
+            memo[p][t] = Some(result);
+            result
+        }
+        walk(0, 0, &pattern, &text, &mut memo)
+    }
+    let pattern: Vec<&str> = pattern.split('/').collect();
+    let text: Vec<&str> = text.split('/').filter(|s| !s.is_empty()).collect();
+    segments(&pattern, &text)
+}
+
+/// Compiled exclusion set shared by the scanner and its tests.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Exclusions {
+    pub rules: Vec<ExclusionRule>,
+}
+
+impl Exclusions {
+    pub fn validate(&self) -> crate::Result<()> {
+        for rule in &self.rules {
+            rule.validate()?;
+        }
+        Ok(())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    /// Canonical folder prefixes, computed once per scan.
+    pub fn folders(&self) -> Vec<PathBuf> {
+        self.rules
+            .iter()
+            .filter_map(|rule| match rule {
+                ExclusionRule::Folder { path } => {
+                    Some(crate::safety::canonicalize_best_effort(path))
+                }
+                ExclusionRule::Glob { .. } => None,
+            })
+            .collect()
+    }
+
+    /// Cheap folder-prefix test, kept separate so a glob-free scan behaves
+    /// exactly as before.
+    pub fn folder_hit(&self, canonical: &Path, folders: &[PathBuf]) -> bool {
+        folders.iter().any(|folder| canonical.starts_with(folder))
+    }
+
+    /// Match one scanned path and its `/`-separated path relative to the root.
+    pub fn excludes(&self, relative: &str, canonical: &Path, folders: &[PathBuf]) -> bool {
+        self.rules
+            .iter()
+            .any(|rule| rule.matches(relative, canonical, folders))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RulesConfig {
     /// Installers older than this many days are proposed to "Installer lama".

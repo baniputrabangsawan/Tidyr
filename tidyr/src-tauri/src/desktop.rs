@@ -182,12 +182,23 @@ async fn scan_folder_cmd(
     // work when settings cannot be loaded.
     let settings = read_settings(&settings_path).unwrap_or_default();
     let review_policy = settings.review;
-    let mut excluded: Vec<PathBuf> = settings
+    let mut rules: Vec<tidyr_core::rules::ExclusionRule> = settings
         .excluded_folders
         .into_iter()
-        .map(PathBuf::from)
+        .map(|path| tidyr_core::rules::ExclusionRule::Folder {
+            path: PathBuf::from(path),
+        })
+        .chain(
+            settings
+                .excluded_globs
+                .into_iter()
+                .map(|pattern| tidyr_core::rules::ExclusionRule::Glob { pattern }),
+        )
         .collect();
-    excluded.push(dir.clone());
+    // The app's own data directory is never a scan target.
+    rules.push(tidyr_core::rules::ExclusionRule::Folder { path: dir.clone() });
+    let exclusions = tidyr_core::rules::Exclusions { rules };
+    exclusions.validate().map_err(|e| e.to_string())?;
     let handle = tokio::task::spawn_blocking(move || {
         let profile = FsBackend.device_profile();
         let policy = profile.resource_policy();
@@ -197,12 +208,13 @@ async fn scan_folder_cmd(
         store.set_resource_policy(policy);
         let source = tidyr_core::source::SourceId::from(root.clone());
         let counts = store
-            .scan(
+            .scan_with_exclusions(
                 &FsBackend,
                 tidyr_core::backend::ListingRoot::Directory(&source),
-                &excluded,
+                &exclusions,
                 &progress,
                 &cancel,
+                &|_| true,
             )
             .map_err(|e| {
                 if cancel.is_cancelled() {
@@ -681,6 +693,9 @@ pub struct Settings {
     // quarantine_dir: omitted by design — quarantine is app-managed in app_data_dir/quarantine
     pub retention_days: i64,
     pub excluded_folders: Vec<String>,
+    /// Glob patterns relative to the scan root, e.g. `*.tmp` or `Photos/**`.
+    #[serde(default)]
+    pub excluded_globs: Vec<String>,
     pub auto_update_check: bool,
     pub language: String,
     pub theme: String,
@@ -700,6 +715,7 @@ impl Default for Settings {
         Self {
             retention_days: 30,
             excluded_folders: Vec::new(),
+            excluded_globs: Vec::new(),
             auto_update_check: true,
             language: "id".to_string(),
             theme: "system".to_string(),

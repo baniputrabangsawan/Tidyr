@@ -328,11 +328,14 @@ pub async fn mobile_scan(
             ..Default::default()
         };
         let backend = SafBackend(app.clone());
+        // Android media listings carry no user exclusions; the app data
+        // directory is not addressable through MediaStore.
+        let exclusions = tidyr_core::rules::Exclusions::default();
         store
             .scan_filtered(
                 &backend,
                 ListingRoot::MediaStore,
-                &[],
+                &exclusions,
                 &progress,
                 cancel,
                 &|entry| {

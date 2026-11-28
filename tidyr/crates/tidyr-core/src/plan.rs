@@ -399,9 +399,46 @@ pub fn build_plan_with_review(
             _ => None,
         })
         .collect();
+    // Large/old review (F2): built before organization so an explicit review
+    // prompt outranks a cosmetic move, and always disabled so nothing can be
+    // applied without the user enabling it. Quarantine-backed intentions above
+    // (duplicates, empty files) always win.
+    let review_dir = root.join(REVIEW_FOLDER);
+    let mut suggested = 0usize;
+    let mut suggested_bytes = 0u64;
+    let mut suggested_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    for f in files {
+        let Some(reason) = review.reason_for(f, now_secs) else {
+            continue;
+        };
+        if quarantined.contains(&f.path)
+            || suggested_paths.contains(&f.path)
+            || f.path.parent() == Some(review_dir.as_path())
+        {
+            continue;
+        }
+        let Some(name) = f.path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        suggested += 1;
+        suggested_bytes = suggested_bytes.saturating_add(f.size);
+        suggested_paths.insert(f.path.clone());
+        plan.actions.push(PlanAction {
+            id: format!("review-{suggested}"),
+            action: Action::Move {
+                from: f.path.clone(),
+                to: review_dir.join(name),
+            },
+            category: Category::Tinjauan,
+            reason,
+            bytes_affected: f.size,
+            enabled: false,
+            group_id: None,
+        });
+    }
     let mut move_n = 0usize;
     for f in files {
-        if quarantined.contains(&f.path) {
+        if quarantined.contains(&f.path) || suggested_paths.contains(&f.path) {
             continue;
         }
         if let Some(action) = organization_action(root, f, mode, rules, now_secs, move_n + 1) {
@@ -412,8 +449,7 @@ pub fn build_plan_with_review(
 
     // Empty dirs: any dir under root left without files after enabled moves.
     let moved_or_quarantined: BTreeSet<&Path> = plan
-        .actions
-        .iter()
+        .enabled_actions()
         .filter_map(|a| match &a.action {
             Action::Move { from, .. } => Some(from.as_path()),
             Action::Quarantine { path, .. } => Some(path.as_path()),
@@ -513,46 +549,6 @@ pub fn build_plan_with_review(
             reason: "Folder kosong, disimpan di karantina".to_string(),
             bytes_affected: 0,
             enabled: true,
-            group_id: None,
-        });
-    }
-
-    // Large/old review suggestions (F2). Always disabled: the user must enable
-    // each one (or the whole category) explicitly. A file already carrying an
-    // action is skipped so a suggestion never shadows a real plan entry, and a
-    // file already inside the review folder is not suggested again.
-    let review_dir = root.join(REVIEW_FOLDER);
-    let mut suggested = 0usize;
-    let mut suggested_bytes = 0u64;
-    for f in files {
-        let Some(reason) = review.reason_for(f, now_secs) else {
-            continue;
-        };
-        if plan
-            .actions
-            .iter()
-            .any(|a| a.action.target_path() == Some(f.path.as_path()))
-        {
-            continue;
-        }
-        if f.path.parent() == Some(review_dir.as_path()) {
-            continue;
-        }
-        let Some(name) = f.path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        suggested += 1;
-        suggested_bytes = suggested_bytes.saturating_add(f.size);
-        plan.actions.push(PlanAction {
-            id: format!("review-{suggested}"),
-            action: Action::Move {
-                from: f.path.clone(),
-                to: review_dir.join(name),
-            },
-            category: Category::Tinjauan,
-            reason,
-            bytes_affected: f.size,
-            enabled: false,
             group_id: None,
         });
     }

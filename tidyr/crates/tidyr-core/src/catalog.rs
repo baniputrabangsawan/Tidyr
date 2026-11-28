@@ -100,6 +100,21 @@ pub struct SuggestionPage {
     pub sort: SuggestionSort,
 }
 
+/// One scan's exclusion state, bundled so listing and batch insertion share a
+/// single borrow instead of three parallel arguments.
+struct ScanFilter<'a> {
+    folders: &'a [PathBuf],
+    exclusions: &'a crate::rules::Exclusions,
+    root: Option<&'a Path>,
+}
+
+impl ScanFilter<'_> {
+    fn excludes(&self, relative: &str, canonical: &Path) -> bool {
+        self.exclusions.folder_hit(canonical, self.folders)
+            || self.exclusions.excludes(relative, canonical, self.folders)
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ScanCounts {
     pub files: u64,
@@ -236,7 +251,13 @@ impl PlanStore {
                 return Err(Error::ActionFailed("scan-root-not-directory".into()));
             }
             let entries = backend.list(ListingRoot::Directory(root), cancel)?;
-            self.consume_listing(entries, true, &[], progress, cancel, &|_| true)?;
+            let no_exclusions = crate::rules::Exclusions::default();
+            let filter = ScanFilter {
+                folders: &[],
+                exclusions: &no_exclusions,
+                root: None,
+            };
+            self.consume_listing(entries, true, &filter, progress, cancel, &|_| true)?;
         }
         interrupted(cancel)?;
         self.conn
@@ -273,7 +294,27 @@ impl PlanStore {
         progress: &ScanProgress,
         cancel: &CancelFlag,
     ) -> Result<ScanCounts> {
-        self.scan_filtered(backend, root, excluded, progress, cancel, &|_| true)
+        let exclusions = crate::rules::Exclusions {
+            rules: excluded
+                .iter()
+                .map(|path| crate::rules::ExclusionRule::Folder { path: path.clone() })
+                .collect(),
+        };
+        self.scan_with_exclusions(backend, root, &exclusions, progress, cancel, &|_| true)
+    }
+
+    /// Scan with folder prefixes and glob patterns (F3).
+    pub fn scan_with_exclusions<B: FileBackend>(
+        &self,
+        backend: &B,
+        root: ListingRoot<'_>,
+        exclusions: &crate::rules::Exclusions,
+        progress: &ScanProgress,
+        cancel: &CancelFlag,
+        predicate: &dyn Fn(&BackendEntry) -> bool,
+    ) -> Result<ScanCounts> {
+        exclusions.validate()?;
+        self.scan_filtered(backend, root, exclusions, progress, cancel, predicate)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -281,7 +322,7 @@ impl PlanStore {
         &self,
         backend: &B,
         root: ListingRoot<'_>,
-        excluded: &[PathBuf],
+        exclusions: &crate::rules::Exclusions,
         progress: &ScanProgress,
         cancel: &CancelFlag,
         predicate: &dyn Fn(&BackendEntry) -> bool,
@@ -292,10 +333,15 @@ impl PlanStore {
         tx.commit()?;
         interrupted(cancel)?;
         let strict = !matches!(root, ListingRoot::Directory(SourceId::Path { .. }));
-        let canonical_excluded: Vec<_> = excluded
-            .iter()
-            .map(|p| crate::safety::canonicalize_best_effort(p))
-            .collect();
+        let excluded_folders = exclusions.folders();
+        // Relative matching needs the root now: `scan_state.root` is only
+        // written once the first listing has been consumed.
+        let scan_root: Option<PathBuf> = match root {
+            ListingRoot::Directory(SourceId::Path { path }) => {
+                Some(crate::safety::canonicalize_best_effort(path))
+            }
+            _ => None,
+        };
         match root {
             ListingRoot::Directory(source) => {
                 let entry = backend.metadata(source)?;
@@ -310,14 +356,12 @@ impl PlanStore {
             }
             ListingRoot::MediaStore => {
                 let entries = backend.list(ListingRoot::MediaStore, cancel)?;
-                self.consume_listing(
-                    entries,
-                    strict,
-                    &canonical_excluded,
-                    progress,
-                    cancel,
-                    predicate,
-                )?;
+                let filter = ScanFilter {
+                    folders: &excluded_folders,
+                    exclusions,
+                    root: scan_root.as_deref(),
+                };
+                self.consume_listing(entries, strict, &filter, progress, cancel, predicate)?;
             }
         }
         loop {
@@ -335,14 +379,14 @@ impl PlanStore {
             };
             let source: SourceId = serde_json::from_str(&source)?;
             match backend.list(ListingRoot::Directory(&source), cancel) {
-                Ok(entries) => self.consume_listing(
-                    entries,
-                    strict,
-                    &canonical_excluded,
-                    progress,
-                    cancel,
-                    predicate,
-                )?,
+                Ok(entries) => {
+                    let filter = ScanFilter {
+                        folders: &excluded_folders,
+                        exclusions,
+                        root: scan_root.as_deref(),
+                    };
+                    self.consume_listing(entries, strict, &filter, progress, cancel, predicate)?
+                }
                 Err(error) => {
                     self.issue("unreadable", &PathBuf::from(path), &error.to_string())?;
                     if strict {
@@ -379,11 +423,11 @@ impl PlanStore {
         Ok(())
     }
 
-    fn consume_listing(
+    fn consume_listing<'a>(
         &self,
         entries: impl Iterator<Item = std::io::Result<BackendEntry>>,
         strict: bool,
-        excluded: &[PathBuf],
+        filter: &ScanFilter<'a>,
         progress: &ScanProgress,
         cancel: &CancelFlag,
         predicate: &dyn Fn(&BackendEntry) -> bool,
@@ -404,17 +448,17 @@ impl PlanStore {
                 }
             }
             if batch.len() == self.batch_size {
-                self.insert_batch(&batch, excluded, progress, cancel)?;
+                self.insert_batch(&batch, filter, progress, cancel)?;
                 batch.clear();
             }
         }
-        self.insert_batch(&batch, excluded, progress, cancel)
+        self.insert_batch(&batch, filter, progress, cancel)
     }
 
     fn insert_batch(
         &self,
         batch: &[BackendEntry],
-        excluded: &[PathBuf],
+        filter: &ScanFilter<'_>,
         progress: &ScanProgress,
         cancel: &CancelFlag,
     ) -> Result<()> {
@@ -424,12 +468,15 @@ impl PlanStore {
             if entry.hidden && entry.kind != EntryKind::Symlink {
                 continue;
             }
-            if !excluded.is_empty() {
-                if let SourceId::Path { path } = &entry.source {
-                    let canonical = crate::safety::canonicalize_best_effort(path);
-                    if excluded.iter().any(|p| canonical.starts_with(p)) {
-                        continue;
-                    }
+            if let SourceId::Path { path } = &entry.source {
+                let canonical = crate::safety::canonicalize_best_effort(path);
+                let relative = filter
+                    .root
+                    .and_then(|root| path.strip_prefix(root).ok())
+                    .map(|tail| tail.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                if filter.excludes(&relative, &canonical) {
+                    continue;
                 }
             }
             match entry.kind {
@@ -838,11 +885,16 @@ impl PlanStore {
                 self.write_group_actions(&group.id, id, cancel)?;
             }
         }
+        self.build_empty_files(cancel)?;
+        // Review is planned before organization so an explicit review prompt
+        // outranks a cosmetic move; quarantine-backed intentions (duplicates,
+        // empty files) were planned first and therefore win.
+        self.build_review_suggestions(root, review, now, cancel)?;
         let mut after = 0;
         let mut ordinal = 0;
         loop {
             interrupted(cancel)?;
-            let ids:Vec<i64>=self.conn.prepare_cached("SELECT e.id FROM scan_entries e WHERE e.id>?1 AND e.size>0 AND NOT EXISTS(SELECT 1 FROM scan_actions a WHERE a.source_path=e.path AND a.group_id IS NOT NULL) AND NOT EXISTS(SELECT 1 FROM scan_actions a WHERE a.source_path=e.path AND json_extract(a.action,'$.action.kind') IN ('quarantine','quarantine_empty_dir')) ORDER BY e.id LIMIT 128")?.query_map([after],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            let ids:Vec<i64>=self.conn.prepare_cached("SELECT e.id FROM scan_entries e WHERE e.id>?1 AND e.size>0 AND NOT EXISTS(SELECT 1 FROM scan_actions a WHERE a.source_path=e.path) ORDER BY e.id LIMIT 128")?.query_map([after],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
             if ids.is_empty() {
                 break;
             }
@@ -860,10 +912,7 @@ impl PlanStore {
             }
             tx.commit()?;
         }
-        self.build_empty_files(cancel)?;
         self.build_empty_directories(root, cancel)?;
-        // Review is planned last so it never competes with a real action above.
-        self.build_review_suggestions(root, review, now, cancel)?;
         interrupted(cancel)?;
         self.conn
             .execute("UPDATE scan_state SET phase='ready' WHERE id=1", [])?;

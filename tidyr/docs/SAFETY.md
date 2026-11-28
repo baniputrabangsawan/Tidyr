@@ -177,6 +177,21 @@ Tauri shell and the CLI inherit them automatically.
   cancellation without creating an output, symlink identity, URI rejection,
   quarantine-root purge containment, and streaming short reads/writes.
 
+## Scanner exclusions
+
+- Exclusions are lexical only: folder prefixes match the canonical path, and
+  glob patterns match the path relative to the scan root. Nothing is followed
+  or read to decide an exclusion, so a pattern cannot probe the filesystem.
+- Patterns that would exclude everything (`*`, `**`, empty) or escape the root
+  (`..`) are rejected instead of silently disabling the scan.
+- Excluded entries never reach the catalog, so they can never appear in a plan.
+- Enforced by `tests/exclusions.rs`: `glob_matching_handles_segments_and_wildcards`,
+  `dangerous_or_empty_patterns_are_rejected`,
+  `a_glob_excludes_matching_files_but_keeps_the_rest`,
+  `a_folder_prefix_and_a_glob_compose`,
+  `exclusions_are_deterministic_across_repeated_scans`,
+  `excluded_entries_never_reach_the_plan`.
+
 ## Large/old review suggestions
 
 - Suggestions are review prompts, never removals: every generated action is
