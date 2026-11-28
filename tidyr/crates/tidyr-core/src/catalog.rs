@@ -479,13 +479,30 @@ impl PlanStore {
         let config: String =
             self.conn
                 .query_row("SELECT config FROM scan_state WHERE id=1", [], |r| r.get(0))?;
-        let (_, _, keeper, _, _): (
-            OrganizeMode,
-            RulesConfig,
-            KeeperConfig,
-            i64,
-            crate::rules::LargeOldReviewConfig,
-        ) = serde_json::from_str(&config)?;
+        let parsed: serde_json::Value = serde_json::from_str(&config)?;
+        let len = parsed.as_array().map(|a| a.len()).unwrap_or(0);
+        let keeper = if len >= 6 {
+            serde_json::from_value::<(
+                OrganizeMode,
+                RulesConfig,
+                KeeperConfig,
+                i64,
+                crate::rules::LargeOldReviewConfig,
+                crate::rules::RuleSet,
+            )>(parsed)?
+            .2
+        } else if len == 5 {
+            serde_json::from_value::<(
+                OrganizeMode,
+                RulesConfig,
+                KeeperConfig,
+                i64,
+                crate::rules::LargeOldReviewConfig,
+            )>(parsed)?
+            .2
+        } else {
+            serde_json::from_value::<(OrganizeMode, RulesConfig, KeeperConfig, i64)>(parsed)?.2
+        };
         Ok(keeper)
     }
 
@@ -1070,13 +1087,41 @@ impl PlanStore {
         now: i64,
         cancel: &CancelFlag,
     ) -> Result<()> {
+        self.build_plan_with_rules(
+            root,
+            mode,
+            rules,
+            config,
+            review,
+            &crate::rules::RuleSet::default(),
+            now,
+            cancel,
+        )
+    }
+
+    /// Build a plan with user rules applied first-match-wins (F8). A matching
+    /// rule produces a Move/Rename only; quarantine-backed intentions and
+    /// empty-folder cleanup are unaffected.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_plan_with_rules(
+        &self,
+        root: &Path,
+        mode: OrganizeMode,
+        rules: &RulesConfig,
+        config: &KeeperConfig,
+        review: &crate::rules::LargeOldReviewConfig,
+        rule_set: &crate::rules::RuleSet,
+        now: i64,
+        cancel: &CancelFlag,
+    ) -> Result<()> {
         review.validate()?;
+        rule_set.validate()?;
         self.require_phase("deduped")?;
         self.conn.execute(
             "UPDATE scan_state SET phase='planning',root=?1,config=?2 WHERE id=1",
             params![
                 serde_json::to_string(root)?,
-                serde_json::to_string(&(mode, rules, config, now, review))?
+                serde_json::to_string(&(mode, rules, config, now, review, rule_set))?
             ],
         )?;
         let mut cursor = 0;
@@ -1117,6 +1162,10 @@ impl PlanStore {
             }
         }
         self.build_empty_files(cancel)?;
+        // User rules run before review and organization: a rule is an explicit
+        // instruction, so it outranks an automatic move. Quarantine-backed
+        // intentions were planned first and still win over a rule.
+        self.build_rule_actions(root, rule_set, now, cancel)?;
         // Review is planned before organization so an explicit review prompt
         // outranks a cosmetic move; quarantine-backed intentions (duplicates,
         // empty files) were planned first and therefore win.
@@ -1402,6 +1451,7 @@ impl PlanStore {
                 Category::Installer => summary.installers_archived = count,
                 Category::FolderKosong => {}
                 Category::Rapikan => {}
+                Category::Rules => summary.rule_actions = count,
                 Category::Tinjauan => summary.suggestions = count,
             }
         }
@@ -1584,7 +1634,17 @@ impl PlanStore {
                 .query_row("SELECT config FROM scan_state WHERE id=1", [], |r| r.get(0))?;
         let parsed: serde_json::Value = serde_json::from_str(&config)?;
         let len = parsed.as_array().map(|a| a.len()).unwrap_or(0);
-        if len >= 5 {
+        if len >= 6 {
+            let (mode, rules, _, now, review, _) = serde_json::from_value::<(
+                OrganizeMode,
+                RulesConfig,
+                KeeperConfig,
+                i64,
+                crate::rules::LargeOldReviewConfig,
+                crate::rules::RuleSet,
+            )>(parsed)?;
+            Ok((mode, rules, now, review))
+        } else if len == 5 {
             let (mode, rules, _, now, review) = serde_json::from_value::<(
                 OrganizeMode,
                 RulesConfig,
@@ -1741,6 +1801,80 @@ impl PlanStore {
         self.summary()
     }
 
+    /// Turn the first matching user rule into a Move/Rename action (F8).
+    ///
+    /// Rules run after quarantine-backed intentions (duplicates, empty files),
+    /// so a rule can never claim a file the plan already removes. Actions are
+    /// inserted disabled-or-enabled exactly like organization moves: enabled,
+    /// because a rule is an explicit instruction the user wrote.
+    fn build_rule_actions(
+        &self,
+        root: &Path,
+        rule_set: &crate::rules::RuleSet,
+        now: i64,
+        cancel: &CancelFlag,
+    ) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM scan_actions WHERE json_extract(action,'$.action.kind') IN ('move','rename')
+               AND json_extract(action,'$.category')=?1",
+            [serde_json::to_string(&Category::Rules)?],
+        )?;
+        if rule_set.is_empty() {
+            return Ok(());
+        }
+        let mut after = 0i64;
+        loop {
+            interrupted(cancel)?;
+            let ids: Vec<i64> = self
+                .conn
+                .prepare_cached(
+                    "SELECT id FROM scan_entries WHERE id>?1 AND size>0 ORDER BY id LIMIT 128",
+                )?
+                .query_map([after], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<i64>>>()?;
+            if ids.is_empty() {
+                break;
+            }
+            let tx = self.conn.unchecked_transaction()?;
+            for id in ids {
+                interrupted(cancel)?;
+                after = id;
+                // A file the plan already quarantines or reviews is taken.
+                let path: String =
+                    tx.query_row("SELECT path FROM scan_entries WHERE id=?1", [id], |r| {
+                        r.get(0)
+                    })?;
+                // A file the plan already removes is not the rule's to move.
+                let taken: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM scan_actions WHERE source_path=?1)",
+                    [&path],
+                    |r| r.get(0),
+                )?;
+                if taken {
+                    continue;
+                }
+                let member = self.member(id)?;
+                let relative_dir = member
+                    .file
+                    .path
+                    .strip_prefix(root)
+                    .ok()
+                    .and_then(|tail| tail.parent())
+                    .map(|parent| parent.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                let Some(rule) = rule_set.first_match(&member.file, &relative_dir, now) else {
+                    continue;
+                };
+                let Some(action) = Self::rule_plan_action(root, rule, &member.file) else {
+                    continue;
+                };
+                self.insert_action(&action)?;
+            }
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
     /// Insert suggest-only review actions for large/old files. Every action is
     /// created disabled: a suggestion is a review prompt, not a removal.
     fn build_review_suggestions(
@@ -1834,6 +1968,56 @@ impl PlanStore {
             tx.commit()?;
         }
         Ok(())
+    }
+
+    /// Translate one matched rule into the existing action vocabulary. Returns
+    /// `None` when the rule would be a no-op (already in place).
+    fn rule_plan_action(
+        root: &Path,
+        rule: &crate::rules::UserRule,
+        file: &FileEntry,
+    ) -> Option<PlanAction> {
+        match &rule.action {
+            crate::rules::RuleAction::Move { dest } => {
+                let to = root
+                    .join(dest.trim_matches('/'))
+                    .join(file.path.file_name()?);
+                if to == file.path {
+                    return None;
+                }
+                Some(PlanAction {
+                    id: format!("rule-{}-{}", rule.id, file.path.to_string_lossy().len()),
+                    action: Action::Move {
+                        from: file.path.clone(),
+                        to,
+                    },
+                    category: Category::Rules,
+                    reason: format!("Aturan Anda: {}", rule.id),
+                    bytes_affected: file.size,
+                    enabled: true,
+                    group_id: None,
+                })
+            }
+            crate::rules::RuleAction::Rename { template } => {
+                let rendered = crate::rules::render_rename_template(template, file)?;
+                let to = file.path.parent()?.join(rendered);
+                if to == file.path {
+                    return None;
+                }
+                Some(PlanAction {
+                    id: format!("rule-{}-{}", rule.id, file.path.to_string_lossy().len()),
+                    action: Action::Rename {
+                        from: file.path.clone(),
+                        to,
+                    },
+                    category: Category::Rules,
+                    reason: format!("Aturan Anda: {}", rule.id),
+                    bytes_affected: file.size,
+                    enabled: true,
+                    group_id: None,
+                })
+            }
+        }
     }
 
     /// One bounded page of large/old review suggestions. Ordering and the

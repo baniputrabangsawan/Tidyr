@@ -198,6 +198,7 @@ async fn scan_folder_cmd(
     let settings = read_settings(&settings_path).unwrap_or_default();
     let review_policy = settings.review;
     let keeper_policy = settings.keeper;
+    let rule_set = settings.rules;
     let mut rules: Vec<tidyr_core::rules::ExclusionRule> = settings
         .excluded_folders
         .into_iter()
@@ -256,12 +257,13 @@ async fn scan_folder_cmd(
                 }
             })?;
         store
-            .build_plan_reviewed(
+            .build_plan_with_rules(
                 &root,
                 organize_mode,
                 &rules::RulesConfig::default(),
                 &keeper_policy,
                 &review_policy,
+                &rule_set,
                 quarantine::now_secs(),
                 &cancel,
             )
@@ -732,6 +734,9 @@ pub struct Settings {
     /// Large/old review thresholds (F2). Both rules default to off.
     #[serde(default)]
     pub review: tidyr_core::rules::LargeOldReviewConfig,
+    /// Declarative user rules (F8), evaluated first-match-wins.
+    #[serde(default)]
+    pub rules: tidyr_core::rules::RuleSet,
 }
 
 impl Default for Settings {
@@ -748,6 +753,7 @@ impl Default for Settings {
             skipped_version: None,
             last_folder: None,
             review: tidyr_core::rules::LargeOldReviewConfig::default(),
+            rules: tidyr_core::rules::RuleSet::default(),
         }
     }
 }

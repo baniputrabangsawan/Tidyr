@@ -233,6 +233,270 @@ pub fn glob_matches(pattern: &str, text: &str) -> bool {
     segments(&pattern, &text)
 }
 
+// ---------------------------------------------------------------------------
+// Declarative user rules (F8)
+//
+// A rule is a data structure, not code: conditions are evaluated against the
+// scan metadata already in the catalog, and an action is produced through the
+// existing plan/executor path. Rules are ordered and first-match-wins, so two
+// rules can never disagree about one file.
+// ---------------------------------------------------------------------------
+
+/// One declarative condition. All present fields must match.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RuleCondition {
+    /// Case-insensitive glob over the file name (`*.pdf`, `foto-2024*`).
+    pub name_glob: Option<String>,
+    /// Case-insensitive substring the file name must contain.
+    pub name_contains: Option<String>,
+    /// Extension without the dot, e.g. `pdf`.
+    pub extension: Option<String>,
+    /// Minimum size in bytes, inclusive.
+    pub min_bytes: Option<u64>,
+    /// Maximum size in bytes, inclusive.
+    pub max_bytes: Option<u64>,
+    /// Minimum age in days, inclusive.
+    pub min_age_days: Option<i64>,
+    /// Restrict to a source folder prefix, relative to the scan root.
+    pub under_folder: Option<String>,
+    /// Restrict to a classifier category.
+    pub category: Option<crate::classify::FileCategory>,
+}
+
+impl RuleCondition {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// Reject contradictory or unparsable conditions instead of silently
+    /// matching nothing (or everything).
+    pub fn validate(&self) -> crate::Result<()> {
+        if let Some(glob) = &self.name_glob {
+            if glob.trim().is_empty() {
+                return Err(crate::Error::ActionFailed(
+                    "rule-name-glob-must-not-be-empty".to_string(),
+                ));
+            }
+        }
+        if let (Some(min), Some(max)) = (self.min_bytes, self.max_bytes) {
+            if min > max {
+                return Err(crate::Error::ActionFailed(
+                    "rule-byte-range-is-inverted".to_string(),
+                ));
+            }
+        }
+        if let Some(days) = self.min_age_days {
+            if days < 0 {
+                return Err(crate::Error::ActionFailed(
+                    "rule-age-must-not-be-negative".to_string(),
+                ));
+            }
+        }
+        if let Some(folder) = &self.under_folder {
+            if folder.split('/').any(|segment| segment == "..") {
+                return Err(crate::Error::ActionFailed(
+                    "rule-folder-must-not-escape-root".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluate against one scanned file and its path relative to the root.
+    pub fn matches(&self, entry: &FileEntry, relative_dir: &str, now_secs: i64) -> bool {
+        let name = entry
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if let Some(glob) = &self.name_glob {
+            if !glob_matches(&glob.to_lowercase(), &name.to_lowercase()) {
+                return false;
+            }
+        }
+        if let Some(contains) = &self.name_contains {
+            if !name.to_lowercase().contains(&contains.to_lowercase()) {
+                return false;
+            }
+        }
+        if let Some(ext) = &self.extension {
+            let actual = entry
+                .path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or_default();
+            if !actual.eq_ignore_ascii_case(ext.trim_start_matches('.')) {
+                return false;
+            }
+        }
+        if let Some(min) = self.min_bytes {
+            if entry.size < min {
+                return false;
+            }
+        }
+        if let Some(max) = self.max_bytes {
+            if entry.size > max {
+                return false;
+            }
+        }
+        if let Some(days) = self.min_age_days {
+            // An unknown mtime is never "old enough".
+            if entry.mtime == 0 || now_secs.saturating_sub(entry.mtime) < days * 86_400 {
+                return false;
+            }
+        }
+        if let Some(folder) = &self.under_folder {
+            let folder = folder.trim_matches('/');
+            if folder.is_empty() {
+                // The root itself: every file qualifies.
+            } else if relative_dir != folder && !relative_dir.starts_with(&format!("{folder}/")) {
+                return false;
+            }
+        }
+        if let Some(category) = self.category {
+            if classify_by_extension(&entry.path) != category {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// What a matching rule asks for. Only actions the executor can reverse.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RuleAction {
+    /// Move into `dest`, a path relative to the scan root.
+    Move { dest: String },
+    /// Rename in place; `template` supports `{name}`, `{ext}` and `{date}`.
+    Rename { template: String },
+}
+
+impl RuleAction {
+    pub fn validate(&self) -> crate::Result<()> {
+        match self {
+            RuleAction::Move { dest } => {
+                let dest = dest.trim().trim_matches('/');
+                if dest.is_empty() || dest.split('/').any(|s| s == "..") {
+                    return Err(crate::Error::ActionFailed(
+                        "rule-destination-must-be-a-relative-folder".to_string(),
+                    ));
+                }
+                Ok(())
+            }
+            RuleAction::Rename { template } => {
+                let t = template.trim();
+                if t.is_empty() || t.contains('/') || t.contains("..") {
+                    return Err(crate::Error::ActionFailed(
+                        "rule-rename-template-must-be-a-file-name".to_string(),
+                    ));
+                }
+                if !t.contains("{name}") {
+                    return Err(crate::Error::ActionFailed(
+                        "rule-rename-template-must-keep-the-original-name".to_string(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserRule {
+    /// Stable identity for selection and diagnostics.
+    pub id: String,
+    pub condition: RuleCondition,
+    pub action: RuleAction,
+    /// Disabled rules stay in the list but produce nothing.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl UserRule {
+    pub fn validate(&self) -> crate::Result<()> {
+        if self.id.trim().is_empty() {
+            return Err(crate::Error::ActionFailed(
+                "rule-id-must-not-be-empty".to_string(),
+            ));
+        }
+        if self.condition.is_empty() {
+            return Err(crate::Error::ActionFailed(
+                "rule-condition-must-have-at-least-one-test".to_string(),
+            ));
+        }
+        self.condition.validate()?;
+        self.action.validate()
+    }
+}
+
+/// Ordered rule set. Validation is all-or-nothing: a rule list with one bad
+/// entry is refused whole, so a typo can never silently shrink the plan.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuleSet {
+    pub rules: Vec<UserRule>,
+}
+
+impl RuleSet {
+    pub fn validate(&self) -> crate::Result<()> {
+        let mut seen = std::collections::HashSet::new();
+        for rule in &self.rules {
+            rule.validate()?;
+            if !seen.insert(rule.id.as_str()) {
+                return Err(crate::Error::ActionFailed(
+                    "rule-id-must-be-unique".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    /// First enabled rule that matches, in declaration order.
+    pub fn first_match(
+        &self,
+        entry: &FileEntry,
+        relative_dir: &str,
+        now_secs: i64,
+    ) -> Option<&UserRule> {
+        self.rules
+            .iter()
+            .filter(|rule| rule.enabled)
+            .find(|rule| rule.condition.matches(entry, relative_dir, now_secs))
+    }
+}
+
+/// Render a rename template for one file. `{date}` uses the file's own date so
+/// a batch rename stays stable across reruns.
+pub fn render_rename_template(template: &str, entry: &FileEntry) -> Option<String> {
+    let name = entry.path.file_stem().and_then(|n| n.to_str())?;
+    let ext = entry
+        .path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    let (year, month, day) = crate::classify::photo_date(&entry.path, entry.mtime);
+    let rendered = template
+        .replace("{name}", name)
+        .replace("{ext}", ext)
+        .replace("{date}", &format!("{year:04}-{month:02}-{day:02}"));
+    let rendered = rendered.trim();
+    if rendered.is_empty() {
+        None
+    } else {
+        Some(rendered.to_string())
+    }
+}
 /// Compiled exclusion set shared by the scanner and its tests.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]

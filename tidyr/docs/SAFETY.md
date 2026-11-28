@@ -177,6 +177,24 @@ Tauri shell and the CLI inherit them automatically.
   cancellation without creating an output, symlink identity, URI rejection,
   quarantine-root purge containment, and streaming short reads/writes.
 
+## Declarative user rules
+
+- A rule produces only `Move` or `Rename`, i.e. actions whose durable inverse
+  and undo path already exist. `copy` is not emitted until it has one.
+- Rules are ordered and first-match-wins, so two rules never disagree about one
+  file, and a disabled rule produces nothing.
+- Validation is all-or-nothing: one bad rule refuses the whole set rather than
+  silently shrinking the plan. Destinations may not escape the scan root.
+- A file the plan already quarantines is never claimed by a rule.
+- An unknown mtime is never "old enough" for an age condition.
+- Enforced by `tests/user_rules.rs`: `a_name_glob_moves_matching_files_only`,
+  `first_match_wins_and_later_rules_do_not_stack`, `disabled_rules_produce_nothing`,
+  `size_age_folder_and_category_conditions_compose`,
+  `a_rename_template_renders_name_extension_and_date`,
+  `invalid_rules_are_rejected_whole`,
+  `a_rule_action_applies_and_undos_like_any_other_move`,
+  `a_rule_never_claims_a_file_the_plan_quarantines`.
+
 ## Language switching
 
 - Strings come from one reactive store, so switching language re-renders the

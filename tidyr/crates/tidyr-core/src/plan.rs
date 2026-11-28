@@ -20,6 +20,8 @@ pub enum Category {
     Rapikan,
     Installer,
     FolderKosong,
+    /// Actions produced by the user's declarative rules (F8).
+    Rules,
     /// Suggest-only review entries for large or old files (F2). Deliberately
     /// separate from `Rapikan` so "enable all Rapikan" can never turn a
     /// suggestion into an executable removal, and the UI can show review as
@@ -34,6 +36,7 @@ impl Category {
             Category::Rapikan => "Rapikan",
             Category::Installer => "Installer lama",
             Category::FolderKosong => "Folder kosong",
+            Category::Rules => "Aturan Anda",
             Category::Tinjauan => "Tinjauan besar/lama",
         }
     }
@@ -144,6 +147,9 @@ pub struct PlanSummary {
     pub empty_files: usize,
     pub total_actions: usize,
     pub enabled_actions: usize,
+    /// Actions produced by the user's declarative rules (F8).
+    #[serde(default)]
+    pub rule_actions: usize,
     /// Disabled large/old review suggestions (never enabled by the planner).
     #[serde(default)]
     pub suggestions: usize,
@@ -581,6 +587,7 @@ pub fn build_plan_with_review(
             .iter()
             .filter(|a| a.category == Category::Installer)
             .count(),
+        rule_actions: 0,
         empty_dirs: plan.directory_snapshots.len(),
         empty_files: empty_files.len(),
         total_actions: plan.actions.len(),
