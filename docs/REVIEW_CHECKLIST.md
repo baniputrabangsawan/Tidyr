@@ -178,6 +178,106 @@ Verified by counting definitions, not by reading commit messages:
   duplicate category without a group, and an empty-directory fixture invented an
   identity instead of taking the planner's.
 
+---
+
+# Phase 3 (desktop only): F16 watching and F17 schedules
+
+Approved scope: **desktop only**, opt-in, off by default, plans only, running
+only while the app runs. Android WorkManager is deferred.
+
+## Reuse audit — nothing was rebuilt
+
+Before writing code I audited what already existed. Findings:
+
+| Asked to reuse | Reality | Decision |
+|---|---|---|
+| `Detector` trait | **Does not exist.** The README named it only as a future extension point. | Not invented. The watch module produces `plan::Action`s directly, which is what the README said a `Detector` would do. |
+| `Plan` | Exists. | Reused: a proposal converts to a `Plan` with `Action::Move` only. |
+| `journal` / `undo` | Exists. | Reused unchanged: an approved proposal runs `apply_plan` -> `undo_session`. |
+| `Settings` | Exists in `desktop.rs`. | Extended with `watch` and `schedule`, both `serde(default)` so old files stay valid. |
+| i18n | Exists, reactive (F7). | Extended `id`/`en` with `watch`, `schedule`, `nav.inbox`, `settings.addFolder/remove`. |
+| Destination rules | `rules::destination_for` already decides folders. | Delegated to it, so a watched file lands exactly where a scan would put it. |
+| Plan inbox | **Did not exist.** | Added `watch::InboxStore` on the same SQLite stack (not a new engine). |
+| Tray | **Does not exist** in this app. | Not added. "Only while the app runs" is enforced by process lifetime instead. |
+
+Verified no duplicate subsystem was introduced: `blake3_file`, `dedupe`,
+`validate_surviving_keeper`, `apply_plan`, `undo_session` and
+`validate_retention_days` each still have exactly one definition.
+
+## Bugs my own tests caught while building this
+
+1. **`destination_for` returned a folder, used as a file path.** Caught by the
+   journal round-trip test asserting a PDF lands in `Dokumen/a.pdf`.
+2. **A file that *stops* changing emits no further event**, so a finished
+   download would never be proposed — the feature would silently do nothing in
+   its main use case. Fixed with a one-shot wake at the earliest settle
+   deadline, which keeps the loop event-driven (no polling, no CPU when idle).
+3. **Shutdown deadlock.** The worker thread blocks in `recv`; joining before
+   closing the channel hangs forever. Fixed by closing the channel first, and
+   pinned by `dropping_a_worker_does_not_hang`.
+4. **Inbox at cap refused to replace an existing proposal**, though replacing
+   grows nothing. Fixed: only a *new* id is subject to the cap.
+5. **`WatchConfig::is_active`** is the single gate, so a shell that forgets the
+   master switch still watches nothing.
+6. **My first schedule implementation hand-rolled a scan** and would have
+   diverged from `scan_folder_cmd` (`scan_many` + exclusions + device
+   admission). Rewritten to reuse the canonical path.
+
+## Safety invariants and their tests
+
+| Invariant | Test |
+|---|---|
+| Inert unless enabled | `watch::watching_does_nothing_until_it_is_enabled` |
+| Never moves a half-download | `watch::a_partial_download_is_never_proposed` |
+| Size must settle first | `watch::a_file_is_proposed_only_after_its_size_settles` |
+| Never loops on Beres's own folders | `watch::beres_own_folders_never_feed_the_watcher` |
+| Never applied without review | `watch::a_proposal_is_never_applied_without_review` |
+| Approved proposal is journaled and undo is exact | `watch::an_approved_proposal_round_trips_through_the_journal` |
+| Moves only, never quarantine | `watch::a_proposal_is_never_applied_without_review`, `watch::a_scheduled_plan_is_a_proposal_of_moves_only` |
+| Bounded inbox and per-pass cap | `watch::limits_stop_a_burst_from_growing_without_bound` |
+| "Pause all" stops and clears | `watch::pause_stops_watching_and_clears_the_inbox` |
+| Duplicate roots rejected | `watch::a_duplicated_watch_root_is_rejected` |
+| In-place files not proposed | `watch::a_file_already_in_place_is_not_proposed` |
+| Real OS event reaches the inbox | `watch::a_real_event_lands_a_proposal_in_the_inbox` |
+| Shutdown cannot hang | `watch::dropping_a_worker_does_not_hang` |
+| Schedule timing and off-by-default | `watch::a_schedule_runs_only_when_due_and_only_when_enabled` |
+
+18 tests in `crates/tidyr-core/tests/watch.rs`.
+
+## Measured delta
+
+| Item | Before F16/F17 | After | Delta |
+|---|---|---|---|
+| Release APK (arm64) | 8,464,641 B | **8,471,681 B** | **+7,040 B (+0.08%)** |
+| Budget | 12 MiB | 8.08 MiB | 3.92 MiB headroom |
+| Rust test targets | 23 | **24** | +1 (`watch`) |
+| New dependency | — | `notify` 9.0.0 (`inotify`, `kqueue`, `xxhash-rust`) | +9 excused advisories unchanged: `{blocking: 0, excused: 9, stale: 0}` |
+
+## Benchmark (`cargo bench -p tidyr-core --bench watch`)
+
+| Case | Time | Meaning |
+|---|---|---|
+| `pass_200_settled` | **631 µs** | 200 ready files, one pass |
+| `pass_empty` | **3.2 µs** | no events: the loop is blocked, this is only the call |
+| `pass_inbox_full` | **3.5 µs** | full inbox returns before any per-file work |
+
+Idle cost is a blocked channel receive plus one timer wake per pending file.
+Nothing is polled and nothing is scanned on a timer.
+
+## What is NOT proven
+
+- **The desktop shell is not compile-checked.** `src-tauri` cannot build on this
+  host (no dbus/WebKitGTK/GTK dev packages, and no sudo to install them). The
+  Android APK builds, but that target compiles `android.rs`, not `desktop.rs`.
+  To limit the risk, the whole worker lifecycle moved into
+  `tidyr_core::watch_source::Worker` where it is tested, leaving ~60 lines of
+  glue in `desktop.rs`. Every core function that glue calls was checked to
+  exist with the expected signature. **Build the desktop app once before
+  shipping.**
+- No real tray icon, because the app has none.
+- No on-device Android verification (work manager deferred anyway).
+
+
 ## 8. Decision
 
 Review the branch. On approval, the next step is F16/F17 **desktop only**:
