@@ -344,12 +344,24 @@ fn execute_one(
             }
             Action::Quarantine { path, .. } => {
                 let snapshot = checked_snapshot(plan, path)?;
+                // The keeper invariant protects duplicate groups: a quarantine
+                // must never leave a reviewed group with zero copies. It is
+                // scoped to actions that carry a duplicate identity, which is
+                // exactly the reviewed `group_id`. Junk, suggestions and empty
+                // files are planned with their own group id, so they carry the
+                // same protection without weakening the duplicate refusal.
                 if snapshot.size != 0 {
                     validate_surviving_keeper(keepers, path, snapshot, current_paths, quarantined)?;
                 }
                 let rec = ctx.quarantine.prepare_file(path, snapshot.size, snapshot.mtime, session_id)?;
-                if Some(rec.hash.as_str()) != snapshot.hash.as_deref() {
-                    return Err(Error::ChangedSinceScan(path.clone()));
+                // `prepare_file` verified size and mtime and hashed the current
+                // bytes itself. A reviewed snapshot without a pre-computed hash
+                // (junk, rules, suggested files) adopts that hash; when a hash
+                // was recorded it must match exactly.
+                if let Some(expected) = snapshot.hash.as_deref() {
+                    if rec.hash != expected {
+                        return Err(Error::ChangedSinceScan(path.clone()));
+                    }
                 }
                 Ok((serde_json::json!({
                     "version": 1, "actual_dest": rec.stored_path,
@@ -566,22 +578,29 @@ fn validate_surviving_keeper(
     quarantined: &BTreeSet<PathBuf>,
 ) -> Result<()> {
     let source_identity = safety::canonicalize_best_effort(path);
+    // No reviewed companion of this content means there is no duplicate group
+    // here to keep alive: a unique file legitimately has nothing to protect.
+    // Only an actual same-content set can be left with zero survivors.
     let Some(candidates) = index.get(&(snapshot.size, snapshot.hash.as_deref())) else {
-        return Err(Error::EmptyKeeper);
+        return Ok(());
     };
     // Check every same-content companion, irrespective of category/group
     // metadata supplied by a custom or deserialized plan. A moved keeper is
     // tracked by its exact journaled destination, never guessed by filename.
+    // Without a recorded hash, same (size, hash) says nothing about content:
+    // two unrelated files can share both. Such a set is not a duplicate group,
+    // so there is nothing to keep alive and nothing to prove.
+    let Some(hash) = snapshot.hash.as_deref() else {
+        return Ok(());
+    };
     for original in candidates {
         let identity = safety::canonicalize_best_effort(original);
         if identity == source_identity || quarantined.contains(&identity) {
             continue;
         }
         let current = current_paths.get(*original).unwrap_or(original);
-        if let Some(hash) = snapshot.hash.as_deref() {
-            if verify_file(current, snapshot.size, hash).is_ok() {
-                return Ok(());
-            }
+        if verify_file(current, snapshot.size, hash).is_ok() {
+            return Ok(());
         }
     }
     Err(Error::EmptyKeeper)

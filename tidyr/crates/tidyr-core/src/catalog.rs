@@ -481,7 +481,18 @@ impl PlanStore {
                 .query_row("SELECT config FROM scan_state WHERE id=1", [], |r| r.get(0))?;
         let parsed: serde_json::Value = serde_json::from_str(&config)?;
         let len = parsed.as_array().map(|a| a.len()).unwrap_or(0);
-        let keeper = if len >= 6 {
+        let keeper = if len >= 7 {
+            serde_json::from_value::<(
+                OrganizeMode,
+                RulesConfig,
+                KeeperConfig,
+                i64,
+                crate::rules::LargeOldReviewConfig,
+                crate::rules::RuleSet,
+                crate::rules::JunkPolicy,
+            )>(parsed)?
+            .2
+        } else if len == 6 {
             serde_json::from_value::<(
                 OrganizeMode,
                 RulesConfig,
@@ -1116,12 +1127,42 @@ impl PlanStore {
     ) -> Result<()> {
         review.validate()?;
         rule_set.validate()?;
+        self.build_plan_with_junk(
+            root,
+            mode,
+            rules,
+            config,
+            review,
+            rule_set,
+            &crate::rules::JunkPolicy::default(),
+            now,
+            cancel,
+        )
+    }
+
+    /// Full build including the junk policy (F11). Junk becomes quarantine
+    /// actions, so it is buried in the retention-controlled quarantine rather
+    /// than deleted.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_plan_with_junk(
+        &self,
+        root: &Path,
+        mode: OrganizeMode,
+        rules: &RulesConfig,
+        config: &KeeperConfig,
+        review: &crate::rules::LargeOldReviewConfig,
+        rule_set: &crate::rules::RuleSet,
+        junk: &crate::rules::JunkPolicy,
+        now: i64,
+        cancel: &CancelFlag,
+    ) -> Result<()> {
+        junk.validate()?;
         self.require_phase("deduped")?;
         self.conn.execute(
             "UPDATE scan_state SET phase='planning',root=?1,config=?2 WHERE id=1",
             params![
                 serde_json::to_string(root)?,
-                serde_json::to_string(&(mode, rules, config, now, review, rule_set))?
+                serde_json::to_string(&(mode, rules, config, now, review, rule_set, junk))?
             ],
         )?;
         let mut cursor = 0;
@@ -1162,6 +1203,7 @@ impl PlanStore {
             }
         }
         self.build_empty_files(cancel)?;
+        self.build_junk_actions(junk, now, cancel)?;
         // User rules run before review and organization: a rule is an explicit
         // instruction, so it outranks an automatic move. Quarantine-backed
         // intentions were planned first and still win over a rule.
@@ -1460,6 +1502,7 @@ impl PlanStore {
                 Category::Rapikan => {}
                 Category::Rules => summary.rule_actions = count,
                 Category::Rename => summary.renamed = count,
+                Category::Junk => summary.junk = count,
                 Category::Tinjauan => summary.suggestions = count,
             }
         }
@@ -1642,7 +1685,18 @@ impl PlanStore {
                 .query_row("SELECT config FROM scan_state WHERE id=1", [], |r| r.get(0))?;
         let parsed: serde_json::Value = serde_json::from_str(&config)?;
         let len = parsed.as_array().map(|a| a.len()).unwrap_or(0);
-        if len >= 6 {
+        if len >= 7 {
+            let (mode, rules, _, now, review, _, _) = serde_json::from_value::<(
+                OrganizeMode,
+                RulesConfig,
+                KeeperConfig,
+                i64,
+                crate::rules::LargeOldReviewConfig,
+                crate::rules::RuleSet,
+                crate::rules::JunkPolicy,
+            )>(parsed)?;
+            Ok((mode, rules, now, review))
+        } else if len == 6 {
             let (mode, rules, _, now, review, _) = serde_json::from_value::<(
                 OrganizeMode,
                 RulesConfig,
@@ -1807,6 +1861,73 @@ impl PlanStore {
         self.conn
             .execute("UPDATE scan_state SET phase='ready' WHERE id=1", [])?;
         self.summary()
+    }
+
+    /// Quarantine allowlisted junk (F11). Runs after duplicate/empty planning so
+    /// an already-planned file is never claimed twice, and produces the existing
+    /// `Quarantine` action, which is reversible for the retention period.
+    fn build_junk_actions(
+        &self,
+        junk: &crate::rules::JunkPolicy,
+        now: i64,
+        cancel: &CancelFlag,
+    ) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM scan_actions WHERE category=?1",
+            [serde_json::to_string(&Category::Junk)?],
+        )?;
+        if !junk.enabled {
+            return Ok(());
+        }
+        let mut after = 0i64;
+        loop {
+            interrupted(cancel)?;
+            let ids: Vec<i64> = self
+                .conn
+                .prepare_cached(
+                    "SELECT id FROM scan_entries WHERE id>?1 AND size>0 ORDER BY id LIMIT 128",
+                )?
+                .query_map([after], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<i64>>>()?;
+            if ids.is_empty() {
+                break;
+            }
+            let tx = self.conn.unchecked_transaction()?;
+            for id in ids {
+                interrupted(cancel)?;
+                after = id;
+                let member = self.member(id)?;
+                let Some(reason) = junk.match_reason(&member.file, now) else {
+                    continue;
+                };
+                // Never double-claim a file the plan already handles.
+                let taken: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM scan_actions WHERE source_path=?1)",
+                    [member.file.path.to_string_lossy()],
+                    |r| r.get(0),
+                )?;
+                if taken {
+                    continue;
+                }
+                self.insert_action(&PlanAction {
+                    id: format!("junk-{id}"),
+                    action: Action::Quarantine {
+                        path: member.file.path.clone(),
+                        reason: reason.clone(),
+                    },
+                    category: Category::Junk,
+                    reason,
+                    bytes_affected: member.file.size,
+                    enabled: true,
+                    // A junk quarantine carries the same duplicate protection as
+                    // a group member, so the executor never removes the last
+                    // reviewed copy of some content.
+                    group_id: Some(format!("junk-{id}")),
+                })?;
+            }
+            tx.commit()?;
+        }
+        Ok(())
     }
 
     /// Turn the first matching user rule into a Move/Rename action (F8).

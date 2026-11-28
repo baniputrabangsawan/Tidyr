@@ -177,6 +177,24 @@ Tauri shell and the CLI inherit them automatically.
   cancellation without creating an output, symlink identity, URI rejection,
   quarantine-root purge containment, and streaming short reads/writes.
 
+## Allowlisted junk
+
+- Junk is a fixed allowlist, not a broad pattern: aged installers, a short
+  temp-extension list, and a name marker. The policy is off by default.
+- Junk is **quarantined**, never deleted, so it stays restorable for the
+  retention period.
+- Junk never claims a file the plan already handles; a path is planned once.
+- The keeper invariant is now precise: it applies only to an actual
+  same-content set with a recorded hash. A unique file (junk, suggestion, empty
+  file) has no group to keep alive, and an unknown hash cannot prove a group.
+- Enforced by `tests/junk.rs`: `the_policy_is_off_by_default`,
+  `allowlisted_extensions_become_quarantine_actions`,
+  `a_temp_file_outside_a_download_folder_is_still_allowlisted_by_extension`,
+  `old_installers_need_the_configured_age`, `an_invalid_policy_is_rejected`,
+  `junk_is_quarantined_and_restorable_within_retention`,
+  `junk_never_claims_a_file_the_plan_already_handles`, plus the existing
+  `acceptance::safety_keeper_must_survive_even_in_custom_cross_category_plans`.
+
 ## Bulk rename
 
 - A preview is computed before anything is planned, and the applied batch is

@@ -857,6 +857,156 @@ pub fn rename_actions(preview: &RenamePreview) -> Vec<crate::plan::PlanAction> {
         })
         .collect()
 }
+// ---------------------------------------------------------------------------
+// Allowlisted junk detection (F11)
+//
+// Deliberately narrow: a fixed allowlist of extensions and name patterns, plus
+// optional age/size gates. A file is only junk when it matches one of these
+// rules, so `.tmp` in an unrelated project folder is never swept up. Junk is
+// quarantined, never deleted.
+// ---------------------------------------------------------------------------
+
+/// One allowlisted junk rule. All present conditions must match.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum JunkRule {
+    /// A leftover download/installer package.
+    OldInstaller { min_age_days: i64 },
+    /// A temporary or partial-download file by extension.
+    TempExtension { extensions: Vec<String> },
+    /// A file name prefix/suffix pair produced by download or edit tools.
+    NamePattern { contains: String },
+}
+
+impl JunkRule {
+    pub fn validate(&self) -> crate::Result<()> {
+        match self {
+            JunkRule::OldInstaller { min_age_days } => {
+                if *min_age_days < 0 {
+                    return Err(crate::Error::ActionFailed(
+                        "junk-age-must-not-be-negative".to_string(),
+                    ));
+                }
+                Ok(())
+            }
+            JunkRule::TempExtension { extensions } => {
+                if extensions.is_empty() {
+                    return Err(crate::Error::ActionFailed(
+                        "junk-needs-at-least-one-extension".to_string(),
+                    ));
+                }
+                for ext in extensions {
+                    let cleaned = ext.trim().trim_start_matches('.');
+                    if cleaned.is_empty() || !cleaned.chars().all(|c| c.is_ascii_alphanumeric()) {
+                        return Err(crate::Error::ActionFailed(
+                            "junk-extension-must-be-plain".to_string(),
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            JunkRule::NamePattern { contains } => {
+                if contains.trim().is_empty() {
+                    return Err(crate::Error::ActionFailed(
+                        "junk-name-pattern-must-not-be-empty".to_string(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn matches(&self, entry: &FileEntry, now_secs: i64) -> bool {
+        let name = entry
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let lower = name.to_lowercase();
+        match self {
+            JunkRule::OldInstaller { min_age_days } => {
+                crate::classify::is_installer(&entry.path)
+                    && entry.mtime != 0
+                    && now_secs.saturating_sub(entry.mtime) >= min_age_days * 86_400
+            }
+            JunkRule::TempExtension { extensions } => {
+                let ext = entry
+                    .path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or_default()
+                    .to_lowercase();
+                extensions.iter().any(|candidate| {
+                    candidate
+                        .trim()
+                        .trim_start_matches('.')
+                        .eq_ignore_ascii_case(&ext)
+                })
+            }
+            JunkRule::NamePattern { contains } => lower.contains(&contains.to_lowercase()),
+        }
+    }
+}
+
+/// The shipped junk policy: the only things Tidyr will ever call junk.
+///
+/// Kept as a value, not a scan: extending it is a reviewable code change rather
+/// than a broad pattern a user could accidentally widen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JunkPolicy {
+    pub enabled: bool,
+    pub rules: Vec<JunkRule>,
+}
+
+impl Default for JunkPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            rules: vec![
+                JunkRule::OldInstaller { min_age_days: 30 },
+                JunkRule::TempExtension {
+                    extensions: vec![
+                        "tmp".to_string(),
+                        "temp".to_string(),
+                        "part".to_string(),
+                        "crdownload".to_string(),
+                        "download".to_string(),
+                    ],
+                },
+                JunkRule::NamePattern {
+                    contains: ".bak".to_string(),
+                },
+            ],
+        }
+    }
+}
+
+impl JunkPolicy {
+    pub fn validate(&self) -> crate::Result<()> {
+        for rule in &self.rules {
+            rule.validate()?;
+        }
+        Ok(())
+    }
+
+    /// The matching rule, so the plan can explain why a file is junk.
+    pub fn match_reason(&self, entry: &FileEntry, now_secs: i64) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        self.rules
+            .iter()
+            .find(|rule| rule.matches(entry, now_secs))
+            .map(|rule| match rule {
+                JunkRule::OldInstaller { min_age_days } => {
+                    format!("Installer lama, lebih dari {min_age_days} hari")
+                }
+                JunkRule::TempExtension { .. } => "Berkas sementara".to_string(),
+                JunkRule::NamePattern { contains } => format!("Berkas cadangan ({contains})"),
+            })
+    }
+}
 /// Compiled exclusion set shared by the scanner and its tests.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]

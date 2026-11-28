@@ -199,6 +199,7 @@ async fn scan_folder_cmd(
     let review_policy = settings.review;
     let keeper_policy = settings.keeper;
     let rule_set = settings.rules;
+    let junk_policy = settings.junk;
     let mut rules: Vec<tidyr_core::rules::ExclusionRule> = settings
         .excluded_folders
         .into_iter()
@@ -257,13 +258,14 @@ async fn scan_folder_cmd(
                 }
             })?;
         store
-            .build_plan_with_rules(
+            .build_plan_with_junk(
                 &root,
                 organize_mode,
                 &rules::RulesConfig::default(),
                 &keeper_policy,
                 &review_policy,
                 &rule_set,
+                &junk_policy,
                 quarantine::now_secs(),
                 &cancel,
             )
@@ -842,6 +844,9 @@ pub struct Settings {
     /// Preset currently active; its rules are what `rules` was derived from.
     #[serde(default)]
     pub active_preset: Option<String>,
+    /// Allowlisted junk policy (F11). Off by default.
+    #[serde(default)]
+    pub junk: tidyr_core::rules::JunkPolicy,
 }
 
 impl Default for Settings {
@@ -861,6 +866,7 @@ impl Default for Settings {
             rules: tidyr_core::rules::RuleSet::default(),
             presets: tidyr_core::rules::PresetLibrary::default(),
             active_preset: None,
+            junk: tidyr_core::rules::JunkPolicy::default(),
         }
     }
 }

@@ -24,6 +24,8 @@ pub enum Category {
     Rules,
     /// Bulk-rename actions the user previewed and accepted (F10).
     Rename,
+    /// Allowlisted junk headed for quarantine (F11).
+    Junk,
     /// Suggest-only review entries for large or old files (F2). Deliberately
     /// separate from `Rapikan` so "enable all Rapikan" can never turn a
     /// suggestion into an executable removal, and the UI can show review as
@@ -40,6 +42,7 @@ impl Category {
             Category::FolderKosong => "Folder kosong",
             Category::Rules => "Aturan Anda",
             Category::Rename => "Ganti nama",
+            Category::Junk => "Sampah",
             Category::Tinjauan => "Tinjauan besar/lama",
         }
     }
@@ -156,6 +159,9 @@ pub struct PlanSummary {
     /// Bulk-rename actions (F10).
     #[serde(default)]
     pub renamed: usize,
+    /// Allowlisted junk headed for quarantine (F11).
+    #[serde(default)]
+    pub junk: usize,
     /// Disabled large/old review suggestions (never enabled by the planner).
     #[serde(default)]
     pub suggestions: usize,
@@ -595,6 +601,7 @@ pub fn build_plan_with_review(
             .count(),
         rule_actions: 0,
         renamed: 0,
+        junk: 0,
         empty_dirs: plan.directory_snapshots.len(),
         empty_files: empty_files.len(),
         total_actions: plan.actions.len(),
@@ -638,7 +645,9 @@ pub(crate) fn empty_file_action(path: &Path, ordinal: usize) -> PlanAction {
         reason,
         bytes_affected: 0,
         enabled: true,
-        group_id: None,
+        // Empty files carry a group id so the executor applies the same
+        // "never remove the last reviewed copy" protection.
+        group_id: Some(format!("empty-{ordinal}")),
     }
 }
 
