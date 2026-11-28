@@ -573,17 +573,8 @@ impl RuleCondition {
             let folder = folder.trim_matches('/');
             if folder.is_empty() {
                 // The root itself: every file qualifies.
-            } else {
-                let needle: Vec<&str> = folder.split('/').filter(|s| !s.is_empty()).collect();
-                let haystack: Vec<&str> =
-                    relative_dir.split('/').filter(|s| !s.is_empty()).collect();
-                let contains = !needle.is_empty()
-                    && haystack
-                        .windows(needle.len())
-                        .any(|window| window == needle.as_slice());
-                if !contains {
-                    return false;
-                }
+            } else if !path_contains_segments(relative_dir, folder) {
+                return false;
             }
         }
         if let Some(category) = self.category {
@@ -1036,6 +1027,27 @@ impl JunkPolicy {
 // WhatsApp rules only read the path segments the scan already produced, and
 // photo grouping reuses the one EXIF reader in `classify`.
 // ---------------------------------------------------------------------------
+
+/// True when `needle` appears as a contiguous run of path segments inside
+/// `haystack`. Shared by every path-matching site so a prefix-only comparison
+/// cannot be reintroduced: Android puts the WhatsApp tree at
+/// `Android/media/com.whatsapp/WhatsApp/Media`, i.e. mid-path.
+pub fn path_contains_segments(haystack: &str, needle: &str) -> bool {
+    let needle: Vec<&str> = needle
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let haystack: Vec<&str> = haystack
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle.as_slice())
+}
 
 /// True when the path looks like a WhatsApp media tree (desktop or Android).
 fn whatsapp_segments(relative_dir: &str) -> Option<Vec<&str>> {

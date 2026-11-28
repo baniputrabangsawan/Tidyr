@@ -351,7 +351,14 @@ fn execute_one(
                 // files are planned with their own group id, so they carry the
                 // same protection without weakening the duplicate refusal.
                 if snapshot.size != 0 {
-                    validate_surviving_keeper(keepers, path, snapshot, current_paths, quarantined)?;
+                    validate_surviving_keeper(
+                        keepers,
+                        path,
+                        plan_action.category,
+                        snapshot,
+                        current_paths,
+                        quarantined,
+                    )?;
                 }
                 let rec = ctx.quarantine.prepare_file(path, snapshot.size, snapshot.mtime, session_id)?;
                 // `prepare_file` verified size and mtime and hashed the current
@@ -420,7 +427,14 @@ fn execute_one(
             Action::Quarantine { path, .. } => {
                 let snapshot = checked_snapshot(plan, path)?;
                 if snapshot.size != 0 {
-                    validate_surviving_keeper(keepers, path, snapshot, current_paths, quarantined)?;
+                    validate_surviving_keeper(
+                        keepers,
+                        path,
+                        plan_action.category,
+                        snapshot,
+                        current_paths,
+                        quarantined,
+                    )?;
                 }
                 let rec = quarantine_record
                     .as_ref()
@@ -573,17 +587,29 @@ pub(crate) fn keeper_index(plan: &Plan) -> KeeperIndex<'_> {
 fn validate_surviving_keeper(
     index: &KeeperIndex<'_>,
     path: &Path,
+    category: crate::plan::Category,
     snapshot: &crate::plan::FileSnapshot,
     current_paths: &BTreeMap<PathBuf, PathBuf>,
     quarantined: &BTreeSet<PathBuf>,
 ) -> Result<()> {
     let source_identity = safety::canonicalize_best_effort(path);
-    // No reviewed companion of this content means there is no duplicate group
-    // here to keep alive: a unique file legitimately has nothing to protect.
-    // Only an actual same-content set can be left with zero survivors.
+    // The bucket always contains this file, because a reviewed action only
+    // exists for a fingerprinted path. One entry therefore means "unique file",
+    // which legitimately has no group to keep alive. Two or more entries mean
+    // a same-content set exists, and the executor must prove a survivor.
     let Some(candidates) = index.get(&(snapshot.size, snapshot.hash.as_deref())) else {
         return Ok(());
     };
+    // A bucket holding only this path records no other copy of this content.
+    // Junk is the one planner-produced quarantine that deliberately targets a
+    // file with no group: an aged installer or temp file has nothing to keep
+    // alive, and the move is reversible from quarantine. Every group-based
+    // category (duplicates, installers, a forged or stale plan) must instead
+    // prove a survivor, so it falls through to the companion check.
+    let sole_member = candidates.len() == 1 && candidates.iter().all(|c| **c == *path);
+    if sole_member && category == crate::plan::Category::Junk {
+        return Ok(());
+    }
     // Check every same-content companion, irrespective of category/group
     // metadata supplied by a custom or deserialized plan. A moved keeper is
     // tracked by its exact journaled destination, never guessed by filename.

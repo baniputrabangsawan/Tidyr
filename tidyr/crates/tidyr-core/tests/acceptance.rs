@@ -950,7 +950,11 @@ fn safety_keeper_must_survive_even_in_custom_cross_category_plans() {
                 .all(|outcome| outcome.status == apply::ActionStatus::Done));
             assert_eq!(snapshot_tree(&root), before);
         } else {
-            assert_eq!(result.files_quarantined, 0);
+            assert_eq!(
+                result.files_quarantined, 0,
+                "mode {mode}: {:?}",
+                result.outcomes
+            );
             assert_eq!(snapshot_tree(&root), before);
             assert!(q.list().unwrap().is_empty());
         }

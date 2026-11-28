@@ -58,12 +58,13 @@ impl Default for CleanupRules {
     }
 }
 
+/// True when this relative path is inside a WhatsApp media tree.
+///
+/// Uses the shared segment matcher instead of string prefixes: the tree can sit
+/// mid-path (`Android/media/com.whatsapp/WhatsApp/Media/...`) and a prefix test
+/// silently missed it.
 pub fn is_whatsapp_path(path: &str) -> bool {
-    let path = path.trim_start_matches('/');
-    path.starts_with("Android/media/com.whatsapp/WhatsApp/Media/")
-        || path == "Android/media/com.whatsapp/WhatsApp/Media"
-        || path.starts_with("WhatsApp/Media/")
-        || path == "WhatsApp/Media"
+    crate::rules::path_contains_segments(path, "WhatsApp/Media")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
