@@ -470,6 +470,35 @@ async fn apply_bulk_rename(
     Ok(actions.len())
 }
 
+/// Render the reviewed plan as JSON or CSV text (F12). The caller writes the
+/// file the user chose; this command never logs and never touches a path.
+#[tauri::command]
+async fn export_plan_report(app: AppHandle, format: String) -> Result<String, String> {
+    let format = match format.as_str() {
+        "csv" => catalog::ExportFormat::Csv,
+        _ => catalog::ExportFormat::Json,
+    };
+    let store = read_store(&app_data_dir(&app)?)?;
+    let rows = store
+        .export_plan_rows(&CancelFlag::new())
+        .map_err(|e| e.to_string())?;
+    catalog::PlanStore::render_plan_report(&rows, format).map_err(|e| e.to_string())
+}
+
+/// Render the operation history as JSON or CSV text (F12).
+#[tauri::command]
+async fn export_history_report(app: AppHandle, format: String) -> Result<String, String> {
+    let format = match format.as_str() {
+        "csv" => catalog::ExportFormat::Csv,
+        _ => catalog::ExportFormat::Json,
+    };
+    let dir = app_data_dir(&app)?;
+    let store = read_store(&dir)?;
+    let journal_conn = journal::open(&dir.join("journal.db")).map_err(|e| e.to_string())?;
+    let rows = catalog::export_session_rows(&journal_conn, &store).map_err(|e| e.to_string())?;
+    catalog::PlanStore::render_session_report(&rows, format).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 async fn category_usage(app: AppHandle) -> Result<Vec<catalog::CategoryUsage>, String> {
     read_store(&app_data_dir(&app)?)?
@@ -912,6 +941,8 @@ pub fn run() {
             set_group_enabled,
             apply_outcomes_page,
             undo_outcomes_page,
+            export_plan_report,
+            export_history_report,
             preview_bulk_rename_cmd,
             apply_bulk_rename,
             list_presets,

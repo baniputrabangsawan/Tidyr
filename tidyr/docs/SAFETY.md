@@ -177,6 +177,21 @@ Tauri shell and the CLI inherit them automatically.
   cancellation without creating an output, symlink identity, URI rejection,
   quarantine-root purge containment, and streaming short reads/writes.
 
+## Exports and logging
+
+- A report contains the user's own paths because that is what they asked to
+  export; rendering is pure text and no export path reaches a log file.
+- CSV quoting doubles inner quotes and quotes embedded separators, so one record
+  stays one line for any consumer.
+- Exports are byte-stable for the same input and refuse an unreviewed catalog.
+- Enforced by `tests/export_report.rs`: `the_json_plan_report_round_trips_every_row`,
+  `the_csv_report_quotes_commas_and_quotes`,
+  `an_export_never_writes_to_a_log_or_console`,
+  `the_history_report_counts_outcomes_and_failures`,
+  `both_formats_are_deterministic_for_the_same_input`,
+  `the_session_csv_matches_its_documented_header`,
+  `exporting_an_unbuilt_catalog_is_refused`.
+
 ## Allowlisted junk
 
 - Junk is a fixed allowlist, not a broad pattern: aged installers, a short

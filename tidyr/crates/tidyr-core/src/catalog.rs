@@ -125,6 +125,96 @@ pub struct CategoryUsage {
     pub bytes: u64,
 }
 
+/// Report format for exports (F12). Both are self-describing text; neither is
+/// written to a log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportFormat {
+    Json,
+    Csv,
+}
+
+/// One exportable plan row. `path` is present because this IS the export the
+/// user asked for; the report is never written to a log.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportPlanRow {
+    pub action_id: String,
+    pub category: String,
+    pub kind: String,
+    pub path: String,
+    pub destination: Option<String>,
+    pub reason: String,
+    pub bytes_affected: u64,
+    pub enabled: bool,
+    pub group_id: Option<String>,
+}
+
+/// One exportable history session row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportSessionRow {
+    pub session_id: String,
+    pub started_at: String,
+    pub status: String,
+    pub label: String,
+    pub files_moved: usize,
+    pub files_quarantined: usize,
+    pub outcomes: usize,
+    pub not_applied: usize,
+}
+
+pub const PLAN_CSV_HEADER: &str =
+    "action_id,category,kind,path,destination,reason,bytes_affected,enabled,group_id";
+pub const SESSION_CSV_HEADER: &str =
+    "session_id,started_at,status,label,files_moved,files_quarantined,outcomes,not_applied";
+
+fn csv_escape(value: &str) -> String {
+    if value.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
+}
+
+/// Build export rows for every journal session, counting recorded outcomes.
+/// Reads only; nothing is logged.
+pub fn export_session_rows(
+    journal: &rusqlite::Connection,
+    store: &PlanStore,
+) -> Result<Vec<ExportSessionRow>> {
+    let mut rows = Vec::new();
+    for session in crate::journal::list_sessions(journal)? {
+        let mut outcomes = 0;
+        let mut not_applied = 0;
+        let mut after = 0;
+        loop {
+            let page = store.outcomes_page(&session.id, after, PAGE_SIZE)?;
+            for outcome in &page.items {
+                outcomes += 1;
+                if outcome.status != crate::apply::ActionStatus::Done {
+                    not_applied += 1;
+                }
+            }
+            match page.next {
+                Some(next) => after = next,
+                None => break,
+            }
+        }
+        rows.push(ExportSessionRow {
+            session_id: session.id,
+            started_at: session.started_at,
+            status: serde_json::to_string(&session.status)?
+                .trim_matches('"')
+                .to_string(),
+            label: session.label,
+            files_moved: session.files_moved,
+            files_quarantined: session.files_quarantined,
+            outcomes,
+            not_applied,
+        });
+    }
+    Ok(rows)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ScanCounts {
     pub files: u64,
@@ -415,6 +505,109 @@ impl PlanStore {
             .roots()?
             .iter()
             .any(|root| canonical.starts_with(crate::safety::canonicalize_best_effort(root))))
+    }
+
+    /// Export the reviewed plan (F12). Bounded pages, no log output.
+    pub fn export_plan_rows(&self, cancel: &CancelFlag) -> Result<Vec<ExportPlanRow>> {
+        self.require_phase("ready")?;
+        let mut rows = Vec::new();
+        let mut after = 0;
+        loop {
+            if cancel.is_cancelled() {
+                return Err(Error::ActionFailed("export-cancelled".into()));
+            }
+            let page = self.page_filtered(after, PAGE_SIZE, None)?;
+            for action in &page.plan.actions {
+                let (kind, path, destination) = match &action.action {
+                    Action::Move { from, to } | Action::Rename { from, to } => {
+                        ("move", from, Some(to))
+                    }
+                    Action::Quarantine { path, .. } => ("quarantine", path, None),
+                    Action::QuarantineEmptyDir { path, .. } => ("quarantine_empty_dir", path, None),
+                    Action::DeleteEmptyDir { path } => ("legacy_delete_empty_dir", path, None),
+                    Action::TrashMedia { display, .. } => {
+                        ("trash_media", &PathBuf::from(display), None)
+                    }
+                };
+                rows.push(ExportPlanRow {
+                    action_id: action.id.clone(),
+                    category: serde_json::to_string(&action.category)?
+                        .trim_matches('"')
+                        .to_string(),
+                    kind: kind.to_string(),
+                    path: path.to_string_lossy().into_owned(),
+                    destination: destination.map(|to| to.to_string_lossy().into_owned()),
+                    reason: action.reason.clone(),
+                    bytes_affected: action.bytes_affected,
+                    enabled: action.enabled,
+                    group_id: action.group_id.clone(),
+                });
+            }
+            match page.next {
+                Some(next) => after = next,
+                None => break,
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Render already-read plan rows. Pure formatting: no I/O, no logging.
+    pub fn render_plan_report(rows: &[ExportPlanRow], format: ExportFormat) -> Result<String> {
+        match format {
+            ExportFormat::Json => Ok(serde_json::to_string_pretty(rows)?),
+            ExportFormat::Csv => {
+                let mut out = String::from(PLAN_CSV_HEADER);
+                out.push('\n');
+                for row in rows {
+                    out.push_str(
+                        &[
+                            csv_escape(&row.action_id),
+                            csv_escape(&row.category),
+                            csv_escape(&row.kind),
+                            csv_escape(&row.path),
+                            csv_escape(row.destination.as_deref().unwrap_or("")),
+                            csv_escape(&row.reason),
+                            row.bytes_affected.to_string(),
+                            row.enabled.to_string(),
+                            csv_escape(row.group_id.as_deref().unwrap_or("")),
+                        ]
+                        .join(","),
+                    );
+                    out.push('\n');
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    pub fn render_session_report(
+        rows: &[ExportSessionRow],
+        format: ExportFormat,
+    ) -> Result<String> {
+        match format {
+            ExportFormat::Json => Ok(serde_json::to_string_pretty(rows)?),
+            ExportFormat::Csv => {
+                let mut out = String::from(SESSION_CSV_HEADER);
+                out.push('\n');
+                for row in rows {
+                    out.push_str(
+                        &[
+                            csv_escape(&row.session_id),
+                            csv_escape(&row.started_at),
+                            csv_escape(&row.status),
+                            csv_escape(&row.label),
+                            row.files_moved.to_string(),
+                            row.files_quarantined.to_string(),
+                            row.outcomes.to_string(),
+                            row.not_applied.to_string(),
+                        ]
+                        .join(","),
+                    );
+                    out.push('\n');
+                }
+                Ok(out)
+            }
+        }
     }
 
     /// Storage summary per category, largest first (F6).
