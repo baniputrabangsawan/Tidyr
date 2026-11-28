@@ -10,6 +10,7 @@ export type Screen =
   | "applying"
   | "done"
   | "history"
+  | "inbox"
   | "settings";
 
 export const screen = writable<Screen>("home");

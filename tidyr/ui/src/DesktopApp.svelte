@@ -20,6 +20,7 @@
   import Done from "./lib/components/Done.svelte";
   import History from "./lib/components/History.svelte";
   import SettingsView from "./lib/components/SettingsView.svelte";
+  import Inbox from "./lib/components/Inbox.svelte";
   import Stepper from "./lib/components/Stepper.svelte";
   import type { StepId } from "./lib/steps";
   import Logo from "./lib/components/Logo.svelte";
@@ -85,6 +86,17 @@
     }
   });
 
+  // F17: a scheduled review runs only while the app is open. Asking on mount and
+  // on focus is enough; a timer process would break the no-daemon promise.
+  onMount(() => {
+    const ask = () => {
+      void api.scheduleRunIfDue().catch(() => {});
+    };
+    ask();
+    window.addEventListener("focus", ask);
+    return () => window.removeEventListener("focus", ask);
+  });
+
   async function rollbackAllInterrupted() {
     recoveryError = "";
     try {
@@ -138,6 +150,7 @@
     { id: "home" as const, label: $t.nav.home },
     { id: "plan" as const, label: $t.nav.plan },
     { id: "history" as const, label: $t.nav.history },
+    { id: "inbox" as const, label: $t.nav.inbox },
     { id: "settings" as const, label: $t.nav.settings },
   ];
 </script>
@@ -267,6 +280,10 @@
       {:else if $screen === "history"}
         <div in:fly={{ y: 8, duration: 260 }} out:fade={{ duration: 110 }}>
           <History />
+        </div>
+      {:else if $screen === "inbox"}
+        <div in:fly={{ y: 8, duration: 260 }} out:fade={{ duration: 110 }}>
+          <Inbox />
         </div>
       {:else if $screen === "settings"}
         <div in:fly={{ y: 8, duration: 260 }} out:fade={{ duration: 110 }}>

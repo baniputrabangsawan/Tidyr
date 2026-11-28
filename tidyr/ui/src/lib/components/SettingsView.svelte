@@ -77,11 +77,70 @@
     if (!$settings) return;
     try {
       await api.saveSettings($settings);
+      // Restart the watcher from the saved state. This is the only place the
+      // thread starts; it never starts on its own at launch.
+      await api.applyWatchSettings($settings);
       saved = true;
     } catch (e) {
       error = String(e);
     }
   }
+
+  /** Defaults so an older settings file still yields a usable section. */
+  function watchOf() {
+    if (!$settings) return null;
+    if (!$settings.watch) {
+      $settings.watch = {
+        enabled: false,
+        roots: [],
+        settle_secs: 10,
+        max_pending_plans: 5,
+        max_files_per_pass: 50,
+        paused: false,
+      };
+    }
+    return $settings.watch;
+  }
+
+  function scheduleOf() {
+    if (!$settings) return null;
+    if (!$settings.schedule) {
+      $settings.schedule = {
+        enabled: false,
+        cadence: "weekly",
+        root: null,
+        last_run_secs: null,
+        day: 0,
+        hour: 9,
+      };
+    }
+    return $settings.schedule;
+  }
+
+  async function addWatchRoot() {
+    error = "";
+    const watch = watchOf();
+    if (!watch) return;
+    try {
+      const picked = await api.pickFolder();
+      if (!picked) return;
+      if (watch.roots.some((root) => root.path === picked)) return;
+      const validPath = await api.validateFolder(picked);
+      // Adding a root does not enable watching: the master switch stays off.
+      watch.roots = [...watch.roots, { path: validPath, auto_move: false }];
+      saved = false;
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  function removeWatchRoot(path: string) {
+    const watch = watchOf();
+    if (!watch) return;
+    watch.roots = watch.roots.filter((root) => root.path !== path);
+    saved = false;
+  }
+
 
   async function checkUpdate() {
     error = "";
@@ -176,6 +235,128 @@
         <div class="row">
           <button class="ghost" on:click={choosePreferredFolder}>{$t.settings.choosePreferredFolder}</button>
         </div>
+      {/if}
+    </div>
+
+    <div class="card">
+      <h2>{$t.watch.title}</h2>
+      <p class="muted" style="margin-bottom: 12px; font-size: 0.9em;">{$t.watch.summary}</p>
+
+      <div class="row" style="margin-bottom: 12px;">
+        <label>
+          <input type="checkbox" bind:checked={$settings.watch.enabled} on:change={save} />
+          {$t.watch.enable}
+        </label>
+      </div>
+      <p class="muted" style="font-size: 0.9em;">{$t.watch.offNote}</p>
+
+      {#if $settings.watch.enabled}
+        <div class="row" style="margin: 12px 0;">
+          <button class="ghost" on:click={addWatchRoot}>{$t.settings.addFolder}</button>
+          {#if $settings.watch.roots.length > 0}
+            <button class="ghost" on:click={() => {
+              if (!$settings) return;
+              $settings.watch.paused = !$settings.watch.paused;
+              if ($settings.watch.paused) api.inboxList(100).then((plans) => {
+                for (const plan of plans) api.inboxDismiss(plan.id).catch(() => {});
+              });
+              save();
+            }}>
+              {$settings.watch.paused ? $t.watch.resume : $t.watch.pauseAll}
+            </button>
+          {/if}
+        </div>
+
+        {#if $settings.watch.paused}
+          <p class="muted">{$t.watch.paused}</p>
+        {/if}
+
+        {#if $settings.watch.roots.length > 0}
+          <ul class="watch-roots">
+            {#each $settings.watch.roots as root (root.path)}
+              <li>
+                <span class="mono">{root.path}</span>
+                <button class="ghost" on:click={() => removeWatchRoot(root.path)}>
+                  {$t.settings.remove}
+                </button>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+
+        <label for="watch-settle">{$t.watch.settle}</label>
+        <input
+          id="watch-settle"
+          type="number"
+          min="1"
+          max="3600"
+          bind:value={$settings.watch.settle_secs}
+          on:change={save}
+        />
+        <p class="muted" style="font-size: 0.9em;">{$t.watch.settleHint}</p>
+
+        <label for="watch-max-pending">{$t.watch.maxPending}</label>
+        <input
+          id="watch-max-pending"
+          type="number"
+          min="1"
+          max="100"
+          bind:value={$settings.watch.max_pending_plans}
+          on:change={save}
+        />
+
+        <label for="watch-max-files">{$t.watch.maxFiles}</label>
+        <input
+          id="watch-max-files"
+          type="number"
+          min="1"
+          max="1000"
+          bind:value={$settings.watch.max_files_per_pass}
+          on:change={save}
+        />
+      {/if}
+    </div>
+
+    <div class="card">
+      <h2>{$t.schedule.title}</h2>
+      <div class="row" style="margin-bottom: 12px;">
+        <label>
+          <input type="checkbox" bind:checked={$settings.schedule.enabled} on:change={save} />
+          {$t.schedule.enable}
+        </label>
+      </div>
+      <p class="muted" style="font-size: 0.9em;">{$t.schedule.note}</p>
+
+      {#if $settings.schedule.enabled}
+        <label for="schedule-cadence">{$t.schedule.cadence}</label>
+        <select
+          id="schedule-cadence"
+          bind:value={$settings.schedule.cadence}
+          on:change={save}
+        >
+          <option value="weekly">{$t.schedule.weekly}</option>
+          <option value="monthly">{$t.schedule.monthly}</option>
+        </select>
+
+        <label for="schedule-day">{$t.schedule.day}</label>
+        <input
+          id="schedule-day"
+          type="number"
+          min="0"
+          max={$settings.schedule.cadence === "weekly" ? 6 : 28}
+          bind:value={$settings.schedule.day}
+          on:change={save}
+        />
+
+        <label for="schedule-hour">{$t.schedule.hour}</label>
+        <input
+          id="schedule-hour"
+          type="number"
+          min="0"
+          max="23"
+          bind:value={$settings.schedule.hour}
+          on:change={save}
+        />
       {/if}
     </div>
 

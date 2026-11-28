@@ -105,6 +105,7 @@ export const id = {
     "Berjalan di browser biasa, jadi semua aksi dan data disimulasikan untuk mencoba antarmukanya. Versi desktop memproses berkas Anda sungguhan dan 100% lokal.",
 
   nav: {
+    inbox: "Kotak masuk",
     home: "Beranda",
     plan: "Rencana",
     applying: "Menerapkan",
@@ -300,6 +301,8 @@ export const id = {
   },
 
   settings: {
+    addFolder: "Tambah folder",
+    remove: "Hapus",
     title: "Pengaturan",
     quarantineDir: "Lokasi karantina",
     quarantineSize: "Ukuran karantina",
@@ -347,6 +350,39 @@ export const id = {
     retry: "Coba lagi",
     close: "Tutup",
     bytes: (n: string) => n,
+  },
+  watch: {
+    title: "Pemantauan folder (opsional)",
+    summary: "Tidak ada proses latar belakang kecuali Anda mengaktifkan pemantauan.",
+    enable: "Pantau folder ini saat Tidyr berjalan",
+    offNote: "Mati secara bawaan. Saat aktif, Tidyr hanya menyiapkan rencana; tidak ada berkas yang dipindahkan tanpa persetujuan Anda.",
+    settle: "Tunggu ukuran berkas stabil (detik)",
+    settleHint: "Berkas yang masih diunduh atau ditulis tidak akan disentuh.",
+    maxPending: "Maksimum rencana menunggu",
+    maxFiles: "Maksimum berkas per putaran",
+    pauseAll: "Jeda semua",
+    paused: "Dijeda. Pemantauan berhenti dan kotak masuk dikosongkan.",
+    resume: "Lanjutkan",
+    inbox: "Kotak masuk rencana",
+    inboxEmpty: "Belum ada rencana dari pemantauan.",
+    review: "Tinjau rencana",
+    dismiss: "Buang",
+    files: "berkas",
+    lastChecked: "Pemeriksaan terakhir",
+    running: "Pemantauan aktif",
+    stopped: "Pemantauan mati",
+  },
+  schedule: {
+    title: "Jadwal tinjauan (opsional)",
+    enable: "Siapkan rencana secara berkala",
+    note: "Hanya saat Tidyr berjalan. Jadwal menyiapkan rencana dan notifikasi; tidak pernah menerapkan atau menghapus.",
+    cadence: "Frekuensi",
+    weekly: "Mingguan",
+    monthly: "Bulanan",
+    day: "Hari",
+    hour: "Jam",
+    nextRun: "Jadwal berikutnya",
+    never: "Belum pernah",
   },
 } as const;
 

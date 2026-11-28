@@ -198,6 +198,43 @@ Tauri shell and the CLI inherit them automatically.
   `a_group_whose_bytes_disagree_is_refused_not_planned`,
   `verification_can_be_cancelled_mid_comparison`.
 
+## Watching and schedules (F16/F17)
+
+Optional, off by default, and never a background daemon: the OS watcher is
+registered while Tidyr runs and is unregistered when it exits.
+
+- **Watcher is inert unless enabled.** `WatchConfig::is_active` requires
+  `enabled`, no `paused`, and at least one root. Enforced by
+  `watch::watching_does_nothing_until_it_is_enabled`.
+- **A proposal is not an application.** Watching and schedules write to an inbox
+  that holds plans. Converting a proposal yields `Action::Move` entries only, so
+  there is no code path from watching to quarantine or deletion. Enforced by
+  `watch::a_proposal_is_never_applied_without_review` and
+  `watch::a_scheduled_plan_is_a_proposal_of_moves_only`.
+- **Half-written files are never moved.** An extension in
+  `.crdownload/.part/.tmp/.download/.partial` is refused outright, and a file
+  whose size changed on this sighting, or has not held the same size for
+  `settle_secs`, is skipped. Enforced by `watch::a_partial_download_is_never_proposed`
+  and `watch::a_file_is_proposed_only_after_its_size_settles`.
+- **Tidyr cannot watch itself.** `OwnDirs` covers quarantine, `journal.db`,
+  `cache.db`, `media-catalog.db`, `settings.json`, `inbox.db` and the app-data
+  directory. Enforced by `watch::beres_own_folders_never_feed_the_watcher`.
+- **Bounded.** `max_pending_plans` is enforced by the store (a full inbox is
+  back-pressure, not an error) and `max_files_per_pass` caps one burst. "Pause
+  all" stops the watcher and clears the inbox. Enforced by
+  `watch::limits_stop_a_burst_from_growing_without_bound` and
+  `watch::pause_stops_watching_and_clears_the_inbox`.
+- **Undo still applies.** An approved proposal runs through the same
+  `apply_plan`/`undo_session` path, so the journal and exact-restore guarantees
+  are unchanged. Enforced by
+  `watch::an_approved_proposal_round_trips_through_the_journal`.
+- **No polling.** Events come from `notify`'s kernel watches; the pass only runs
+  after a debounced batch. While nothing changes, the thread blocks on a channel
+  receive and touches neither CPU nor disk.
+- **Schedules never apply.** `ScheduleConfig::is_due` only decides timing; a
+  scheduled run produces the same inbox proposal. Enforced by
+  `watch::a_schedule_runs_only_when_due_and_only_when_enabled`.
+
 ## Exports and logging
 
 - A report contains the user's own paths because that is what they asked to

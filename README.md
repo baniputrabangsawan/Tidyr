@@ -218,7 +218,12 @@ action uploads artifacts.
   treated as normal duplicates (still safe: keeper invariant holds).
 - macOS/Linux builds are best-effort (`continue-on-error` in release.yml).
 - `trash` crate is intentionally NOT used — quarantine is app-managed.
-- `notify` (live folder watching) is out of scope for the MVP.
+ - **No background process runs unless you turn watching on.** Folder watching
+  (F16) and scheduled review (F17) are opt-in and off by default. When enabled,
+  they run only while Tidyr itself is running: closing the app ends them. They
+  only *prepare* a plan in the review inbox; nothing is applied without your
+  approval. Files still being written or downloaded are never touched, and
+  Tidyr's own folders (quarantine, journal, inbox) are always ignored.
 - Installer size target: Windows NSIS under ~10 MB (release profile uses
   `opt-level="s"`, LTO, `strip`; no UPX). Actual size reported here after the
   first signed release: _TBD_.

@@ -206,6 +206,51 @@ export interface Settings {
   skipped_version: string | null;
   /** Folder from the previous session; drives preselect + "Analisis ulang". */
   last_folder: string | null;
+  /** Opt-in folder watching (F16). Off by default. */
+  watch?: WatchSettings;
+  /** Opt-in scheduled review (F17). Off by default. */
+  schedule?: ScheduleSettings;
+}
+
+export interface WatchRootSettings {
+  path: string;
+  auto_move: boolean;
+}
+
+export interface WatchSettings {
+  enabled: boolean;
+  roots: WatchRootSettings[];
+  settle_secs: number;
+  max_pending_plans: number;
+  max_files_per_pass: number;
+  paused: boolean;
+}
+
+export type ScheduleCadence = "weekly" | "monthly";
+
+export interface ScheduleSettings {
+  enabled: boolean;
+  cadence: ScheduleCadence;
+  root: string | null;
+  last_run_secs: number | null;
+  day: number;
+  hour: number;
+}
+
+export interface InboxEntry {
+  from: string;
+  to: string;
+  size: number;
+}
+
+/** A proposal from watching or a schedule. Review it like any other plan. */
+export interface InboxPlan {
+  id: string;
+  kind: "watch" | "schedule";
+  created_at: number;
+  root: string;
+  entries: InboxEntry[];
+  auto_applied: boolean;
 }
 
 export interface QuarantineInfo {
@@ -697,6 +742,44 @@ export const api = {
   getSettings: async (): Promise<Settings> => {
     if (isTauri()) return invoke<Settings>("get_settings");
     return mockSettings;
+  },
+  /** True only while the OS watcher is actually registered. */
+  watchStatus: async (): Promise<boolean> => {
+    if (isTauri()) return invoke<boolean>("watch_status");
+    return false;
+  },
+  /**
+   * Apply watch/schedule settings and restart the watcher. Passing `paused`
+   * stops the thread and clears the inbox, so a pause leaves nothing stale.
+   */
+  applyWatchSettings: async (settings: Settings): Promise<void> => {
+    if (isTauri()) return invoke<void>("watch_apply_settings", { settings });
+    mockSettings = settings;
+  },
+  /**
+   * Ask the shell to prepare a scheduled plan if one is due. Call on launch and
+   * on focus; there is no timer process. Returns the new proposal id, if any.
+   */
+  scheduleRunIfDue: async (): Promise<string | null> => {
+    if (isTauri()) return invoke<string | null>("schedule_run_if_due");
+    return null;
+  },
+  /** Seconds until the next scheduled run, or null when off. */
+  scheduleNextRun: async (): Promise<number | null> => {
+    if (isTauri()) return invoke<number | null>("schedule_next_run");
+    return null;
+  },
+  inboxList: async (limit = 20): Promise<InboxPlan[]> => {
+    if (isTauri()) return invoke<InboxPlan[]>("inbox_list", { limit });
+    return [];
+  },
+  inboxDismiss: async (id: string): Promise<void> => {
+    if (isTauri()) return invoke<void>("inbox_dismiss", { id });
+  },
+  /** Load a proposal as a reviewed plan. Never applies it. */
+  inboxReview: async (id: string): Promise<Plan> => {
+    if (isTauri()) return invoke<Plan>("inbox_review", { id });
+    throw new Error("Kotak masuk hanya tersedia di aplikasi desktop");
   },
   saveSettings: async (settings: Settings): Promise<void> => {
     if (isTauri()) return invoke<void>("save_settings", { settings });

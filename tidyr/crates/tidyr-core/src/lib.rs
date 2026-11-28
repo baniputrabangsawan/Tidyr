@@ -31,5 +31,7 @@ pub mod saf_catalog;
 pub mod safety;
 pub mod scan;
 pub mod source;
+pub mod watch;
+pub mod watch_source;
 
 pub use error::{Error, Result};

@@ -562,6 +562,8 @@ fn read_settings(path: &std::path::Path) -> Result<Settings, String> {
             quarantine::validate_retention_days(settings.retention_days)
                 .map_err(|e| e.to_string())?;
             settings.review.validate().map_err(|e| e.to_string())?;
+            settings.watch.validate().map_err(|e| e.to_string())?;
+            settings.schedule.validate().map_err(|e| e.to_string())?;
             Ok(settings)
         }
         Err(_) => Ok(Settings::default()),
@@ -876,6 +878,13 @@ pub struct Settings {
     /// Allowlisted junk policy (F11). Off by default.
     #[serde(default)]
     pub junk: tidyr_core::rules::JunkPolicy,
+    /// Opt-in folder watching (F16). Off by default; nothing runs until the
+    /// user enables it, and it stops when the app exits.
+    #[serde(default)]
+    pub watch: tidyr_core::watch::WatchConfig,
+    /// Opt-in scheduled review (F17). Off by default. Prepares a plan only.
+    #[serde(default)]
+    pub schedule: tidyr_core::watch::ScheduleConfig,
 }
 
 impl Default for Settings {
@@ -896,6 +905,8 @@ impl Default for Settings {
             presets: tidyr_core::rules::PresetLibrary::default(),
             active_preset: None,
             junk: tidyr_core::rules::JunkPolicy::default(),
+            watch: tidyr_core::watch::WatchConfig::default(),
+            schedule: tidyr_core::watch::ScheduleConfig::default(),
         }
     }
 }
@@ -919,10 +930,312 @@ async fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String>
     .map_err(|e| e.to_string())
 }
 
+// ---------------------------------------------------------------------------
+// F16/F17: opt-in watching and scheduled review
+//
+// Every decision lives in `tidyr_core::watch`, which is tested without a GUI.
+// This shell only owns the thread, the OS watch registration, and the settings
+// round-trip. Two rules are structural rather than checked:
+//   * the watcher runs on its own thread and is dropped when the app exits, so
+//     there is no background process once Tidyr is closed;
+//   * nothing here calls `apply`. A proposal lands in the inbox and waits.
+// ---------------------------------------------------------------------------
+
+/// Live watcher state. Holds at most one worker.
+///
+/// The worker (thread, debounce, settle tracking, back-pressure, shutdown) lives
+/// in `tidyr_core::watch_source::Worker` so it is tested without a GUI. This
+/// shell owns only the lifetime: one worker while the app runs, none after.
+#[derive(Default)]
+pub struct WatchState {
+    inner: Mutex<Option<tidyr_core::watch_source::Worker>>,
+}
+
+fn inbox_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app_data_dir(app)?.join("inbox.db"))
+}
+
+/// Start watching if the user enabled it. Idempotent: a second call is a no-op.
+fn ensure_watch(app: &AppHandle, state: &WatchState, settings: &Settings) {
+    let Ok(mut slot) = state.inner.lock() else {
+        return;
+    };
+    if slot.is_some() || !settings.watch.is_active() {
+        return;
+    }
+    let Ok(dir) = app_data_dir(app) else {
+        return;
+    };
+    let own = tidyr_core::watch::OwnDirs::new(&dir);
+    let Ok(inbox) = tidyr_core::watch::InboxStore::open(&dir.join("inbox.db")) else {
+        return;
+    };
+    let app_for_event = app.clone();
+    let started =
+        tidyr_core::watch_source::Worker::start(settings.watch.clone(), own, inbox, move |plan| {
+            // Notify only. The UI still has to load and confirm the plan.
+            let _ = app_for_event.emit("tidyr://inbox", plan.id.clone());
+        });
+    if let Ok(Some(worker)) = started {
+        *slot = Some(worker);
+    }
+}
+
+/// Stop any running worker, waiting for its thread to finish.
+fn stop_watch(state: &WatchState) {
+    if let Ok(mut slot) = state.inner.lock() {
+        *slot = None;
+    }
+}
+
+/// Prepare a scheduled review plan if one is due.
+///
+/// The shell calls this while the app runs (on launch and on window focus);
+/// there is no timer process. It reuses the same admitted scan, dedupe and plan
+/// builder as `scan_folder_cmd`, then keeps only organization moves. It never
+/// applies anything, and `last_run_secs` is recorded only after the proposal is
+/// stored, so a full inbox retries instead of silently skipping a period.
+#[tauri::command]
+async fn schedule_run_if_due(
+    app: AppHandle,
+    state: State<'_, TaskState>,
+) -> Result<Option<String>, String> {
+    let dir = app_data_dir(&app)?;
+    let settings_path = dir.join("settings.json");
+    let mut settings = read_settings(&settings_path)?;
+    let schedule = settings.schedule.clone();
+    schedule.validate().map_err(|e| e.to_string())?;
+    let now = quarantine::now_secs();
+    if !schedule.is_due(now) {
+        return Ok(None);
+    }
+    let Some(root) = schedule
+        .root
+        .clone()
+        .or_else(|| settings.last_folder.as_ref().map(PathBuf::from))
+    else {
+        return Ok(None);
+    };
+    let root = safety::check_scan_root(&root, &dir)
+        .map_err(|_| "Folder ini dilindungi sistem dan tidak bisa dirapikan.".to_string())?;
+
+    // Same exclusions as an explicit scan: the app's own data dir is never a
+    // target, and the user's exclusions still apply.
+    let mut exclusions: Vec<tidyr_core::rules::ExclusionRule> = settings
+        .excluded_folders
+        .iter()
+        .map(|path| tidyr_core::rules::ExclusionRule::Folder {
+            path: PathBuf::from(path),
+        })
+        .chain(settings.excluded_globs.iter().map(|pattern| {
+            tidyr_core::rules::ExclusionRule::Glob {
+                pattern: pattern.clone(),
+            }
+        }))
+        .collect();
+    exclusions.push(tidyr_core::rules::ExclusionRule::Folder { path: dir.clone() });
+    let exclusions = tidyr_core::rules::Exclusions { rules: exclusions };
+    exclusions.validate().map_err(|e| e.to_string())?;
+
+    let _lease = TaskLease::acquire(&state)?;
+    let keeper = settings.keeper.clone();
+    let review = settings.review;
+    let rule_set = settings.rules.clone();
+    let junk = settings.junk.clone();
+    let store_dir = dir.clone();
+    let scan_root = root.clone();
+    let cancel = CancelFlag::new();
+    // Bounded and blocking: a scheduled run is an ordinary scan, so it is
+    // admitted by the same device policy and can be cancelled the same way.
+    let page = tokio::task::spawn_blocking(move || {
+        let profile = FsBackend.device_profile();
+        let policy = profile.resource_policy();
+        policy.ensure_scan_admitted().map_err(|e| e.to_string())?;
+        let mut store =
+            catalog::PlanStore::open(&store_dir.join("cache.db")).map_err(|e| e.to_string())?;
+        store.set_resource_policy(policy);
+        let sources = vec![tidyr_core::source::SourceId::from(scan_root.clone())];
+        store
+            .scan_many(
+                &FsBackend,
+                &sources,
+                &exclusions,
+                &ScanProgress::default(),
+                &cancel,
+            )
+            .map_err(|e| e.to_string())?;
+        store
+            .dedupe(&FsBackend, &cancel, &|_, _| {})
+            .map_err(|e| e.to_string())?;
+        store
+            .build_plan_with_junk(
+                &scan_root,
+                rules::OrganizeMode::ByType,
+                &rules::RulesConfig::default(),
+                &keeper,
+                &review,
+                &rule_set,
+                &junk,
+                now,
+                &cancel,
+            )
+            .map_err(|e| e.to_string())?;
+        let mut after = 0i64;
+        let mut actions = Vec::new();
+        loop {
+            let page = store
+                .page_filtered(after, catalog::PAGE_SIZE, None)
+                .map_err(|e| e.to_string())?;
+            for action in &page.plan.actions {
+                actions.push(action.clone());
+            }
+            match page.next {
+                Some(next) if !page.plan.actions.is_empty() => after = next,
+                _ => break,
+            }
+        }
+        Ok::<_, String>(actions)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    // Only organization moves may reach the inbox. Duplicates, junk and empty
+    // folders keep their own review flow and are never prepared by a schedule.
+    let entries: Vec<tidyr_core::watch::InboxEntry> = page
+        .iter()
+        .filter(|action| action.category == plan::Category::Rapikan)
+        .filter_map(|action| match &action.action {
+            plan::Action::Move { from, to } => Some(tidyr_core::watch::InboxEntry {
+                from: from.clone(),
+                to: to.clone(),
+                size: action.bytes_affected,
+            }),
+            _ => None,
+        })
+        .collect();
+
+    if entries.is_empty() {
+        // Nothing to do: record the run so it does not retry every focus.
+        settings.schedule.last_run_secs = Some(now);
+        FsBackend::write(
+            settings_path,
+            serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?,
+        )?;
+        return Ok(None);
+    }
+    let proposal = tidyr_core::watch::InboxPlan {
+        id: format!("schedule-{now}"),
+        kind: tidyr_core::watch::InboxKind::Schedule,
+        created_at: now,
+        root,
+        entries,
+        auto_applied: false,
+    };
+    let inbox =
+        tidyr_core::watch::InboxStore::open(&dir.join("inbox.db")).map_err(|e| e.to_string())?;
+    if !inbox
+        .push(&proposal, settings.watch.max_pending_plans)
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(None);
+    }
+    settings.schedule.last_run_secs = Some(now);
+    FsBackend::write(
+        settings_path,
+        serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?,
+    )?;
+    Ok(Some(proposal.id))
+}
+
+#[tauri::command]
+async fn schedule_next_run(app: AppHandle) -> Result<Option<i64>, String> {
+    let dir = app_data_dir(&app)?;
+    let settings = read_settings(&dir.join("settings.json"))?;
+    if !settings.schedule.enabled {
+        return Ok(None);
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    let due = settings.schedule.next_run_secs(now);
+    Ok(due.map(|at| (at - now).max(0)))
+}
+
+#[tauri::command]
+async fn watch_status(app: AppHandle, state: State<'_, WatchState>) -> Result<bool, String> {
+    let settings = read_settings(&app_data_dir(&app)?.join("settings.json"))?;
+    Ok(settings.watch.is_active()
+        && state
+            .inner
+            .lock()
+            .map(|slot| slot.is_some())
+            .unwrap_or(false))
+}
+
+#[tauri::command]
+async fn watch_apply_settings(
+    app: AppHandle,
+    state: State<'_, WatchState>,
+    settings: Settings,
+) -> Result<(), String> {
+    settings.watch.validate().map_err(|e| e.to_string())?;
+    settings.schedule.validate().map_err(|e| e.to_string())?;
+    // Stop first: a changed root or a pause must not leave the old watch alive.
+    stop_watch(&state);
+    ensure_watch(&app, &state, &settings);
+    Ok(())
+}
+
+#[tauri::command]
+async fn inbox_list(app: AppHandle, limit: usize) -> Result<serde_json::Value, String> {
+    let store =
+        tidyr_core::watch::InboxStore::open(&inbox_path(&app)?).map_err(|e| e.to_string())?;
+    let plans = store.list(limit.clamp(1, 100)).map_err(|e| e.to_string())?;
+    serde_json::to_value(plans).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn inbox_dismiss(app: AppHandle, id: String) -> Result<(), String> {
+    let store =
+        tidyr_core::watch::InboxStore::open(&inbox_path(&app)?).map_err(|e| e.to_string())?;
+    store.remove(&id).map_err(|e| e.to_string())
+}
+
+/// Turn a proposal into a reviewed plan. It is loaded into the normal plan UI,
+/// where batch confirmation, selection and journaling already apply.
+#[tauri::command]
+async fn inbox_review(
+    app: AppHandle,
+    state: State<'_, TaskState>,
+    id: String,
+) -> Result<serde_json::Value, String> {
+    let store =
+        tidyr_core::watch::InboxStore::open(&inbox_path(&app)?).map_err(|e| e.to_string())?;
+    let Some(plan) = store.to_plan(&id).map_err(|e| e.to_string())? else {
+        return Err("Rencana tidak ditemukan".into());
+    };
+    let _lease = TaskLease::acquire(&state)?;
+    serde_json::to_value(&plan).map_err(|e| e.to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(TaskState::default())
+        .manage(WatchState::default())
+        .setup(|app| {
+            // Resume watching only if the user enabled it in a previous session.
+            // It still stops when the app exits: there is no background daemon.
+            let handle = app.handle().clone();
+            let state = handle.state::<WatchState>();
+            if let Ok(dir) = app_data_dir(&handle) {
+                if let Ok(settings) = read_settings(&dir.join("settings.json")) {
+                    ensure_watch(&handle, &state, &settings);
+                }
+            }
+            Ok(())
+        })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
@@ -963,6 +1276,13 @@ pub fn run() {
             open_quarantine_folder,
             get_settings,
             save_settings,
+            watch_status,
+            watch_apply_settings,
+            schedule_run_if_due,
+            schedule_next_run,
+            inbox_list,
+            inbox_dismiss,
+            inbox_review,
             get_review_settings,
             save_review_settings,
         ])
