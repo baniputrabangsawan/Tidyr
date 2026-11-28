@@ -227,6 +227,19 @@ internal class SafBridge(private val activity: Activity, private val media: Medi
         throw StorageFailure("Isi folder asal tidak dapat diperiksa.", "E_QUERY")
     }
 
+    /** Unfiltered provider listing: hidden children count and query failure is unknown. */
+    private fun requireEmptyDirectory(uri: Uri, signal: CancellationSignal) {
+        val children = DocumentsContract.buildChildDocumentsUriUsingTree(uri, DocumentsContract.getDocumentId(uri))
+        resolver.query(children, arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID), null, signal)?.use { cursor ->
+            signal.throwIfCanceled()
+            if (cursor.moveToFirst()) {
+                throw StorageFailure("Folder tidak kosong, termasuk isi tersembunyi.", "E_NOT_EMPTY")
+            }
+            return
+        }
+        throw StorageFailure("Isi folder tidak dapat dibuktikan kosong.", "E_QUERY")
+    }
+
     fun create(parentValue: String, name: String, mime: String, signal: CancellationSignal): JSObject =
         synchronized(MUTATION_LOCK) {
             requireName(name)
@@ -275,15 +288,16 @@ internal class SafBridge(private val activity: Activity, private val media: Medi
             val sourceParent = writableDocument(sourceParentValue)
             val targetParent = writableDocument(targetParentValue)
             val ids = listOf(uri, sourceParent, targetParent).map { DocumentsContract.getDocumentId(it) }
-            if (ids.any { !it.contains(':') } || ids.map { it.substringBefore(':') }.distinct().size != 1 ||
+            if (ids[0] == DocumentsContract.getTreeDocumentId(uri) ||
+                ids.any { !it.contains(':') } || ids.map { it.substringBefore(':') }.distinct().size != 1 ||
                 ids[1] == ids[2]
             ) {
                 throw StorageFailure("Pemindahan memerlukan folder berbeda pada volume lokal yang sama.", "E_UNSUPPORTED")
             }
             val info = metadata(uri, signal)
                 ?: throw StorageFailure("Dokumen tidak ditemukan.", "E_NOT_FOUND")
-            if (info.getString("mime_type") == DocumentsContract.Document.MIME_TYPE_DIR ||
-                info.getLong("flags") and DocumentsContract.Document.FLAG_SUPPORTS_MOVE.toLong() == 0L
+            val directory = info.getString("mime_type") == DocumentsContract.Document.MIME_TYPE_DIR
+            if (info.getLong("flags") and DocumentsContract.Document.FLAG_SUPPORTS_MOVE.toLong() == 0L
             ) {
                 throw StorageFailure("Penyedia tidak mendukung pemindahan dokumen yang dapat dipulihkan.", "E_UNSUPPORTED")
             }
@@ -291,6 +305,7 @@ internal class SafBridge(private val activity: Activity, private val media: Medi
             requireDirectory(targetParent, signal)
             requireImmediateChild(sourceParent, uri, signal)
             requireVacant(targetParent, info.getString("display_name"), signal)
+            if (directory) requireEmptyDirectory(uri, signal)
             signal.throwIfCanceled()
             // ExternalStorageProvider refuses an existing target atomically. There
             // is deliberately no copy/delete fallback or rename-overwrite path.
@@ -303,6 +318,7 @@ internal class SafBridge(private val activity: Activity, private val media: Medi
                 throw StorageFailure("Nama hasil pemindahan berbeda dari tujuan jurnal.", "E_UNKNOWN")
             }
             requireImmediateChild(targetParent, actual, CancellationSignal())
+            if (directory) requireEmptyDirectory(actual, CancellationSignal())
             json("uri" to actual.toString(), "display_name" to result.getString("display_name"))
         }
 
@@ -348,10 +364,10 @@ internal class SafBridge(private val activity: Activity, private val media: Medi
             val uri = writableDocument(value)
             val info = metadata(uri, signal)
                 ?: throw StorageFailure("Dokumen karantina tidak ditemukan.", "E_NOT_FOUND")
-            if (info.getString("mime_type") == DocumentsContract.Document.MIME_TYPE_DIR ||
-                info.getLong("flags") and DocumentsContract.Document.FLAG_SUPPORTS_DELETE.toLong() == 0L
+            val directory = info.getString("mime_type") == DocumentsContract.Document.MIME_TYPE_DIR
+            if (info.getLong("flags") and DocumentsContract.Document.FLAG_SUPPORTS_DELETE.toLong() == 0L
             ) {
-                throw StorageFailure("Penghapusan folder atau dokumen tanpa dukungan hapus tidak diizinkan.", "E_UNSUPPORTED")
+                throw StorageFailure("Dokumen tanpa dukungan hapus tidak diizinkan.", "E_UNSUPPORTED")
             }
             val path = DocumentsContract.findDocumentPath(resolver, uri)?.path
                 ?: throw StorageFailure("Lokasi karantina tidak dapat dibuktikan.", "E_UNSUPPORTED")
@@ -369,6 +385,7 @@ internal class SafBridge(private val activity: Activity, private val media: Medi
             ) {
                 throw StorageFailure("Dokumen bukan item karantina Tidyr.", "E_PROTECTED")
             }
+            if (directory) requireEmptyDirectory(uri, signal)
             signal.throwIfCanceled()
             if (!DocumentsContract.deleteDocument(resolver, uri)) {
                 throw StorageFailure("Penyedia menolak penghapusan item karantina.", "E_DELETE")

@@ -13,6 +13,7 @@ export type SourceId =
 export type Action =
   | { kind: "move"; from: string; to: string }
   | { kind: "quarantine"; path: string; reason: string }
+  | { kind: "quarantine_empty_dir"; path: string; reason: string }
   | { kind: "delete_empty_dir"; path: string }
   | { kind: "rename"; from: string; to: string }
   | { kind: "trash_media"; source: SourceId; display: string; reason: string };
@@ -52,6 +53,7 @@ export interface PlanDupGroup {
 }
 
 export interface PlanSummary {
+  empty_files?: number;
   files_found: number;
   duplicate_files: number;
   duplicate_groups: number;
@@ -161,6 +163,8 @@ export interface QuarantineRecord {
   hash: string;
   session_id: string;
   quarantined_at: number;
+  kind?: "file" | "empty_directory";
+  identity?: string | null;
 }
 
 export interface PurgeReport {
@@ -193,6 +197,7 @@ function actionTarget(a: Action): string {
     case "rename":
       return a.from;
     case "quarantine":
+    case "quarantine_empty_dir":
       return a.path;
     case "delete_empty_dir":
       return a.path;
@@ -308,11 +313,12 @@ function createSamplePlan(root: string): Plan {
       {
         id: "rmdir-1",
         action: {
-          kind: "delete_empty_dir",
+          kind: "quarantine_empty_dir",
           path: `${root}/Folder Kosong Lama`,
+          reason: "Folder kosong disimpan di karantina",
         },
         category: "folder_kosong",
-        reason: "Folder kosong, dihapus agar rapi",
+        reason: "Folder kosong disimpan di karantina; bisa dipulihkan",
         bytes_affected: 0,
         enabled: true,
         group_id: null,

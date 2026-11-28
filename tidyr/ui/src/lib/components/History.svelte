@@ -122,7 +122,7 @@
           {/if}
           {#each renderedQuarantine as q (q.id)}
             <tr style="height: {ROW_HEIGHT}px;">
-              <td>{q.original_path}</td>
+              <td>{q.original_path}{#if q.kind === "empty_directory"} <span class="badge">{id.history.emptyDirectory}</span>{/if}</td>
               <td>
                 <button class="ghost" on:click={() => restore(q.id)}>{id.history.restore}</button>
               </td>

@@ -439,12 +439,12 @@ impl FileBackend for SafBackend {
                     list: entry.kind == EntryKind::Directory,
                     read: file,
                     rename: local_tree && file && entry.flags & FLAG_RENAME != 0,
-                    move_entry: local_tree && file && entry.flags & FLAG_MOVE != 0,
+                    move_entry: local_tree && entry.flags & FLAG_MOVE != 0,
                     copy: file,
                     create_dir: local_tree
                         && entry.kind == EntryKind::Directory
                         && entry.flags & FLAG_CREATE != 0,
-                    quarantine: local_tree && file && entry.flags & FLAG_MOVE != 0,
+                    quarantine: local_tree && entry.flags & FLAG_MOVE != 0,
                     system_trash: false,
                 }
             }
@@ -517,6 +517,20 @@ impl FileBackend for SafBackend {
             return Err(invalid("move requires one persisted tree grant"));
         }
         let current = self.metadata(source.id)?;
+        if current.flags & FLAG_MOVE == 0 {
+            return Err(unsupported(
+                "provider does not support native document moves",
+            ));
+        }
+        if current.kind == EntryKind::Directory {
+            let mut children = self.list(ListingRoot::Directory(source.id), cancel)?;
+            if let Some(child) = children.next() {
+                child?;
+                return Err(unsupported("only empty directories may be moved"));
+            }
+        } else if current.kind != EntryKind::File {
+            return Err(unsupported("only files and empty directories may be moved"));
+        }
         if entry_name(&current)? != destination.name {
             return Err(unsupported("move cannot also rename a document"));
         }

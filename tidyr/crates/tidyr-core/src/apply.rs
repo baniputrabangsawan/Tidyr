@@ -100,6 +100,9 @@ pub struct ApplyResult {
     pub outcome_next: Option<i64>,
     #[serde(default)]
     pub not_applied_count: usize,
+    /// Empty-directory quarantines; never counted as files.
+    #[serde(default)]
+    pub empty_dirs_quarantined: usize,
 }
 
 /// Context needed to execute a plan.
@@ -132,6 +135,7 @@ pub fn apply_plan(
             _ => None,
         })
         .collect();
+    let keepers = keeper_index(plan);
     let enabled: Vec<&PlanAction> = plan.enabled_actions().collect();
     progress
         .total
@@ -155,14 +159,21 @@ pub fn apply_plan(
             ctx,
             &mut current_paths,
             &quarantined,
+            &keepers,
+            directory_dependencies_completed(plan, action, ctx.journal_conn, &session_id)?,
         )?;
         match outcome.status {
             ActionStatus::Done => {
                 if matches!(action.action, Action::Move { .. } | Action::Rename { .. }) {
                     result.files_moved += 1;
                 }
+                // `files_quarantined` counts files only, so duplicate-group
+                // arithmetic stays exact; directory quarantines are additive.
                 if matches!(action.action, Action::Quarantine { .. }) {
                     result.files_quarantined += 1;
+                }
+                if matches!(action.action, Action::QuarantineEmptyDir { .. }) {
+                    result.empty_dirs_quarantined += 1;
                 }
                 progress.done.fetch_add(1, Ordering::Relaxed);
             }
@@ -235,6 +246,8 @@ pub fn apply_store(
                 ctx,
                 &mut moved,
                 &BTreeSet::new(),
+                &keeper_index(&reviewed),
+                store.directory_dependencies_completed(ctx.journal_conn, &action, &session_id)?,
             )?;
             for (from, to) in moved {
                 store.record_current_path(&from, &to)?;
@@ -246,6 +259,9 @@ pub fn apply_store(
                     }
                     if matches!(action.action, Action::Quarantine { .. }) {
                         result.files_quarantined += 1;
+                    }
+                    if matches!(action.action, Action::QuarantineEmptyDir { .. }) {
+                        result.empty_dirs_quarantined += 1;
                     }
                     progress.done.fetch_add(1, Ordering::Relaxed);
                 }
@@ -279,6 +295,7 @@ fn plan_summary_label(plan: &Plan) -> String {
 }
 
 /// Allocate and journal the exact inverse before any filesystem mutation.
+#[allow(clippy::too_many_arguments)]
 fn execute_one(
     session_id: &str,
     plan_action: &PlanAction,
@@ -286,6 +303,8 @@ fn execute_one(
     ctx: &ApplyContext<'_>,
     current_paths: &mut BTreeMap<PathBuf, PathBuf>,
     quarantined: &BTreeSet<PathBuf>,
+    keepers: &KeeperIndex<'_>,
+    directory_dependencies_completed: bool,
 ) -> Result<ActionOutcome> {
     let outcome = |status, note: String| ActionOutcome {
         action_id: plan_action.id.clone(),
@@ -325,7 +344,9 @@ fn execute_one(
             }
             Action::Quarantine { path, .. } => {
                 let snapshot = checked_snapshot(plan, path)?;
-                validate_surviving_keeper(plan, path, snapshot, current_paths, quarantined)?;
+                if snapshot.size != 0 {
+                    validate_surviving_keeper(keepers, path, snapshot, current_paths, quarantined)?;
+                }
                 let rec = ctx.quarantine.prepare_file(path, snapshot.size, snapshot.mtime, session_id)?;
                 if Some(rec.hash.as_str()) != snapshot.hash.as_deref() {
                     return Err(Error::ChangedSinceScan(path.clone()));
@@ -335,17 +356,21 @@ fn execute_one(
                     "hash": rec.hash, "size": rec.size, "quarantine_id": rec.id
                 }), Some(rec)))
             }
-            Action::DeleteEmptyDir { path } => {
-                let metadata = FsBackend::symlink_metadata(path)?;
-                if !metadata.is_dir()
-                    || FsBackend::list_directory(path, &crate::scan::CancelFlag::new())?
-                        .next()
-                        .is_some()
-                {
+            Action::QuarantineEmptyDir { path, .. } => {
+                if !directory_dependencies_completed {
                     return Err(Error::ChangedSinceScan(path.clone()));
                 }
-                Ok((serde_json::json!({"version": 1, "directory_existed": true}), None))
+                let snapshot = plan.directory_snapshots.get(path)
+                    .ok_or_else(|| Error::ChangedSinceScan(path.clone()))?;
+                let rec = ctx.quarantine.prepare_directory(path, &snapshot.identity, session_id)?;
+                Ok((serde_json::json!({
+                    "version": 2, "actual_dest": rec.stored_path,
+                    "identity": rec.identity, "quarantine_id": rec.id
+                }), Some(rec)))
             }
+            Action::DeleteEmptyDir { .. } => Err(Error::ActionFailed(
+                "legacy-directory-delete-requires-rescan".into(),
+            )),
             Action::TrashMedia { .. } => unreachable!(),
         }
     })();
@@ -369,13 +394,7 @@ fn execute_one(
             Action::Move { from, .. } | Action::Rename { from, .. } => {
                 let dest = recorded_destination(&undo_data)?;
                 safety::check_action_path(&dest, ctx.app_data_dir)?;
-                let snapshot = plan
-                    .fingerprints
-                    .get(from)
-                    .ok_or_else(|| Error::ChangedSinceScan(from.clone()))?;
-                if !unchanged_since_scan(from, snapshot.size, snapshot.mtime) {
-                    return Err(Error::ChangedSinceScan(from.clone()));
-                }
+                let snapshot = checked_snapshot(plan, from)?;
                 verify_file(from, snapshot.size, recorded_hash(&undo_data)?)?;
                 FsBackend::move_path(from, &dest)?;
                 verify_file(
@@ -388,13 +407,23 @@ fn execute_one(
             }
             Action::Quarantine { path, .. } => {
                 let snapshot = checked_snapshot(plan, path)?;
-                validate_surviving_keeper(plan, path, snapshot, current_paths, quarantined)?;
+                if snapshot.size != 0 {
+                    validate_surviving_keeper(keepers, path, snapshot, current_paths, quarantined)?;
+                }
                 let rec = quarantine_record
                     .as_ref()
                     .ok_or_else(|| Error::ActionFailed("quarantine-mapping-missing".to_string()))?;
                 ctx.quarantine.execute_prepared(rec)
             }
-            Action::DeleteEmptyDir { path } => FsBackend::remove_dir(path).map_err(Error::Io),
+            Action::QuarantineEmptyDir { .. } => {
+                let rec = quarantine_record
+                    .as_ref()
+                    .ok_or_else(|| Error::ActionFailed("quarantine-mapping-missing".into()))?;
+                ctx.quarantine.execute_prepared(rec)
+            }
+            Action::DeleteEmptyDir { .. } => Err(Error::ActionFailed(
+                "legacy-directory-delete-requires-rescan".into(),
+            )),
             Action::TrashMedia { .. } => unreachable!(),
         }
     })();
@@ -463,11 +492,45 @@ fn is_locked_or_in_use(err: &Error) -> bool {
     }
 }
 
+fn directory_dependencies_completed(
+    plan: &Plan,
+    action: &PlanAction,
+    conn: &rusqlite::Connection,
+    session: &str,
+) -> Result<bool> {
+    let Action::QuarantineEmptyDir { path, .. } = &action.action else {
+        return Ok(true);
+    };
+    let Some(snapshot) = plan.directory_snapshots.get(path) else {
+        return Ok(false);
+    };
+    let mut completed = 0;
+    for child in plan
+        .enabled_actions()
+        .filter(|child| child.action.target_path().and_then(Path::parent) == Some(path.as_path()))
+    {
+        let done: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM entries WHERE session_id=?1 AND action=?2 AND done=1)",
+            rusqlite::params![session, serde_json::to_string(&child.action)?],
+            |row| row.get(0),
+        )?;
+        if done {
+            completed += 1;
+        }
+    }
+    Ok(completed == snapshot.child_count)
+}
+
 fn checked_snapshot<'a>(plan: &'a Plan, path: &Path) -> Result<&'a crate::plan::FileSnapshot> {
     let snapshot = plan
         .fingerprints
         .get(path)
         .ok_or_else(|| Error::ChangedSinceScan(path.to_path_buf()))?;
+    if let Some(identity) = plan.file_ids.get(path) {
+        if FsBackend::stable_identity(path)?.as_ref() != Some(identity) {
+            return Err(Error::ChangedSinceScan(path.to_path_buf()));
+        }
+    }
     if !unchanged_since_scan(path, snapshot.size, snapshot.mtime) {
         return Err(Error::ChangedSinceScan(path.to_path_buf()));
     }
@@ -480,28 +543,43 @@ fn checked_snapshot<'a>(plan: &'a Plan, path: &Path) -> Result<&'a crate::plan::
     Ok(snapshot)
 }
 
+/// Index of plan paths by `(size, hash)` so keeper validation does not scan
+/// every fingerprint (and canonicalize it) for each quarantine action.
+pub(crate) type KeeperIndex<'a> = BTreeMap<(u64, Option<&'a str>), Vec<&'a PathBuf>>;
+
+pub(crate) fn keeper_index(plan: &Plan) -> KeeperIndex<'_> {
+    let mut index: KeeperIndex<'_> = BTreeMap::new();
+    for (path, snapshot) in &plan.fingerprints {
+        index
+            .entry((snapshot.size, snapshot.hash.as_deref()))
+            .or_default()
+            .push(path);
+    }
+    index
+}
+
 fn validate_surviving_keeper(
-    plan: &Plan,
+    index: &KeeperIndex<'_>,
     path: &Path,
     snapshot: &crate::plan::FileSnapshot,
     current_paths: &BTreeMap<PathBuf, PathBuf>,
     quarantined: &BTreeSet<PathBuf>,
 ) -> Result<()> {
     let source_identity = safety::canonicalize_best_effort(path);
-    // Check every quarantine, irrespective of category/group metadata supplied
-    // by a custom or deserialized plan. A moved keeper is tracked by its exact
-    // journaled destination; it is never guessed from a filename.
-    for (original, keeper) in &plan.fingerprints {
-        if keeper.size != snapshot.size || keeper.hash != snapshot.hash {
-            continue;
-        }
+    let Some(candidates) = index.get(&(snapshot.size, snapshot.hash.as_deref())) else {
+        return Err(Error::EmptyKeeper);
+    };
+    // Check every same-content companion, irrespective of category/group
+    // metadata supplied by a custom or deserialized plan. A moved keeper is
+    // tracked by its exact journaled destination, never guessed by filename.
+    for original in candidates {
         let identity = safety::canonicalize_best_effort(original);
         if identity == source_identity || quarantined.contains(&identity) {
             continue;
         }
-        let current = current_paths.get(original).unwrap_or(original);
-        if let Some(hash) = keeper.hash.as_deref() {
-            if verify_file(current, keeper.size, hash).is_ok() {
+        let current = current_paths.get(*original).unwrap_or(original);
+        if let Some(hash) = snapshot.hash.as_deref() {
+            if verify_file(current, snapshot.size, hash).is_ok() {
                 return Ok(());
             }
         }
@@ -554,26 +632,28 @@ pub fn undo_session(
 ) -> Result<Vec<ActionOutcome>> {
     let mut entries = journal::session_entries(journal_conn, session_id)?;
     entries.reverse();
+    let directories = directory_inverses(journal_conn, session_id)?;
 
     let mut outcomes = Vec::new();
     let mut all_restored = true;
     for entry in entries {
-        let (status, note) = match undo_one(journal_conn, quarantine, session_id, &entry) {
-            Ok((status, note)) => {
-                if status != ActionStatus::Done {
-                    all_restored = false;
+        let (status, note) =
+            match undo_one(journal_conn, quarantine, session_id, &directories, &entry) {
+                Ok((status, note)) => {
+                    if status != ActionStatus::Done {
+                        all_restored = false;
+                    }
+                    (status, note)
                 }
-                (status, note)
-            }
-            Err(error @ Error::Journal(_)) => return Err(error),
-            Err(e) => {
-                all_restored = false;
-                (
-                    ActionStatus::Failed,
-                    format!("Gagal dikembalikan: {}", short_err(&e.to_string())),
-                )
-            }
-        };
+                Err(error @ Error::Journal(_)) => return Err(error),
+                Err(e) => {
+                    all_restored = false;
+                    (
+                        ActionStatus::Failed,
+                        format!("Gagal dikembalikan: {}", short_err(&e.to_string())),
+                    )
+                }
+            };
         outcomes.push(ActionOutcome {
             action_id: format!("entry-{}", entry.id),
             path: entry.action.display_target(),
@@ -608,6 +688,7 @@ pub fn undo_session_store(
 ) -> Result<UndoResult> {
     let mut after = i64::MAX;
     let mut failed_count = 0;
+    let directories = directory_inverses(journal_conn, session_id)?;
     store.clear_undo_outcomes(session_id)?;
     loop {
         let entries = journal::entries_page(
@@ -622,14 +703,15 @@ pub fn undo_session_store(
         }
         for entry in entries {
             after = entry.id;
-            let (status, note) = match undo_one(journal_conn, quarantine, session_id, &entry) {
-                Ok(result) => result,
-                Err(error @ Error::Journal(_)) => return Err(error),
-                Err(error) => (
-                    ActionStatus::Failed,
-                    format!("Gagal dikembalikan: {}", short_err(&error.to_string())),
-                ),
-            };
+            let (status, note) =
+                match undo_one(journal_conn, quarantine, session_id, &directories, &entry) {
+                    Ok(result) => result,
+                    Err(error @ Error::Journal(_)) => return Err(error),
+                    Err(error) => (
+                        ActionStatus::Failed,
+                        format!("Gagal dikembalikan: {}", short_err(&error.to_string())),
+                    ),
+                };
             if status != ActionStatus::Done {
                 failed_count += 1;
             }
@@ -670,6 +752,7 @@ fn undo_one(
     conn: &rusqlite::Connection,
     quarantine: &Quarantine,
     session_id: &str,
+    directories: &BTreeMap<PathBuf, String>,
     entry: &journal::JournalEntry,
 ) -> Result<(ActionStatus, String)> {
     let mut data = entry.undo_data.clone();
@@ -679,6 +762,7 @@ fn undo_one(
     let app_data = quarantine.dir().parent().unwrap_or(quarantine.dir());
     if let Some(path) = entry.action.target_path() {
         safety::check_action_path(path, app_data)?;
+        verify_restored_ancestors(directories, path)?;
     }
     if let Some(path) = data.get("restore_dest").and_then(|value| value.as_str()) {
         safety::check_action_path(Path::new(path), app_data)?;
@@ -754,6 +838,39 @@ fn undo_one(
                 restore_exact(conn, entry.id, &mut data, path, &current)?;
             }
         }
+        Action::QuarantineEmptyDir { path, .. } => {
+            let identity = data
+                .get("identity")
+                .and_then(|value| value.as_str())
+                .ok_or_else(|| Error::ActionFailed("directory-identity-missing".into()))?
+                .to_string();
+            let current = recorded_destination(&data)?;
+            let id = data
+                .get("quarantine_id")
+                .and_then(|value| value.as_i64())
+                .ok_or_else(|| Error::ActionFailed("quarantine-mapping-missing".into()))?;
+            if let Some(rec) = quarantine.get(id)? {
+                if rec.kind != crate::quarantine::QuarantineKind::EmptyDirectory
+                    || rec.original_path != *path
+                    || rec.stored_path != current
+                    || rec.session_id != session_id
+                    || rec.identity.as_deref() != Some(identity.as_str())
+                {
+                    return Err(Error::ActionFailed("quarantine-identity-mismatch".into()));
+                }
+                quarantine.restore_record(&rec)?;
+            } else {
+                // A previous inverse may have moved the directory and removed
+                // its record before the journal completion was committed.
+                crate::quarantine::verify_directory(path, &identity)?;
+                if FsBackend::try_exists(&current)? {
+                    return Err(Error::WouldOverwrite(current));
+                }
+            }
+            data["restored"] = serde_json::json!(true);
+            journal::set_undo_data(conn, entry.id, &data)?;
+            quarantine.forget_restored(id)?;
+        }
         Action::DeleteEmptyDir { path } => {
             if !entry.done && data.get("directory_existed").and_then(|v| v.as_bool()) != Some(true)
             {
@@ -784,6 +901,47 @@ fn undo_one(
         .map(|dest| format!("Dikembalikan dengan nama baru: {dest}"))
         .unwrap_or_default();
     Ok((ActionStatus::Done, note))
+}
+
+/// Directory quarantines in one session, keyed by original path. Built with a
+/// single query so undoing N files does not rescan the journal N times.
+fn directory_inverses(
+    conn: &rusqlite::Connection,
+    session: &str,
+) -> Result<BTreeMap<PathBuf, String>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT json_extract(action,'$.path'), undo_data FROM entries
+         WHERE session_id=?1 AND json_extract(action,'$.kind')='quarantine_empty_dir'",
+    )?;
+    let rows = stmt.query_map([session], |row| {
+        Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut out = BTreeMap::new();
+    for row in rows {
+        let (path, data) = row?;
+        let Some(path) = path else {
+            return Err(Error::ActionFailed("directory-inverse-path-missing".into()));
+        };
+        let value: serde_json::Value = serde_json::from_str(&data)?;
+        let identity = value
+            .get("identity")
+            .and_then(|value| value.as_str())
+            .ok_or_else(|| Error::ActionFailed("directory-identity-missing".into()))?;
+        out.insert(PathBuf::from(path), identity.to_string());
+    }
+    Ok(out)
+}
+
+fn verify_restored_ancestors(directories: &BTreeMap<PathBuf, String>, path: &Path) -> Result<()> {
+    for parent in path.ancestors().skip(1) {
+        let Some(identity) = directories.get(parent) else {
+            continue;
+        };
+        if FsBackend::stable_identity(parent)?.as_deref() != Some(identity.as_str()) {
+            return Err(Error::ChangedSinceScan(parent.to_path_buf()));
+        }
+    }
+    Ok(())
 }
 
 /// Reconcile both sides of a pending forward/inverse move by full content

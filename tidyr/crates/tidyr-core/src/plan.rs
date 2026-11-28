@@ -45,6 +45,11 @@ pub enum Action {
         path: PathBuf,
         reason: String,
     },
+    QuarantineEmptyDir {
+        path: PathBuf,
+        reason: String,
+    },
+    /// Historical journal compatibility only; never emitted by new plans.
     DeleteEmptyDir {
         path: PathBuf,
     },
@@ -69,7 +74,9 @@ impl Action {
     pub fn target_path(&self) -> Option<&Path> {
         match self {
             Action::Move { from, .. } | Action::Rename { from, .. } => Some(from),
-            Action::Quarantine { path, .. } | Action::DeleteEmptyDir { path } => Some(path),
+            Action::Quarantine { path, .. }
+            | Action::QuarantineEmptyDir { path, .. }
+            | Action::DeleteEmptyDir { path } => Some(path),
             Action::TrashMedia { .. } => None,
         }
     }
@@ -78,9 +85,9 @@ impl Action {
     pub fn display_target(&self) -> String {
         match self {
             Action::Move { from, .. } | Action::Rename { from, .. } => from.display().to_string(),
-            Action::Quarantine { path, .. } | Action::DeleteEmptyDir { path } => {
-                path.display().to_string()
-            }
+            Action::Quarantine { path, .. }
+            | Action::QuarantineEmptyDir { path, .. }
+            | Action::DeleteEmptyDir { path } => path.display().to_string(),
             Action::TrashMedia { display, .. } => display.clone(),
         }
     }
@@ -122,6 +129,8 @@ pub struct PlanSummary {
     pub photos_to_move: usize,
     pub installers_archived: usize,
     pub empty_dirs: usize,
+    #[serde(default)]
+    pub empty_files: usize,
     pub total_actions: usize,
     pub enabled_actions: usize,
 }
@@ -149,6 +158,14 @@ pub struct FileSnapshot {
     pub hash: Option<String>,
 }
 
+/// Stable directory identity and count of original direct children proven to
+/// have selected removal actions before this directory's quarantine.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectorySnapshot {
+    pub identity: String,
+    pub child_count: usize,
+}
+
 /// A complete, approvable plan. Dry-run by construction: building it only
 /// reads the filesystem (plus the hash cache).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -159,6 +176,10 @@ pub struct Plan {
     pub summary: PlanSummary,
     #[serde(default)]
     pub fingerprints: BTreeMap<PathBuf, FileSnapshot>,
+    #[serde(default)]
+    pub file_ids: BTreeMap<PathBuf, String>,
+    #[serde(default)]
+    pub directory_snapshots: BTreeMap<PathBuf, DirectorySnapshot>,
 }
 
 impl Plan {
@@ -226,7 +247,7 @@ impl Plan {
 pub fn build_plan(
     root: &Path,
     files: &[FileEntry],
-    _empty_files: &[PathBuf],
+    empty_files: &[PathBuf],
     dirs: &[PathBuf],
     groups: &[DuplicateGroup],
     mode: OrganizeMode,
@@ -248,6 +269,15 @@ pub fn build_plan(
                 hash: None,
             },
         );
+        if let Some(id) = file
+            .file_id
+            .clone()
+            .or(crate::backend::FsBackend::stable_identity(&file.path)
+                .ok()
+                .flatten())
+        {
+            plan.file_ids.insert(file.path.clone(), id);
+        }
     }
 
     // Duplicate groups -> quarantine actions for non-keepers.
@@ -288,6 +318,28 @@ pub fn build_plan(
     keeper::validate_keepers(groups, &keepers)?;
 
     // Organization moves. Skip files already covered by quarantine actions
+
+    for (ordinal, path) in empty_files.iter().enumerate() {
+        let entry = crate::backend::FileBackend::metadata(
+            &crate::backend::FsBackend,
+            &crate::source::SourceId::from(path.clone()),
+        )?;
+        if entry.kind != crate::backend::EntryKind::File || entry.file.size != 0 {
+            return Err(Error::ChangedSinceScan(path.clone()));
+        }
+        plan.fingerprints.insert(
+            path.clone(),
+            FileSnapshot {
+                size: 0,
+                mtime: entry.file.mtime,
+                hash: Some(blake3::hash(&[]).to_hex().to_string()),
+            },
+        );
+        if let Some(id) = crate::backend::FsBackend::stable_identity(path)? {
+            plan.file_ids.insert(path.clone(), id);
+        }
+        plan.actions.push(empty_file_action(path, ordinal + 1));
+    }
     // and files already in place.
     let quarantined: BTreeSet<PathBuf> = plan
         .actions
@@ -372,13 +424,43 @@ pub fn build_plan(
         .filter(|d| !dirs_with_remaining_files.contains(d) && !dest_dirs.contains(d))
         .collect();
     empty_dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
-    let empty_dirs_count = empty_dirs.len();
     for (idx, dir) in empty_dirs.into_iter().enumerate() {
+        let Some(identity) = crate::backend::FsBackend::stable_identity(&dir)? else {
+            continue;
+        };
+        let cancel = crate::scan::CancelFlag::new();
+        let mut child_count = 0;
+        let mut approved = true;
+        for child in crate::backend::FsBackend::list_directory(&dir, &cancel)? {
+            let child = child?.file.path;
+            child_count += 1;
+            if !plan
+                .actions
+                .iter()
+                .any(|a| a.enabled && a.action.target_path() == Some(child.as_path()))
+            {
+                approved = false;
+                break;
+            }
+        }
+        if !approved {
+            continue;
+        }
+        plan.directory_snapshots.insert(
+            dir.clone(),
+            DirectorySnapshot {
+                identity,
+                child_count,
+            },
+        );
         plan.actions.push(PlanAction {
             id: format!("rmdir-{}", idx + 1),
-            action: Action::DeleteEmptyDir { path: dir },
+            action: Action::QuarantineEmptyDir {
+                path: dir,
+                reason: "Folder kosong, disimpan di karantina".into(),
+            },
             category: Category::FolderKosong,
-            reason: "Folder kosong, dihapus agar rapi".to_string(),
+            reason: "Folder kosong, disimpan di karantina".to_string(),
             bytes_affected: 0,
             enabled: true,
             group_id: None,
@@ -407,7 +489,8 @@ pub fn build_plan(
             .iter()
             .filter(|a| a.category == Category::Installer)
             .count(),
-        empty_dirs: empty_dirs_count,
+        empty_dirs: plan.directory_snapshots.len(),
+        empty_files: empty_files.len(),
         total_actions: plan.actions.len(),
         enabled_actions: plan.actions.len(),
     };
@@ -432,6 +515,22 @@ pub(crate) fn duplicate_action(
         bytes_affected: file.size,
         enabled: true,
         group_id: Some(group_id.to_string()),
+    }
+}
+
+pub(crate) fn empty_file_action(path: &Path, ordinal: usize) -> PlanAction {
+    let reason = "File kosong (0 byte), disimpan di karantina".to_string();
+    PlanAction {
+        id: format!("empty-file-{ordinal}"),
+        action: Action::Quarantine {
+            path: path.to_path_buf(),
+            reason: reason.clone(),
+        },
+        category: Category::FolderKosong,
+        reason,
+        bytes_affected: 0,
+        enabled: true,
+        group_id: None,
     }
 }
 
@@ -500,6 +599,9 @@ pub struct DirPreview {
 /// included so the user can see the folder as a whole.
 pub fn preview_tree(root: &Path, files: &[FileEntry], plan: &Plan) -> PreviewTree {
     let mut dirs: BTreeMap<PathBuf, DirPreview> = BTreeMap::new();
+    for path in plan.directory_snapshots.keys() {
+        dirs.entry(path.clone()).or_default();
+    }
 
     // Every file currently present contributes one to its own directory.
     let mut counts: BTreeMap<PathBuf, u64> = BTreeMap::new();
@@ -509,6 +611,15 @@ pub fn preview_tree(root: &Path, files: &[FileEntry], plan: &Plan) -> PreviewTre
         }
     }
 
+    for path in plan
+        .fingerprints
+        .keys()
+        .filter(|path| !files.iter().any(|file| &file.path == *path))
+    {
+        if let Some(parent) = path.parent() {
+            *counts.entry(parent.to_path_buf()).or_default() += 1;
+        }
+    }
     // Simulate enabled actions over a working copy of those counts.
     let mut after = counts.clone();
     for a in plan.enabled_actions() {
@@ -531,7 +642,7 @@ pub fn preview_tree(root: &Path, files: &[FileEntry], plan: &Plan) -> PreviewTre
                 }
             }
             // Removing an empty directory does not change any file count.
-            Action::DeleteEmptyDir { .. } => {}
+            Action::DeleteEmptyDir { .. } | Action::QuarantineEmptyDir { .. } => {}
             // Trashed media leaves its folder; it does not reappear inside
             // the plan root, so only the source directory decrements. The
             // display string is the review identity used to locate the
@@ -586,7 +697,10 @@ pub fn needs_confirmation(plan: &Plan) -> bool {
     let mut quarantines = 0usize;
     let mut bytes = 0u64;
     for action in plan.enabled_actions() {
-        if matches!(action.action, Action::Quarantine { .. }) {
+        if matches!(
+            action.action,
+            Action::Quarantine { .. } | Action::QuarantineEmptyDir { .. }
+        ) {
             quarantines += 1;
         }
         let recorded = action
@@ -710,9 +824,10 @@ mod tests {
             .iter()
             .find(|a| a.category == Category::FolderKosong);
         assert!(rmdir_action.is_some());
-        assert_eq!(
-            rmdir_action.unwrap().action,
-            Action::DeleteEmptyDir { path: sub }
+        let action = &rmdir_action.unwrap().action;
+        assert!(
+            matches!(action, Action::QuarantineEmptyDir { path, .. } if *path == sub),
+            "empty folders are quarantined, never removed: {action:?}"
         );
     }
 
@@ -744,7 +859,7 @@ mod tests {
             .actions
             .iter()
             .filter_map(|a| match &a.action {
-                Action::DeleteEmptyDir { path } => Some(path.clone()),
+                Action::QuarantineEmptyDir { path, .. } => Some(path.clone()),
                 _ => None,
             })
             .collect();

@@ -257,6 +257,7 @@
           <p><strong>{t.documentsChosen}</strong></p>
           <label class="parameter"><input type="checkbox" bind:checked={safMode} />{t.safOrganize}</label>
           <p class="muted">{t.safJournaled}</p>
+          <p class="muted">{t.safEmptyNote}</p>
           <button class="primary" disabled={busy} on:click={safScan}>{t.safScan}</button>
           {#if picked.length}<ul>{#each picked as uri}<li><code>{uri}</code></li>{/each}</ul>{/if}
         {/if}
@@ -272,6 +273,7 @@
       <section><h1>{t.safPlanTitle}</h1>
         <p>{safPlan.files_found} {t.found} · {safSelected} {t.selected} · {formatBytes(safPlan.selected_bytes)}</p>
         <p class="muted">{t.safJournaled}</p>
+        <p>{t.safEmptyFile}: {safPlan.empty_files} · {t.safEmptyDirectory}: {safPlan.empty_directories}</p>
         <p class="muted">{t.retention}</p>
       </section>
       {#each safPlan.actions as action (safPlan.id + "-" + action.index)}
@@ -279,7 +281,7 @@
         <section><label class="media-row">
           <input type="checkbox" checked={action.selected} disabled={busy} on:change={(event) => safToggle(action.index, event.currentTarget.checked)} />
           <span><strong>{document.display_name}</strong>
-            <small>{action.kind === "quarantine" ? t.safQuarantine : t.safOrganizeTo} {action.destination_by_type ?? ""}</small>
+            <small>{action.kind === "quarantine_empty_file" ? t.safEmptyFile : action.kind === "quarantine_empty_directory" ? t.safEmptyDirectory : action.kind === "quarantine" ? t.safQuarantine : t.safOrganizeTo} {action.destination_by_type ?? ""}</small>
             <small>{formatBytes(document.size)}</small></span>
         </label></section>
       {/each}
@@ -353,11 +355,11 @@
         {#each safOps as operation (operation.id)}
           <section><h2>{stateLabel(operation.state)}</h2>
             <p>{operation.original.display_name}</p>
-            <p class="muted">{operation.kind === "quarantine" ? t.safQuarantine : t.safOrganizeTo}</p>
+            <p class="muted">{operation.kind === "quarantine_empty_file" ? t.safEmptyFile : operation.kind === "quarantine_empty_directory" ? t.safEmptyDirectory : operation.kind === "quarantine" ? t.safQuarantine : t.safOrganizeTo}</p>
             <div class="buttons">
               {#if operation.state === "moved"}
                 <button disabled={busy} on:click={() => safUndo(operation.id)}>{t.undo}</button>
-                {#if operation.kind === "quarantine"}
+                {#if operation.kind !== "organize"}
                   <button disabled={busy} on:click={() => purgeSaf(operation.id)}>{t.safPurge}</button>
                 {/if}
               {/if}

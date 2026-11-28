@@ -475,11 +475,11 @@ impl FileBackend for FsBackend {
         BackendCapabilities {
             list: directory,
             read: file,
-            rename: file,
-            move_entry: file,
+            rename: file || directory,
+            move_entry: file || directory,
             copy: file,
             create_dir: directory,
-            quarantine: file,
+            quarantine: file || directory,
             system_trash: false,
         }
     }
@@ -582,18 +582,23 @@ impl FileBackend for FsBackend {
     ) -> io::Result<()> {
         check_cancel(cancel)?;
         let path = path_of(source)?;
+        let metadata = fs::symlink_metadata(path)?;
         let root = fs::canonicalize(path_of(quarantine_root)?)?;
         let parent = fs::canonicalize(path.parent().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "purge source has no parent")
         })?)?;
-        if !parent.starts_with(&root) || !fs::symlink_metadata(path)?.is_file() {
+        if !parent.starts_with(&root) || (!metadata.is_file() && !metadata.is_dir()) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "purge source is outside the quarantine root or is not a regular file",
             ));
         }
-        check_cancel(cancel)?;
-        fs::remove_file(path)
+        if metadata.is_dir() {
+            ensure_empty_directory(path)?;
+            fs::remove_dir(path)
+        } else {
+            fs::remove_file(path)
+        }
     }
 }
 
@@ -662,8 +667,72 @@ fn copy_verified(
     result
 }
 
+fn ensure_empty_directory(path: &Path) -> io::Result<()> {
+    if !fs::symlink_metadata(path)?.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "not a directory",
+        ));
+    }
+    if fs::read_dir(path)?.next().transpose()?.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::DirectoryNotEmpty,
+            "directory is not empty",
+        ));
+    }
+    Ok(())
+}
+
+/// Native no-replace directory rename: never copy or recursively remove.
+#[cfg(target_os = "linux")]
+fn move_empty_directory(from: &Path, to: &Path, cancel: &CancelFlag) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    unsafe extern "C" {
+        fn renameat2(
+            oldfd: i32,
+            old: *const std::ffi::c_char,
+            newfd: i32,
+            new: *const std::ffi::c_char,
+            flags: u32,
+        ) -> i32;
+    }
+    ensure_empty_directory(from)?;
+    let from = CString::new(from.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL path"))?;
+    let to = CString::new(to.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL path"))?;
+    check_cancel(cancel)?;
+    // AT_FDCWD, RENAME_NOREPLACE. EXDEV/unsupported are errors, not copy fallback.
+    let result = unsafe { renameat2(-100, from.as_ptr(), -100, to.as_ptr(), 1) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn move_empty_directory(from: &Path, to: &Path, cancel: &CancelFlag) -> io::Result<()> {
+    ensure_empty_directory(from)?;
+    check_cancel(cancel)?;
+    // Windows rename refuses an existing destination and cross-volume moves.
+    fs::rename(from, to)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn move_empty_directory(_from: &Path, _to: &Path, _cancel: &CancelFlag) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "atomic no-replace directory move unavailable",
+    ))
+}
+
 fn move_no_replace(from: &Path, to: &Path, cancel: &CancelFlag) -> io::Result<()> {
     check_cancel(cancel)?;
+    if fs::symlink_metadata(from)?.is_dir() {
+        return move_empty_directory(from, to, cancel);
+    }
     let metadata = regular_metadata(from)?;
     match fs::hard_link(from, to) {
         Ok(()) => {
@@ -697,7 +766,94 @@ fn clear_readonly(path: &Path, metadata: &fs::Metadata) {
     }
 }
 
+#[cfg(windows)]
+fn windows_identity(path: &Path) -> io::Result<String> {
+    use std::os::windows::ffi::OsStrExt;
+    type Handle = *mut std::ffi::c_void;
+    #[repr(C)]
+    #[derive(Default)]
+    struct Information {
+        attributes: u32,
+        creation: [u32; 2],
+        access: [u32; 2],
+        write: [u32; 2],
+        volume: u32,
+        size_high: u32,
+        size_low: u32,
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            security: *mut std::ffi::c_void,
+            creation: u32,
+            flags: u32,
+            template: Handle,
+        ) -> Handle;
+        fn GetFileInformationByHandle(handle: Handle, info: *mut Information) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+    struct OwnedHandle(Handle);
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    if name[..name.len() - 1].contains(&0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "NUL path"));
+    }
+    // FILE_READ_ATTRIBUTES, share read/write/delete, OPEN_EXISTING,
+    // BACKUP_SEMANTICS for directories + OPEN_REPARSE_POINT (never follow).
+    let raw = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            0x80,
+            7,
+            std::ptr::null_mut(),
+            3,
+            0x02200000,
+            std::ptr::null_mut(),
+        )
+    };
+    if raw as isize == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    let handle = OwnedHandle(raw);
+    let mut info = Information::default();
+    if unsafe { GetFileInformationByHandle(handle.0, &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(format!(
+        "{}:{}:{}",
+        info.volume, info.index_high, info.index_low
+    ))
+}
+
 impl FsBackend {
+    pub(crate) fn stable_identity(path: &Path) -> io::Result<Option<String>> {
+        #[cfg(unix)]
+        {
+            Ok(file_id(&fs::symlink_metadata(path)?))
+        }
+        #[cfg(windows)]
+        {
+            windows_identity(path).map(Some)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = path;
+            Ok(None)
+        }
+    }
+
     pub(crate) fn listing_error_path(error: &io::Error) -> Option<&Path> {
         error
             .get_ref()
@@ -762,13 +918,32 @@ impl FsBackend {
         if let Some(parent) = to.parent().filter(|path| !path.as_os_str().is_empty()) {
             Self::create_dir_all(parent)?;
         }
-        move_no_replace(from, to, &CancelFlag::new()).map_err(|error| {
-            if error.kind() == io::ErrorKind::AlreadyExists {
-                crate::Error::WouldOverwrite(to.to_path_buf())
-            } else {
-                crate::Error::Io(error)
-            }
-        })
+        let source = SourceId::from(from.to_path_buf());
+        let destination = BackendDestination {
+            parent: SourceId::from(to.parent().unwrap_or_else(|| Path::new(".")).to_path_buf()),
+            name: to
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| crate::Error::ActionFailed("invalid-destination-name".into()))?
+                .to_string(),
+        };
+        FsBackend
+            .move_entry(
+                MutationSource {
+                    id: &source,
+                    parent: None,
+                },
+                &destination,
+                &CancelFlag::new(),
+            )
+            .map(|_| ())
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    crate::Error::WouldOverwrite(to.to_path_buf())
+                } else {
+                    crate::Error::Io(error)
+                }
+            })
     }
 }
 

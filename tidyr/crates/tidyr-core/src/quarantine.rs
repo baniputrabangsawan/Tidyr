@@ -17,6 +17,14 @@ use crate::scan::CancelFlag;
 use crate::source::{ContentReader, SourceId};
 use crate::{Error, Result};
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuarantineKind {
+    #[default]
+    File,
+    EmptyDirectory,
+}
+
 /// One quarantined file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuarantineRecord {
@@ -28,6 +36,10 @@ pub struct QuarantineRecord {
     pub hash: String,
     pub session_id: String,
     pub quarantined_at: i64,
+    #[serde(default)]
+    pub kind: QuarantineKind,
+    #[serde(default)]
+    pub identity: Option<String>,
 }
 /// Summary report returned when expired quarantine records are purged.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +97,15 @@ impl Quarantine {
         };
         if !columns.iter().any(|name| name == "restore_path") {
             conn.execute("ALTER TABLE records ADD COLUMN restore_path TEXT", [])?;
+        }
+        if !columns.iter().any(|name| name == "kind") {
+            conn.execute(
+                "ALTER TABLE records ADD COLUMN kind TEXT NOT NULL DEFAULT 'file'",
+                [],
+            )?;
+        }
+        if !columns.iter().any(|name| name == "identity") {
+            conn.execute("ALTER TABLE records ADD COLUMN identity TEXT", [])?;
         }
         Ok(Self { dir, conn })
     }
@@ -146,14 +167,59 @@ impl Quarantine {
             hash,
             session_id: session_id.to_string(),
             quarantined_at: now,
+            kind: QuarantineKind::File,
+            identity: None,
         })
     }
 
+    pub(crate) fn prepare_directory(
+        &self,
+        path: &Path,
+        identity: &str,
+        session_id: &str,
+    ) -> Result<QuarantineRecord> {
+        verify_directory(path, identity)?;
+        let stored = self.unique_stored_name(
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("folder"),
+        )?;
+        let now = now_secs();
+        self.conn.execute(
+            "INSERT INTO records(original_path,stored_path,size,mtime,hash,session_id,quarantined_at,kind,identity)
+             VALUES(?1,?2,0,0,'',?3,?4,'empty_directory',?5)",
+            params![path.to_string_lossy(), stored.to_string_lossy(), session_id, now, identity],
+        )?;
+        Ok(QuarantineRecord {
+            id: self.conn.last_insert_rowid(),
+            original_path: path.to_path_buf(),
+            stored_path: stored,
+            size: 0,
+            mtime: 0,
+            hash: String::new(),
+            session_id: session_id.to_string(),
+            quarantined_at: now,
+            kind: QuarantineKind::EmptyDirectory,
+            identity: Some(identity.to_string()),
+        })
+    }
+
+    fn verify_entry(&self, rec: &QuarantineRecord, path: &Path) -> Result<()> {
+        match rec.kind {
+            QuarantineKind::File => verify_file(path, rec.size, &rec.hash),
+            QuarantineKind::EmptyDirectory => verify_directory(
+                path,
+                rec.identity
+                    .as_deref()
+                    .ok_or_else(|| Error::ActionFailed("directory-identity-missing".into()))?,
+            ),
+        }
+    }
     pub(crate) fn execute_prepared(&self, rec: &QuarantineRecord) -> Result<()> {
         self.validate_record(rec)?;
-        verify_file(&rec.original_path, rec.size, &rec.hash)?;
+        self.verify_entry(rec, &rec.original_path)?;
         FsBackend::move_path(&rec.original_path, &rec.stored_path)?;
-        verify_file(&rec.stored_path, rec.size, &rec.hash)
+        self.verify_entry(rec, &rec.stored_path)
     }
 
     /// Restore one record by id. If the original path is occupied, restore
@@ -170,6 +236,9 @@ impl Quarantine {
     /// Restore using an already-loaded record (used by session undo).
     pub fn restore_record(&self, rec: &QuarantineRecord) -> Result<RestoreOutcome> {
         self.validate_record(rec)?;
+        if rec.kind == QuarantineKind::EmptyDirectory {
+            return self.restore_directory(rec);
+        }
         let saved: Option<String> = self.conn.query_row(
             "SELECT restore_path FROM records WHERE id = ?1",
             params![rec.id],
@@ -216,9 +285,63 @@ impl Quarantine {
         }
     }
 
+    fn restore_directory(&self, rec: &QuarantineRecord) -> Result<RestoreOutcome> {
+        self.validate_record(rec)?;
+        let saved: Option<String> = self.conn.query_row(
+            "SELECT restore_path FROM records WHERE id=?1",
+            [rec.id],
+            |row| row.get(0),
+        )?;
+        let dest = saved
+            .map(PathBuf::from)
+            .unwrap_or_else(|| rec.original_path.clone());
+        crate::safety::check_action_path(&dest, self.dir.parent().unwrap_or(&self.dir))?;
+        self.conn.execute(
+            "UPDATE records SET restore_path=?1 WHERE id=?2",
+            params![dest.to_string_lossy(), rec.id],
+        )?;
+        if FsBackend::try_exists(&dest)? {
+            // An existing empty directory is NOT proof of ownership. Only the
+            // native identity can reconcile an interrupted move.
+            self.verify_entry(rec, &dest)?;
+            if FsBackend::try_exists(&rec.stored_path)? {
+                return Err(Error::WouldOverwrite(dest));
+            }
+        } else {
+            self.verify_entry(rec, &rec.stored_path)?;
+            // Parent directories must already be restored, never fabricated.
+            // This preserves exact parent identities across process death.
+            let parent = dest
+                .parent()
+                .ok_or_else(|| Error::ActionFailed("directory-parent-missing".into()))?;
+            if !FsBackend::symlink_metadata(parent)?.is_dir() {
+                return Err(Error::ChangedSinceScan(parent.to_path_buf()));
+            }
+            let source = SourceId::from(rec.stored_path.clone());
+            let destination = crate::backend::BackendDestination {
+                parent: SourceId::from(parent.to_path_buf()),
+                name: dest
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .ok_or_else(|| Error::ActionFailed("invalid-directory-name".into()))?
+                    .to_string(),
+            };
+            FsBackend.move_entry(
+                crate::backend::MutationSource {
+                    id: &source,
+                    parent: None,
+                },
+                &destination,
+                &CancelFlag::new(),
+            )?;
+            self.verify_entry(rec, &dest)?;
+        }
+        Ok(RestoreOutcome::Restored(dest))
+    }
+
     pub fn get(&self, id: i64) -> Result<Option<QuarantineRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, original_path, stored_path, size, mtime, hash, session_id, quarantined_at
+            "SELECT id, original_path, stored_path, size, mtime, hash, session_id, quarantined_at, kind, identity
              FROM records WHERE id = ?1",
         )?;
         let mut rows = stmt.query_map(params![id], row_to_record)?;
@@ -231,7 +354,7 @@ impl Quarantine {
     /// All records, newest first (for the Riwayat / quarantine browser).
     pub fn list(&self) -> Result<Vec<QuarantineRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, original_path, stored_path, size, mtime, hash, session_id, quarantined_at
+            "SELECT id, original_path, stored_path, size, mtime, hash, session_id, quarantined_at, kind, identity
              FROM records ORDER BY quarantined_at DESC",
         )?;
         let rows = stmt.query_map([], row_to_record)?;
@@ -251,7 +374,7 @@ impl Quarantine {
             .checked_sub(retention_days * 86_400)
             .ok_or_else(|| Error::ActionFailed("retention-time-out-of-range".to_string()))?;
         let mut stmt = self.conn.prepare(
-            "SELECT id, original_path, stored_path, size, mtime, hash, session_id, quarantined_at
+            "SELECT id, original_path, stored_path, size, mtime, hash, session_id, quarantined_at, kind, identity
              FROM records WHERE quarantined_at <= ?1",
         )?;
         let rows = stmt.query_map(params![cutoff], row_to_record)?;
@@ -265,10 +388,15 @@ impl Quarantine {
             self.validate_record(&rec)?;
             // Unknown/replaced content is never permanently deleted.
             if FsBackend::try_exists(&rec.stored_path)? {
-                verify_file(&rec.stored_path, rec.size, &rec.hash)?;
+                self.verify_entry(&rec, &rec.stored_path)?;
             } else {
                 // Keep unknown/pending mappings recoverable; absence at both
                 // locations is not evidence that a file was purged.
+                continue;
+            }
+            if rec.kind == QuarantineKind::EmptyDirectory
+                && now_secs.saturating_sub(rec.quarantined_at) < 30 * 86_400
+            {
                 continue;
             }
             match FsBackend.purge(
@@ -359,6 +487,12 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<QuarantineRecord> 
         hash: row.get(5)?,
         session_id: row.get(6)?,
         quarantined_at: row.get(7)?,
+        kind: match row.get::<_, String>(8)?.as_str() {
+            "file" => QuarantineKind::File,
+            "empty_directory" => QuarantineKind::EmptyDirectory,
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        },
+        identity: row.get(9)?,
     })
 }
 
@@ -391,6 +525,25 @@ pub(crate) fn verify_file(path: &Path, size: u64, hash: &str) -> Result<()> {
             "file-identity-mismatch: {}",
             path.display()
         )));
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_directory(path: &Path, identity: &str) -> Result<()> {
+    let source = SourceId::from(path.to_path_buf());
+    if FsBackend.metadata(&source)?.kind != crate::backend::EntryKind::Directory
+        || FsBackend::stable_identity(path)?.as_deref() != Some(identity)
+    {
+        return Err(Error::ChangedSinceScan(path.to_path_buf()));
+    }
+    let cancel = CancelFlag::new();
+    if FsBackend
+        .list(crate::backend::ListingRoot::Directory(&source), &cancel)?
+        .next()
+        .transpose()?
+        .is_some()
+    {
+        return Err(Error::ChangedSinceScan(path.to_path_buf()));
     }
     Ok(())
 }

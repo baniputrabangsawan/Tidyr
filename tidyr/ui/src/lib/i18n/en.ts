@@ -71,6 +71,9 @@ export const en = {
     safQuarantine: "Duplicate → quarantine",
     safOrganizeTo: "Organize into",
     safHistory: "SAF folder history",
+    safEmptyFile: "Empty file → quarantine",
+    safEmptyDirectory: "Empty folder → quarantine",
+    safEmptyNote: "Folders move only while still empty. Hidden or unreadable contents are left untouched.",
     safPurge: "Purge quarantine after 30 days",
     operationStates: {
       prepared: "Recorded before execution",
@@ -160,8 +163,10 @@ export const en = {
   plan: {
     title: "Plan",
     summaryFiles: "files found",
+    summaryEmptyFiles: "empty files",
+    summaryEmptyDirs: "empty folders",
     tabs: {
-      duplikat: "Duplicates", rapikan: "Organize", installer: "Old installers", folder_kosong: "Empty folders",
+      duplikat: "Duplicates", rapikan: "Organize", installer: "Old installers", folder_kosong: "Empty files & folders",
     },
     selectAll: "Select all",
     deselectAll: "Clear selection",
@@ -232,7 +237,8 @@ export const en = {
     undonePartial: "Partially undone",
     undoPartialCount: "files could not be restored (see details below)",
     empty: "No sessions yet. Apply a plan first.",
-    quarantinedFiles: "Quarantined files",
+    quarantinedFiles: "Quarantined files & folders",
+    emptyDirectory: "Empty folder",
     restore: "Restore",
     restoredTo: "Restored to",
     crashTitle: "An interrupted session was found",

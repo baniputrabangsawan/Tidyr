@@ -236,7 +236,35 @@ fn acceptance_apply_then_undo_restores_tree() {
     )
     .unwrap();
     assert!(!res.cancelled);
-    assert_eq!(res.files_quarantined, 500);
+    // Empty files also count as quarantine actions now; the duplicate
+    // invariant is that exactly the non-keeper members of every group moved.
+    let duplicate_moves = res
+        .outcomes
+        .iter()
+        .filter(|outcome| {
+            outcome.status == apply::ActionStatus::Done && outcome.action_id.starts_with("dup-")
+        })
+        .count();
+    assert_eq!(duplicate_moves, 500);
+    assert!(res.files_quarantined >= duplicate_moves);
+    // The keeper may still be reorganized into a type folder, so its original
+    // path is not proof. The invariant is that no keeper was quarantined.
+    let quarantined_paths: std::collections::HashSet<String> = res
+        .outcomes
+        .iter()
+        .filter(|outcome| {
+            outcome.status == apply::ActionStatus::Done && outcome.action_id.starts_with("dup-")
+        })
+        .map(|outcome| outcome.path.clone())
+        .collect();
+    for group in &built.dup_groups {
+        let keeper = &group.files[group.keeper];
+        assert!(
+            !quarantined_paths.contains(&keeper.path.to_string_lossy().into_owned()),
+            "a duplicate keeper was quarantined: {}",
+            keeper.path.display()
+        );
+    }
 
     // Simulate crash recovery bookkeeping: session is done, none interrupted.
     assert!(journal::interrupted_sessions(&journal_conn)

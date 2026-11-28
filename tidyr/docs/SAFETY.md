@@ -7,15 +7,17 @@ Tauri shell and the CLI inherit them automatically.
 
 ### 1. Nothing is ever permanently deleted, except quarantine purge after retention
 
-- `apply.rs` only ever moves files (into type folders or the quarantine).
-  There is no delete-file code path outside `Quarantine::purge_expired`.
-- `DeleteEmptyDir` uses `remove_dir`, which fails on non-empty directories —
-  so a folder the user filled mid-apply is skipped, never emptied.
-- Candidates are every directory the scan traversed, so folders that were
-  already empty are offered too; the scan root itself is never a candidate.
-- Undo recreates removed folders (`create_dir_all`) and prunes folders the
-  apply created that are now empty, restoring the original tree shape as well
-  as its files.
+- Regular files, including zero-byte files, are moved into quarantine.
+- New plans use `QuarantineEmptyDir`: an empty directory is atomically moved
+  into quarantine rather than removed. Directory identity and reviewed direct
+  children authorize cascading cleanup; the root is never a candidate.
+- The source must still be an empty directory, including hidden children,
+  immediately before the move. Changed identities, unreadable contents, and
+  unsupported cross-volume directory moves fail closed.
+- `DeleteEmptyDir` remains readable only for historical recovery; forward
+  execution requires a new review instead of deleting a directory.
+- Empty-directory restore and retention purge recheck identity and emptiness.
+  Neither recursively removes contents added after quarantine.
 - Enforced by:
   - `quarantine::tests::purge_by_retention_only_deletes_expired`
   - `quarantine::tests::quarantine_and_restore_roundtrip`
@@ -23,6 +25,12 @@ Tauri shell and the CLI inherit them automatically.
   - acceptance `acceptance_apply_then_undo_restores_tree` (5,000 files)
   - acceptance `acceptance_undo_restores_directories_not_just_files`
   - `plan::tests::already_empty_dirs_are_proposed_for_cleanup`
+  - `tests/empty_cleanup.rs::empty_files_and_folders_are_quarantined_and_fully_restored`
+  - `tests/empty_cleanup.rs::a_folder_filled_after_review_is_never_quarantined`
+  - `tests/empty_cleanup.rs::hidden_contents_block_empty_folder_cleanup`
+  - `tests/empty_cleanup.rs::legacy_forward_directory_delete_requires_review`
+  - `tests/saf_empty_cleanup.rs::directory_proof_is_not_a_hash_and_is_required_for_move_restore_and_purge`
+  - `tests/saf_empty_cleanup.rs::interrupted_directory_move_reconciles_exact_provider_identity_and_empty_proof_without_replay`
 
 ### 2. Every duplicate group retains at least one file
 

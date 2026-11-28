@@ -31,6 +31,10 @@ pub struct Document {
     pub mtime: i64,
     pub flags: u64,
     pub hash: String,
+    /// Provider listing proved there are no children, including hidden entries.
+    /// Directories never have a content hash.
+    #[serde(default)]
+    pub empty_directory: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +42,14 @@ pub struct Document {
 pub enum ActionKind {
     Organize,
     Quarantine,
+    QuarantineEmptyFile,
+    QuarantineEmptyDirectory,
+}
+
+impl ActionKind {
+    pub fn is_quarantine(self) -> bool {
+        self != Self::Organize
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -211,8 +223,9 @@ fn validate_document_metadata(document: &Document) -> Result<()> {
     if document.mime_type.is_empty() {
         return Err(reject(format!("{who}: MIME type is missing")));
     }
-    if document.mime_type == DIRECTORY_MIME {
-        return Err(reject(format!("{who}: is a folder, not a file")));
+    let (_, source_id) = source_identity(&document.source)?;
+    if source_id == tree {
+        return Err(reject(format!("{who}: the granted root is never a target")));
     }
     if document.flags & FLAG_SUPPORTS_MOVE == 0 {
         return Err(reject(format!(
@@ -232,6 +245,17 @@ fn validate_document_metadata(document: &Document) -> Result<()> {
 
 fn validate_document(document: &Document) -> Result<()> {
     validate_document_metadata(document)?;
+    if document.mime_type == DIRECTORY_MIME {
+        if !document.empty_directory || !document.hash.is_empty() || document.size != 0 {
+            return Err(reject(
+                "Directory snapshot requires explicit empty-listing proof, not a hash",
+            ));
+        }
+        return Ok(());
+    }
+    if document.empty_directory {
+        return Err(reject("A file cannot carry directory proof"));
+    }
     let who = document.display_name.as_str();
     if document.hash.len() != 64 || !document.hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(reject(format!(
@@ -241,10 +265,32 @@ fn validate_document(document: &Document) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn empty_action(document: &Document) -> Result<SafAction> {
+    validate_document(document)?;
+    let kind = if document.mime_type == DIRECTORY_MIME {
+        ActionKind::QuarantineEmptyDirectory
+    } else if document.size == 0 {
+        ActionKind::QuarantineEmptyFile
+    } else {
+        return Err(reject(
+            "Empty cleanup requires a zero-byte file or empty directory",
+        ));
+    };
+    Ok(SafAction {
+        document_index: 0,
+        kind,
+        selected: true,
+        destination_by_type: None,
+    })
+}
+
 /// Unselected organization suggestions need metadata only. Selection must
 /// materialize the exact full hash before it can become mutation authority.
 pub(crate) fn organization_action(document: &Document, selected: bool) -> Result<SafAction> {
     validate_document_metadata(document)?;
+    if document.mime_type == DIRECTORY_MIME {
+        return Err(reject("Directories are not organization suggestions"));
+    }
     if selected {
         validate_document(document)?;
     }
@@ -295,7 +341,9 @@ pub fn build_plan(
             let document = documents
                 .get(index)
                 .ok_or_else(|| reject("Invalid duplicate index"))?;
-            if !grouped.insert(index)
+            if document.mime_type == DIRECTORY_MIME
+                || keeper.mime_type == DIRECTORY_MIME
+                || !grouped.insert(index)
                 || document.size != keeper.size
                 || document.hash != keeper.hash
             {
@@ -315,6 +363,14 @@ pub fn build_plan(
         }
     }
     for (index, document) in documents.iter().enumerate() {
+        if !quarantined.contains(&index)
+            && (document.mime_type == DIRECTORY_MIME || document.size == 0)
+        {
+            let mut action = empty_action(document)?;
+            action.document_index = index;
+            actions.push(action);
+            continue;
+        }
         if !quarantined.contains(&index) {
             actions.push(SafAction {
                 document_index: index,
@@ -346,6 +402,7 @@ pub fn verify_snapshot(expected: &Document, current: &Document) -> Result<()> {
         || expected.size != current.size
         || expected.mtime != current.mtime
         || expected.hash != current.hash
+        || expected.empty_directory != current.empty_directory
     {
         return Err(reject("SAF document changed since the recorded snapshot"));
     }
@@ -411,6 +468,9 @@ pub fn save_plan(conn: &Connection, plan: &SafPlan) -> Result<()> {
                 }
             }
             ActionKind::Quarantine => {
+                if document.mime_type == DIRECTORY_MIME {
+                    return Err(reject("Directories cannot be duplicate candidates"));
+                }
                 if action.destination_by_type.is_some() {
                     return Err(reject("Invalid quarantine destination"));
                 }
@@ -419,6 +479,13 @@ pub fn save_plan(conn: &Connection, plan: &SafPlan) -> Result<()> {
                     .is_some();
                 if !keeper_exists {
                     return Err(Error::EmptyKeeper);
+                }
+            }
+            ActionKind::QuarantineEmptyFile | ActionKind::QuarantineEmptyDirectory => {
+                if empty_action(document)?.kind != action.kind
+                    || action.destination_by_type.is_some()
+                {
+                    return Err(reject("Empty cleanup action differs from snapshot kind"));
                 }
             }
         }
@@ -444,12 +511,15 @@ pub fn keeper_candidates(plan: &SafPlan, document_index: usize) -> impl Iterator
         .filter(move |(index, keeper)| {
             *index != document_index
                 && original.is_some_and(|document| {
-                    keeper.size == document.size && keeper.hash == document.hash
+                    document.mime_type != DIRECTORY_MIME
+                        && keeper.mime_type != DIRECTORY_MIME
+                        && keeper.size == document.size
+                        && keeper.hash == document.hash
                 })
                 && !plan.actions.iter().any(|action| {
                     action.document_index == *index
                         && action.selected
-                        && action.kind == ActionKind::Quarantine
+                        && action.kind.is_quarantine()
                 })
         })
         .map(|(_, document)| document)
@@ -564,7 +634,9 @@ pub(crate) fn validate_target(
                 return Err(reject("Organize destination differs from plan"));
             }
         }
-        ActionKind::Quarantine => {
+        ActionKind::Quarantine
+        | ActionKind::QuarantineEmptyFile
+        | ActionKind::QuarantineEmptyDirectory => {
             let quarantine = folders
                 .iter()
                 .find(|candidate| {
@@ -616,6 +688,7 @@ pub(crate) fn prepare_reviewed_move(
     }
     validate_target(conn, plan, action, target_parent)?;
     let original = plan.documents[action.document_index].clone();
+    validate_document(&original)?;
     // Prevent moving the same provider identity under a newer plan/revision while
     // any old operation remains unresolved. Restored operations are safe to scan anew.
     let mut after = 0;
@@ -796,6 +869,19 @@ pub fn mark_moving(
 
 fn verify_move_result(original: &Document, actual: &Document, parent_uri: &str) -> Result<()> {
     validate_document(actual)?;
+    if original.mime_type == DIRECTORY_MIME {
+        let (_, parent) = identity(parent_uri)?;
+        let expected_id = format!(
+            "{}/{}",
+            parent.ok_or_else(|| reject("Missing directory parent identity"))?,
+            original.display_name
+        );
+        if source_identity(&actual.source)?.1 != expected_id {
+            return Err(reject(
+                "Moved directory provider identity differs from the expected local target",
+            ));
+        }
+    }
     let (tree, _) = source_identity(&original.source)?;
     if source_identity(&actual.source)?.0 != tree
         || !same_document(&actual.parent_uri, parent_uri)?
@@ -803,6 +889,7 @@ fn verify_move_result(original: &Document, actual: &Document, parent_uri: &str) 
         || original.mime_type != actual.mime_type
         || original.size != actual.size
         || original.hash != actual.hash
+        || original.empty_directory != actual.empty_directory
     {
         return Err(reject(
             "Moved document identity, name, location or bytes failed verification",
@@ -948,7 +1035,7 @@ pub fn reconcile_operation(
             }
         }
         OperationState::PurgePending => {
-            if record.kind == ActionKind::Quarantine && record.actual_destination.is_some() {
+            if record.kind.is_quarantine() && record.actual_destination.is_some() {
                 if destination.is_none() {
                     record.state = OperationState::Purged;
                     record.purged_at = Some(now);
@@ -979,7 +1066,7 @@ pub fn purge_candidate(
 ) -> Result<MoveRecord> {
     let record = load_operation(conn, id)?;
     if minimum_retention_days < MIN_RETENTION_DAYS
-        || record.kind != ActionKind::Quarantine
+        || !record.kind.is_quarantine()
         || record.state != OperationState::Moved
         || record.actual_destination.is_none()
     {
@@ -1047,6 +1134,7 @@ mod tests {
             mtime: 100,
             flags: FLAG_SUPPORTS_MOVE,
             hash: blake3::hash(b"abc").to_hex().to_string(),
+            empty_directory: false,
         }
     }
     fn setup() -> (Connection, SafPlan, String) {

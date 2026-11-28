@@ -215,6 +215,7 @@
       case "rename":
         return `${id.plan.from} ${act.from} → ${id.plan.to} ${act.to}`;
       case "quarantine":
+      case "quarantine_empty_dir":
       case "delete_empty_dir":
         return act.path;
       case "trash_media":
@@ -332,6 +333,10 @@
         $plan.summary.bytes_reclaimable,
       )}), {$plan.summary.photos_to_move} foto dipindah, {$plan.summary
         .installers_archived} installer diarsipkan.
+      {#if ($plan.summary.empty_files ?? 0) + $plan.summary.empty_dirs > 0}
+        {$plan.summary.empty_files ?? 0} {id.plan.summaryEmptyFiles},
+        {$plan.summary.empty_dirs} {id.plan.summaryEmptyDirs}.
+      {/if}
     </p>
     <p class="muted">
       {$plan.summary.enabled_actions} / {$plan.summary.total_actions} {id.plan.activeActions}

@@ -107,21 +107,37 @@ impl PlanStore {
              CREATE TABLE IF NOT EXISTS scan_entries (
                id INTEGER PRIMARY KEY, source_key TEXT NOT NULL UNIQUE, source TEXT NOT NULL,
                path TEXT NOT NULL, file TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL,
-               alias TEXT NOT NULL, backend TEXT NOT NULL, partial TEXT, full_hash TEXT, group_id TEXT, current_path TEXT);
+               alias TEXT NOT NULL, backend TEXT NOT NULL, partial TEXT, full_hash TEXT, group_id TEXT, current_path TEXT, parent TEXT);
              CREATE INDEX IF NOT EXISTS scan_size ON scan_entries(size, id);
              CREATE INDEX IF NOT EXISTS scan_alias ON scan_entries(alias,id);
              CREATE INDEX IF NOT EXISTS scan_partial ON scan_entries(size,partial,id);
              CREATE INDEX IF NOT EXISTS scan_full ON scan_entries(size,full_hash,id);
              CREATE INDEX IF NOT EXISTS scan_group ON scan_entries(group_id,id);
              CREATE INDEX IF NOT EXISTS scan_path ON scan_entries(path);
-             CREATE TABLE IF NOT EXISTS scan_dirs (id INTEGER PRIMARY KEY, source_key TEXT UNIQUE NOT NULL, source TEXT NOT NULL, path TEXT NOT NULL, depth INTEGER NOT NULL, visited INTEGER NOT NULL DEFAULT 0, blocked INTEGER NOT NULL DEFAULT 0);
+             CREATE INDEX IF NOT EXISTS scan_entries_parent ON scan_entries(parent,id);
+             CREATE TABLE IF NOT EXISTS scan_dirs (id INTEGER PRIMARY KEY, source_key TEXT UNIQUE NOT NULL, source TEXT NOT NULL, path TEXT NOT NULL, depth INTEGER NOT NULL, visited INTEGER NOT NULL DEFAULT 0, blocked INTEGER NOT NULL DEFAULT 0, identity TEXT, parent TEXT);
              CREATE TABLE IF NOT EXISTS scan_issues (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, path TEXT NOT NULL, reason TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS scan_groups (cursor INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, hash TEXT NOT NULL, size INTEGER NOT NULL, count INTEGER NOT NULL, keeper INTEGER, reason TEXT NOT NULL DEFAULT '');
              CREATE TABLE IF NOT EXISTS scan_actions (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, action TEXT NOT NULL, enabled INTEGER NOT NULL, category TEXT NOT NULL, group_id TEXT, source_path TEXT, destination TEXT, bytes INTEGER NOT NULL);
              CREATE INDEX IF NOT EXISTS scan_action_source ON scan_actions(source_path,enabled);
              CREATE TABLE IF NOT EXISTS scan_outcomes (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, outcome TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS scan_undo_outcomes (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, outcome TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS scan_preview (id INTEGER PRIMARY KEY,path TEXT UNIQUE NOT NULL,before_count INTEGER NOT NULL DEFAULT 0,after_count INTEGER NOT NULL DEFAULT 0);",
+             CREATE TABLE IF NOT EXISTS scan_preview (id INTEGER PRIMARY KEY,path TEXT UNIQUE NOT NULL,before_count INTEGER NOT NULL DEFAULT 0,after_count INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS scan_dir_snapshots (path TEXT PRIMARY KEY, identity TEXT NOT NULL, child_count INTEGER NOT NULL);",
+         )?;
+        for (table, column) in [
+            ("scan_dirs", "identity"),
+            ("scan_entries", "parent"),
+            ("scan_dirs", "parent"),
+        ] {
+            let probe = format!("SELECT {column} FROM {table} LIMIT 0");
+            if conn.prepare(&probe).is_err() {
+                conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"), [])?;
+            }
+        }
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS scan_dirs_parent ON scan_dirs(parent,id)",
+            [],
         )?;
         Ok(Self {
             conn,
@@ -279,15 +295,21 @@ impl PlanStore {
     }
 
     fn insert_directory(&self, entry: &BackendEntry) -> Result<()> {
+        let identity = match &entry.source {
+            SourceId::Path { .. } => crate::backend::FsBackend::stable_identity(&entry.file.path)?,
+            _ => None,
+        };
         self.conn
             .prepare_cached(
-                "INSERT OR IGNORE INTO scan_dirs(source_key,source,path,depth) VALUES(?1,?2,?3,?4)",
+                "INSERT OR IGNORE INTO scan_dirs(source_key,source,path,depth,identity,parent) VALUES(?1,?2,?3,?4,?5,?6)",
             )?
             .execute(params![
                 entry.source.key(),
                 serde_json::to_string(&entry.source)?,
                 entry.file.path.to_string_lossy(),
-                entry.file.path.components().count() as i64
+                entry.file.path.components().count() as i64,
+                identity,
+                entry.file.path.parent().map(|p| p.to_string_lossy().into_owned())
             ])?;
         Ok(())
     }
@@ -360,7 +382,7 @@ impl PlanStore {
                             .unwrap_or_else(|| entry.source.key()),
                         _ => entry.source.key(),
                     };
-                    self.conn.prepare_cached("INSERT OR IGNORE INTO scan_entries(source_key,source,path,file,size,mtime,alias,backend) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")?.execute(params![entry.source.key(),serde_json::to_string(&entry.source)?,entry.file.path.to_string_lossy(),serde_json::to_string(&entry.file)?,entry.file.size as i64,entry.file.mtime,alias,serde_json::to_string(entry)?])?;
+                    self.conn.prepare_cached("INSERT OR IGNORE INTO scan_entries(source_key,source,path,file,size,mtime,alias,backend,parent) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)")?.execute(params![entry.source.key(),serde_json::to_string(&entry.source)?,entry.file.path.to_string_lossy(),serde_json::to_string(&entry.file)?,entry.file.size as i64,entry.file.mtime,alias,serde_json::to_string(entry)?,entry.file.path.parent().map(|p| p.to_string_lossy().into_owned())])?;
                     if entry.file.size > 0 {
                         progress.files_scanned.fetch_add(1, Ordering::Relaxed);
                         progress
@@ -748,10 +770,47 @@ impl PlanStore {
             }
             tx.commit()?;
         }
+        self.build_empty_files(cancel)?;
         self.build_empty_directories(root, cancel)?;
         interrupted(cancel)?;
         self.conn
             .execute("UPDATE scan_state SET phase='ready' WHERE id=1", [])?;
+        Ok(())
+    }
+
+    /// Zero-byte files are already indexed; give each one a quarantine action
+    /// and the exact BLAKE3 of empty bytes so the executor can verify it.
+    fn build_empty_files(&self, cancel: &CancelFlag) -> Result<()> {
+        let empty_hash = blake3::hash(&[]).to_hex().to_string();
+        let mut after = 0;
+        loop {
+            interrupted(cancel)?;
+            let ids: Vec<i64> = self
+                .conn
+                .prepare_cached(
+                    "SELECT id FROM scan_entries WHERE id>?1 AND size=0
+                     AND NOT EXISTS(SELECT 1 FROM scan_actions a WHERE a.source_path=scan_entries.path)
+                     ORDER BY id LIMIT 128",
+                )?
+                .query_map([after], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            if ids.is_empty() {
+                break;
+            }
+            let tx = self.conn.unchecked_transaction()?;
+            for id in ids {
+                interrupted(cancel)?;
+                after = id;
+                let member = self.member(id)?;
+                tx.prepare_cached("UPDATE scan_entries SET full_hash=?1 WHERE id=?2")?
+                    .execute(params![empty_hash, id])?;
+                self.insert_action(&crate::plan::empty_file_action(
+                    &member.file.path,
+                    id as usize,
+                ))?;
+            }
+            tx.commit()?;
+        }
         Ok(())
     }
 
@@ -800,7 +859,14 @@ impl PlanStore {
     }
 
     fn build_empty_directories(&self, root: &Path, cancel: &CancelFlag) -> Result<()> {
+        // Rebuilding must not accumulate previous snapshots/actions.
+        self.conn.execute("DELETE FROM scan_dir_snapshots", [])?;
+        self.conn.execute(
+            "DELETE FROM scan_actions WHERE json_extract(action,'$.action.kind')='quarantine_empty_dir'",
+            [],
+        )?;
         self.conn.execute("UPDATE scan_dirs SET blocked=0", [])?;
+        self.conn.execute_batch("CREATE TEMP TABLE IF NOT EXISTS accepted_dirs(path TEXT PRIMARY KEY); DELETE FROM accepted_dirs;")?;
         let mut after = 0;
         loop {
             interrupted(cancel)?;
@@ -830,21 +896,91 @@ impl PlanStore {
         let mut last = 0;
         loop {
             interrupted(cancel)?;
-            let rows:Vec<(i64,String,i64)>=self.conn.prepare_cached("SELECT id,path,depth FROM scan_dirs WHERE blocked=0 AND path<>?1 AND (depth<?2 OR (depth=?2 AND id>?3)) ORDER BY depth DESC,id LIMIT 128")?.query_map(params![root.to_string_lossy(),depth,last],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+            let rows:Vec<(i64,String,i64,String)>=self.conn.prepare_cached("SELECT id,path,depth,source FROM scan_dirs WHERE blocked=0 AND path<>?1 AND (depth<?2 OR (depth=?2 AND id>?3)) ORDER BY depth DESC,id LIMIT 128")?.query_map(params![root.to_string_lossy(),depth,last],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
             if rows.is_empty() {
                 break;
             }
             let tx = self.conn.unchecked_transaction()?;
-            for (id, path, d) in rows {
+            for (id, path, d, source) in rows {
+                interrupted(cancel)?;
                 depth = d;
                 last = id;
+                let dir = PathBuf::from(path);
+                // A directory is empty only when every direct file child has an
+                // enabled removal action and every child directory was itself
+                // accepted. Unreadable or excluded content fails closed.
+                let pending_file: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM scan_entries e WHERE e.parent=?1
+                       AND NOT EXISTS(SELECT 1 FROM scan_actions a
+                         WHERE a.source_path=e.path AND a.enabled=1))",
+                    [dir.to_string_lossy()],
+                    |r| r.get(0),
+                )?;
+                let pending_dir: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM scan_dirs d WHERE d.parent=?1
+                       AND NOT EXISTS(SELECT 1 FROM accepted_dirs a WHERE a.path=d.path))",
+                    [dir.to_string_lossy()],
+                    |r| r.get(0),
+                )?;
+                if pending_file || pending_dir {
+                    continue;
+                }
+                // The scan skips hidden entries, so counted children alone would
+                // call a folder holding `.secret` empty. List the real directory
+                // and require every entry to have an approved removal action.
+                let source: SourceId = serde_json::from_str(&source)?;
+                let SourceId::Path { .. } = &source else {
+                    continue;
+                };
+                let mut children = 0i64;
+                let mut approved = true;
+                for child in crate::backend::FsBackend::list_directory(&dir, cancel)? {
+                    let child = child?;
+                    if child.kind == EntryKind::Symlink {
+                        approved = false;
+                        break;
+                    }
+                    children += 1;
+                    let indexed: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM scan_actions a
+                           WHERE a.source_path=?1 AND a.enabled=1)",
+                        [child.file.path.to_string_lossy()],
+                        |r| r.get(0),
+                    )?;
+                    let child_dir: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM accepted_dirs a WHERE a.path=?1)",
+                        [child.file.path.to_string_lossy()],
+                        |r| r.get(0),
+                    )?;
+                    if !indexed && !child_dir {
+                        approved = false;
+                        break;
+                    }
+                }
+                if !approved {
+                    continue;
+                }
+                let identity: Option<String> =
+                    tx.query_row("SELECT identity FROM scan_dirs WHERE id=?1", [id], |r| {
+                        r.get(0)
+                    })?;
+                let Some(identity) = identity else {
+                    continue;
+                };
+                tx.prepare_cached(
+                    "INSERT OR REPLACE INTO scan_dir_snapshots(path,identity,child_count) VALUES(?1,?2,?3)",
+                )?
+                .execute(params![dir.to_string_lossy(), identity, children])?;
+                tx.prepare_cached("INSERT OR IGNORE INTO accepted_dirs(path) VALUES(?1)")?
+                    .execute([dir.to_string_lossy()])?;
                 self.insert_action(&PlanAction {
-                    id: format!("rmdir-{id}"),
-                    action: Action::DeleteEmptyDir {
-                        path: PathBuf::from(path),
+                    id: format!("qdir-{id}"),
+                    action: Action::QuarantineEmptyDir {
+                        path: dir.clone(),
+                        reason: "Folder kosong, disimpan di karantina".into(),
                     },
                     category: Category::FolderKosong,
-                    reason: "Folder kosong, dihapus agar rapi".into(),
+                    reason: "Folder kosong, disimpan di karantina".into(),
                     bytes_affected: 0,
                     enabled: true,
                     group_id: None,
@@ -886,10 +1022,22 @@ impl PlanStore {
             match serde_json::from_str::<Category>(&category)? {
                 Category::Duplikat => summary.duplicate_files = count,
                 Category::Installer => summary.installers_archived = count,
-                Category::FolderKosong => summary.empty_dirs = count,
+                Category::FolderKosong => {}
                 Category::Rapikan => {}
             }
         }
+        summary.empty_dirs = self.conn.query_row(
+            "SELECT count(*) FROM scan_actions
+             WHERE json_extract(action,'$.action.kind')='quarantine_empty_dir'",
+            [],
+            |r| r.get(0),
+        )?;
+        summary.empty_files = self.conn.query_row(
+            "SELECT count(*) FROM scan_actions
+             WHERE category=?1 AND json_extract(action,'$.action.kind')='quarantine' AND bytes=0",
+            [serde_json::to_string(&Category::FolderKosong)?],
+            |r| r.get(0),
+        )?;
         summary.photos_to_move = self.conn.query_row(
             "SELECT count(*) FROM scan_actions WHERE category=?1 AND instr(destination,'Gambar')>0",
             [serde_json::to_string(&Category::Rapikan)?],
@@ -1142,7 +1290,7 @@ impl PlanStore {
 
     pub fn needs_confirmation(&self) -> Result<bool> {
         self.require_phase("ready")?;
-        let (quarantines,bytes):(usize,u64)=self.conn.query_row("SELECT count(CASE WHEN json_extract(action,'$.action.kind')='quarantine' THEN 1 END),coalesce(sum(bytes),0) FROM scan_actions WHERE enabled=1",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        let (quarantines,bytes):(usize,u64)=self.conn.query_row("SELECT count(CASE WHEN json_extract(action,'$.action.kind') IN ('quarantine','quarantine_empty_dir') THEN 1 END),coalesce(sum(bytes),0) FROM scan_actions WHERE enabled=1",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
         Ok(plan::batch_needs_confirmation(quarantines, bytes))
     }
 
@@ -1199,7 +1347,69 @@ impl PlanStore {
                 }
             }
         }
+        if let Action::QuarantineEmptyDir { path, .. } = &action.action {
+            let (identity, child_count): (String, usize) = self.conn.query_row(
+                "SELECT identity,child_count FROM scan_dir_snapshots WHERE path=?1",
+                [path.to_string_lossy()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            plan.directory_snapshots.insert(
+                path.clone(),
+                plan::DirectorySnapshot {
+                    identity,
+                    child_count,
+                },
+            );
+        }
         Ok(plan)
+    }
+
+    /// Child-first dependency proof for one planned directory quarantine.
+    /// The reviewed snapshot stores how many direct children must have
+    /// completed; the journal is queried for exactly those rows.
+    pub(crate) fn directory_dependencies_completed(
+        &self,
+        journal: &rusqlite::Connection,
+        action: &PlanAction,
+        session: &str,
+    ) -> Result<bool> {
+        let Action::QuarantineEmptyDir { path, .. } = &action.action else {
+            return Ok(true);
+        };
+        let child_count: Option<usize> = self
+            .conn
+            .query_row(
+                "SELECT child_count FROM scan_dir_snapshots WHERE path=?1",
+                [path.to_string_lossy()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(child_count) = child_count else {
+            return Ok(false);
+        };
+        // Collect the reviewed direct children from this catalog, then count
+        // their completed journal rows (one database each, never cross-queried).
+        let mut children = Vec::new();
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT path FROM scan_entries WHERE parent=?1
+                 UNION SELECT path FROM scan_dirs WHERE parent=?1",
+            )?;
+            let rows = stmt.query_map([path.to_string_lossy()], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                children.push(row?);
+            }
+        }
+        let done: usize = journal.query_row(
+            "SELECT count(*) FROM entries
+             WHERE session_id=?1 AND done=1
+               AND coalesce(
+                     json_extract(action,'$.path'), json_extract(action,'$.from')
+                   ) IN (SELECT value FROM json_each(?2))",
+            params![session, serde_json::to_string(&children)?],
+            |r| r.get(0),
+        )?;
+        Ok(done >= child_count)
     }
 
     pub fn manifest(&self, catalog_path: &Path) -> Result<PlanManifest> {
@@ -1353,6 +1563,7 @@ impl PlanStore {
                         (Some(from), Some(to))
                     }
                     Action::Quarantine { path, .. } => (Some(path), None),
+                    Action::QuarantineEmptyDir { .. } => (None, None),
                     Action::DeleteEmptyDir { .. } | Action::TrashMedia { .. } => (None, None),
                 };
                 if let Some(parent) = source.as_deref().and_then(Path::parent) {

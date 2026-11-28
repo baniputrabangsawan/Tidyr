@@ -24,6 +24,7 @@ fn document(index: usize) -> Document {
         hash: blake3::hash(b"identical original payload")
             .to_hex()
             .to_string(),
+        empty_directory: false,
     }
 }
 

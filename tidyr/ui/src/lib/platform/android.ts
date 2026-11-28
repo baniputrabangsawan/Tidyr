@@ -84,8 +84,9 @@ export interface SafDocument {
   mtime: number;
   flags: number;
   hash: string;
+  empty_directory: boolean;
 }
-export type SafActionKind = "organize" | "quarantine";
+export type SafActionKind = "organize" | "quarantine" | "quarantine_empty_file" | "quarantine_empty_directory";
 export interface SafPlan {
   id: string;
   revision: number;
@@ -94,6 +95,8 @@ export interface SafPlan {
   selected_count: number;
   selected_bytes: number;
   quarantine_count: number;
+  empty_files: number;
+  empty_directories: number;
   next: number | null;
   documents: SafDocument[];
   actions: {

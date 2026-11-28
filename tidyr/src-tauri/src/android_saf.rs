@@ -67,8 +67,22 @@ fn document_from_entry(
     info: BackendEntry,
     cancel: &CancelFlag,
 ) -> Result<Document, String> {
-    let hash = hash_document(app, &info.source, cancel)?;
-    snapshot_from_entry(info, hash)
+    let hash = if info.kind == EntryKind::Directory {
+        let backend = SafBackend(app.clone());
+        let mut children = backend
+            .list(ListingRoot::Directory(&info.source), cancel)
+            .map_err(|e| e.to_string())?;
+        if let Some(child) = children.next() {
+            child.map_err(|e| e.to_string())?;
+            return Err("Folder tidak kosong, termasuk isi tersembunyi.".into());
+        }
+        String::new()
+    } else {
+        hash_document(app, &info.source, cancel)?
+    };
+    let mut document = snapshot_from_entry(info, hash)?;
+    document.empty_directory = document.mime_type == "vnd.android.document/directory";
+    Ok(document)
 }
 
 fn snapshot_from_entry(info: BackendEntry, hash: String) -> Result<Document, String> {
@@ -79,8 +93,8 @@ fn snapshot_from_entry(info: BackendEntry, hash: String) -> Result<Document, Str
     )?
     .to_owned();
     let display_name = entry_name(&info).map_err(|e| e.to_string())?.to_owned();
-    if info.kind != EntryKind::File {
-        return Err("Dokumen bukan berkas biasa.".into());
+    if !matches!(info.kind, EntryKind::File | EntryKind::Directory) {
+        return Err("Dokumen bukan berkas atau folder biasa.".into());
     }
     Ok(Document {
         source: info.source,
@@ -91,6 +105,7 @@ fn snapshot_from_entry(info: BackendEntry, hash: String) -> Result<Document, Str
         mtime: info.file.mtime,
         flags: info.flags,
         hash,
+        empty_directory: false,
     })
 }
 
@@ -176,7 +191,9 @@ fn action_destination(
     let root = saf::tree_root_document_uri(&row.document.source).map_err(|e| e.to_string())?;
     let tree = tree_uri_of(&row.document)?;
     match row.action.kind {
-        ActionKind::Quarantine => {
+        ActionKind::Quarantine
+        | ActionKind::QuarantineEmptyFile
+        | ActionKind::QuarantineEmptyDirectory => {
             let quarantine =
                 ensure_folder(conn, app, plan_id, &root, QUARANTINE_DIR, tree, cancel)?;
             ensure_folder(conn, app, plan_id, &quarantine, plan_id, tree, cancel)
@@ -227,9 +244,8 @@ pub async fn saf_scan(
         let counts = catalog
             .scan_roots(&backend, &sources, &progress, cancel)
             .map_err(|e| reader.error(e))?;
-        if counts.files == 0 {
-            return Err("Tidak ada berkas yang dapat diakses di folder terpilih.".into());
-        }
+        // Empty-only selected scopes are valid; directory rows come from the
+        // same shared scan catalog, not a second traversal/plan engine.
         catalog
             .dedupe(&reader, cancel, &|done, total| {
                 let _ = reader.check();
@@ -258,12 +274,10 @@ pub async fn saf_scan(
                     return Err(crate::SCAN_CANCELLED.into());
                 }
                 after = member.id;
-                if member.entry.file.size == 0 {
-                    continue;
-                }
+                let empty = member.entry.file.size == 0;
                 let hash = match member.hash {
                     Some(hash) => hash,
-                    None if organize => {
+                    None if organize || empty => {
                         dedupe::full_hash_with_cancellable(&reader, &member.entry.source, cancel)
                             .map_err(|e| reader.error(e))?
                     }
@@ -275,6 +289,50 @@ pub async fn saf_scan(
                 emit_progress(app, &tick, "menyiapkan-rencana", after as u64, counts.files);
             }
             tx.commit().map_err(|e| e.to_string())?;
+        }
+        let file_max: i64 = catalog.connection().query_row(
+            "SELECT coalesce(max(id),0) FROM scan_entries", [], |r| r.get(0)
+        ).map_err(|e| e.to_string())?;
+        let mut directory_after = 0;
+        loop {
+            let rows: Vec<(i64,String)> = catalog.connection().prepare_cached(
+                "SELECT id,source FROM scan_dirs WHERE id>?1 ORDER BY id LIMIT 128"
+            ).map_err(|e|e.to_string())?.query_map([directory_after],|r|Ok((r.get(0)?,r.get(1)?)))
+                .map_err(|e|e.to_string())?.collect::<rusqlite::Result<_>>().map_err(|e|e.to_string())?;
+            if rows.is_empty() { break; }
+            for (directory_id,source) in rows {
+                directory_after = directory_id;
+                if cancel.is_cancelled() { return Err(crate::SCAN_CANCELLED.into()); }
+                let source: SourceId = serde_json::from_str(&source).map_err(|e|e.to_string())?;
+                let index = file_max.checked_add(directory_id).ok_or("Terlalu banyak dokumen.")?;
+                let info = backend.metadata(&source).map_err(|e|e.to_string())?;
+                let mut document = snapshot_from_entry(info, String::new())?;
+                // Never target the granted root, even if it was selected as a
+                // child scope. Unsupported directories stay outside the plan.
+                if saf::tree_root_document_uri(&source).map_err(|e|e.to_string())? == source_uri(&source)? {
+                    continue;
+                }
+                let result = (|| {
+                    saf_catalog::directory_candidate(&conn,&plan_id,index,&document).map_err(|e|e.to_string())?;
+                    let mut has_children = false;
+                    for child in backend.list(ListingRoot::Directory(&source),cancel).map_err(|e|e.to_string())? {
+                        let child = child.map_err(|e|e.to_string())?;
+                        has_children = true;
+                        // Listing is unfiltered. Hidden or unselected children
+                        // have no selected indexed row and block the folder.
+                        saf_catalog::directory_child(&conn,&plan_id,index,&child.source).map_err(|e|e.to_string())?;
+                    }
+                    document.empty_directory = !has_children;
+                    // Persist the true scan-time proof (false for cascades).
+                    conn.execute("UPDATE saf_directory_candidates SET document=?1 WHERE plan_id=?2 AND idx=?3",
+                        rusqlite::params![serde_json::to_string(&document).map_err(|e|e.to_string())?,plan_id,index]).map_err(|e|e.to_string())?;
+                    Ok::<_,String>(())
+                })();
+                if result.is_err() {
+                    saf_catalog::discard_directory(&conn,&plan_id,index).map_err(|e|e.to_string())?;
+                    if cancel.is_cancelled() { return Err(crate::SCAN_CANCELLED.into()); }
+                }
+            }
         }
         saf_catalog::finish(&conn, &plan_id).map_err(|e| e.to_string())?;
         saf_catalog::page(&conn, &plan_id, 1, 0).map_err(|e| e.to_string())
@@ -311,7 +369,10 @@ pub async fn saf_set_selection(
         saf_catalog::initialize(&conn).map_err(|e| e.to_string())?;
         let original = saf_catalog::document(&conn, &plan_id, revision, action_index)
             .map_err(|e| e.to_string())?;
-        let snapshot = if selected && original.hash.is_empty() {
+        let snapshot = if selected
+            && original.hash.is_empty()
+            && original.mime_type != "vnd.android.document/directory"
+        {
             Some(inspect_document(
                 app,
                 tree_uri_of(&original)?,
@@ -385,10 +446,10 @@ pub async fn saf_apply(
         saf_catalog::freeze(&conn,&plan_id,revision).map_err(|e|e.to_string())?;
         // Keep reviewed originals at their scanned identities until every
         // quarantine has a freshly verified retained copy.
-        for kind in [ActionKind::Quarantine,ActionKind::Organize] {
+        for kind in [ActionKind::Quarantine,ActionKind::QuarantineEmptyFile,ActionKind::Organize,ActionKind::QuarantineEmptyDirectory] {
             let mut after=0;
             loop {
-                let page=saf_catalog::selected_page(&conn,&plan_id,revision,after,kind).map_err(|e|e.to_string())?;
+                let page=saf_catalog::selected_page(&conn,&plan_id,revision,if kind==ActionKind::QuarantineEmptyDirectory {0} else {after},kind).map_err(|e|e.to_string())?;
                 if page.items.is_empty() { break; }
                 for row in page.items {
                     if cancel.is_cancelled() { return Err(crate::SCAN_CANCELLED.into()); }
@@ -396,7 +457,12 @@ pub async fn saf_apply(
                     let target=action_destination(&conn,app,&plan_id,&row,cancel)?;
                     let planned=&row.document;
                     let current=inspect_document(app,tree_uri_of(planned)?,uri_of(planned)?,cancel)?;
-                    let record=saf_catalog::prepare_move(&conn,&plan_id,revision,row.index,&target,tidyr_core::quarantine::now_secs()).map_err(|e|e.to_string())?;
+                    let now=tidyr_core::quarantine::now_secs();
+                    let record=if kind==ActionKind::QuarantineEmptyDirectory {
+                        saf_catalog::prepare_directory_move(&conn,&plan_id,revision,row.index,&target,&current,now)
+                    } else {
+                        saf_catalog::prepare_move(&conn,&plan_id,revision,row.index,&target,now)
+                    }.map_err(|e|e.to_string())?;
                     let vacant=child_named(app,tree_uri_of(planned)?,&target,&current.display_name,cancel)?.is_none();
                     if !vacant {
                         saf::mark_unknown(&conn,record.id).map_err(|e|e.to_string())?;
@@ -409,7 +475,7 @@ pub async fn saf_apply(
                     let source_parent=saf_source(tree_uri_of(planned)?,&current.parent_uri);
                     let destination=BackendDestination {parent:saf_source(tree_uri_of(planned)?,&target),name:current.display_name.clone()};
                     let source=MutationSource {id:&current.source,parent:Some(&source_parent)};
-                    let moved=if kind==ActionKind::Quarantine {
+                    let moved=if kind.is_quarantine() {
                         backend.quarantine(&[source],QuarantineTarget::Managed(&destination),cancel).and_then(|receipt|match receipt {
                             QuarantineReceipt::Moved(source)=>Ok(source),
                             QuarantineReceipt::Consent{..}=>Err(std::io::Error::other("unexpected system consent receipt")),
