@@ -716,6 +716,147 @@ pub fn render_rename_template(template: &str, entry: &FileEntry) -> Option<Strin
         Some(rendered.to_string())
     }
 }
+// ---------------------------------------------------------------------------
+// Bulk rename (F10)
+//
+// A preview is computed first and shown to the user; only an accepted preview
+// becomes Rename actions, and those ride the existing journal/undo path. No new
+// rename executor exists.
+// ---------------------------------------------------------------------------
+
+/// One row of a bulk-rename preview.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenamePreviewRow {
+    pub entry: FileEntry,
+    pub new_name: String,
+    /// Destination that will actually be used (suffixed on collision).
+    pub new_path: PathBuf,
+    /// True when the plain name collided and a suffix was chosen.
+    pub suffixed: bool,
+    /// True when the rendered name equals the current name (nothing to do).
+    pub unchanged: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenamePreview {
+    pub rows: Vec<RenamePreviewRow>,
+    /// Files the template could not name (e.g. no stem); reported, not dropped.
+    pub skipped: Vec<PathBuf>,
+}
+
+impl RenamePreview {
+    pub fn renamable(&self) -> usize {
+        self.rows.iter().filter(|row| !row.unchanged).count()
+    }
+}
+
+/// Validate a bulk-rename template before previewing anything.
+pub fn validate_rename_template(template: &str) -> crate::Result<()> {
+    let trimmed = template.trim();
+    if trimmed.is_empty() {
+        return Err(crate::Error::ActionFailed(
+            "rename-template-must-not-be-empty".to_string(),
+        ));
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
+        return Err(crate::Error::ActionFailed(
+            "rename-template-must-be-a-file-name".to_string(),
+        ));
+    }
+    if !trimmed.contains("{name}") {
+        return Err(crate::Error::ActionFailed(
+            "rename-template-must-keep-the-original-name".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Build a dry-run preview. `entries` must come from the reviewed scan; nothing
+/// is touched on disk. Collisions are resolved with the shared suffix helper so
+/// a batch can never overwrite, and names are checked against the sibling set
+/// already chosen in this same batch.
+pub fn preview_bulk_rename(
+    entries: &[FileEntry],
+    template: &str,
+    cancel: &crate::scan::CancelFlag,
+) -> crate::Result<RenamePreview> {
+    validate_rename_template(template)?;
+    let mut preview = RenamePreview::default();
+    let mut taken: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    for entry in entries {
+        if cancel.is_cancelled() {
+            return Err(crate::Error::ActionFailed("rename-cancelled".to_string()));
+        }
+        let Some(parent) = entry.path.parent() else {
+            preview.skipped.push(entry.path.clone());
+            continue;
+        };
+        let Some(rendered) = render_rename_template(template, entry) else {
+            preview.skipped.push(entry.path.clone());
+            continue;
+        };
+        // Keep the extension when the template did not place it.
+        let mut candidate = rendered.clone();
+        if let Some(ext) = entry.path.extension().and_then(|e| e.to_str()) {
+            if !rendered
+                .to_lowercase()
+                .ends_with(&format!(".{}", ext.to_lowercase()))
+            {
+                candidate.push('.');
+                candidate.push_str(ext);
+            }
+        }
+        let mut new_path = parent.join(&candidate);
+        let mut suffixed = false;
+        // A name already in use on disk, or already claimed by an earlier row of
+        // this same batch, is suffixed rather than overwritten. The batch claim
+        // is checked for every row, including one whose name equals its own
+        // path, so two files can never be given the same output name.
+        if new_path != entry.path
+            && (crate::backend::FsBackend::try_exists(&new_path).unwrap_or(true)
+                || taken.contains(&new_path))
+        {
+            new_path = suffixed_destination(parent, &candidate);
+            suffixed = true;
+        }
+        taken.insert(new_path.clone());
+        let unchanged = new_path == entry.path;
+        preview.rows.push(RenamePreviewRow {
+            entry: entry.clone(),
+            new_name: new_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_string(),
+            new_path,
+            suffixed,
+            unchanged,
+        });
+    }
+    Ok(preview)
+}
+
+/// Turn an accepted preview into plan actions, in the same order the user saw.
+pub fn rename_actions(preview: &RenamePreview) -> Vec<crate::plan::PlanAction> {
+    preview
+        .rows
+        .iter()
+        .filter(|row| !row.unchanged)
+        .enumerate()
+        .map(|(index, row)| crate::plan::PlanAction {
+            id: format!("rename-{}", index + 1),
+            action: crate::plan::Action::Rename {
+                from: row.entry.path.clone(),
+                to: row.new_path.clone(),
+            },
+            category: crate::plan::Category::Rename,
+            reason: format!("Ganti nama menjadi {}", row.new_name),
+            bytes_affected: row.entry.size,
+            enabled: true,
+            group_id: None,
+        })
+        .collect()
+}
 /// Compiled exclusion set shared by the scanner and its tests.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]

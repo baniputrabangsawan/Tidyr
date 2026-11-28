@@ -177,6 +177,25 @@ Tauri shell and the CLI inherit them automatically.
   cancellation without creating an output, symlink identity, URI rejection,
   quarantine-root purge containment, and streaming short reads/writes.
 
+## Bulk rename
+
+- A preview is computed before anything is planned, and the applied batch is
+  recomputed from the same candidate set, so what runs is what was reviewed.
+- A template must keep `{name}`: a batch may not erase which file is which.
+- Collisions are suffixed, never overwritten, and the batch tracks names it has
+  already claimed so two rows cannot receive one destination.
+- Renames use the existing journaled `Rename` action; undo restores exact paths
+  and content.
+- Enforced by `tests/bulk_rename.rs`: `an_invalid_template_is_refused_before_any_preview`,
+  `the_preview_shows_the_new_names_and_touches_nothing`,
+  `a_name_already_on_disk_is_suffixed_not_overwritten`,
+  `identical_rendered_names_within_one_batch_are_suffixed`,
+  `accepting_a_preview_produces_rename_actions_that_undo_exactly`,
+  `an_unchanged_name_is_not_offered_as_an_action`,
+  `cancellation_stops_the_preview`,
+  `a_file_without_a_stem_is_reported_rather_than_dropped`,
+  `the_action_category_is_distinct_from_rules_and_organization`.
+
 ## Rule presets
 
 - A preset is a named bundle of the same rules; activating one installs those

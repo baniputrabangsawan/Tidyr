@@ -416,6 +416,58 @@ async fn activate_preset(app: AppHandle, preset_id: String) -> Result<rules::Rul
     Ok(settings.rules)
 }
 
+/// Dry-run bulk rename over the reviewed scan (F10). Touches nothing.
+#[tauri::command]
+async fn preview_bulk_rename_cmd(
+    app: AppHandle,
+    template: String,
+) -> Result<rules::RenamePreview, String> {
+    rules::validate_rename_template(&template).map_err(|e| e.to_string())?;
+    let store = read_store(&app_data_dir(&app)?)?;
+    // Only files the plan does not already remove are rename candidates.
+    let mut entries = Vec::new();
+    let mut after = 0;
+    loop {
+        let page = store
+            .entries_page(after, catalog::PAGE_SIZE)
+            .map_err(|e| e.to_string())?;
+        if page.items.is_empty() {
+            break;
+        }
+        for member in page.items {
+            after = member.id;
+            if member.file.size == 0 {
+                continue;
+            }
+            entries.push(member.file);
+        }
+    }
+    rules::preview_bulk_rename(&entries, &template, &CancelFlag::new()).map_err(|e| e.to_string())
+}
+
+/// Turn an accepted preview into planned rename actions in the reviewed catalog.
+#[tauri::command]
+async fn apply_bulk_rename(
+    app: AppHandle,
+    state: State<'_, TaskState>,
+    template: String,
+) -> Result<usize, String> {
+    let _lease = TaskLease::acquire(&state)?;
+    let store = read_store(&app_data_dir(&app)?)?;
+    // Recompute from the same candidates the preview showed, so the applied set
+    // cannot drift from what the user reviewed.
+    let entries = rename_candidates(&store)?;
+    let preview = rules::preview_bulk_rename(&entries, &template, &CancelFlag::new())
+        .map_err(|e| e.to_string())?;
+    let actions = rules::rename_actions(&preview);
+    for action in &actions {
+        store
+            .insert_action_public(action)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(actions.len())
+}
+
 #[tauri::command]
 async fn category_usage(app: AppHandle) -> Result<Vec<catalog::CategoryUsage>, String> {
     read_store(&app_data_dir(&app)?)?
@@ -854,6 +906,8 @@ pub fn run() {
             set_group_enabled,
             apply_outcomes_page,
             undo_outcomes_page,
+            preview_bulk_rename_cmd,
+            apply_bulk_rename,
             list_presets,
             save_preset,
             activate_preset,

@@ -1239,6 +1239,13 @@ impl PlanStore {
         Ok(())
     }
 
+    /// Public insertion for shell-driven, already-validated actions (F10).
+    /// Still refuses anything that is not a reviewed plan action.
+    pub fn insert_action_public(&self, action: &PlanAction) -> Result<()> {
+        self.require_phase("ready")?;
+        self.insert_action(action)
+    }
+
     fn insert_action(&self, action: &PlanAction) -> Result<()> {
         let destination = match &action.action {
             Action::Move { to, .. } | Action::Rename { to, .. } => {
@@ -1452,6 +1459,7 @@ impl PlanStore {
                 Category::FolderKosong => {}
                 Category::Rapikan => {}
                 Category::Rules => summary.rule_actions = count,
+                Category::Rename => summary.renamed = count,
                 Category::Tinjauan => summary.suggestions = count,
             }
         }
