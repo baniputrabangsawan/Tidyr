@@ -651,3 +651,100 @@ fn a_real_event_lands_a_proposal_in_the_inbox() {
         .iter()
         .all(|action| matches!(action.action, Action::Move { .. })));
 }
+
+/// A deadline re-check must make progress. Using `observe` again would restart
+/// the window on every re-check and the file would never settle; `advance` keeps
+/// the original start.
+#[test]
+fn a_deadline_recheck_keeps_the_settle_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("files");
+    std::fs::create_dir_all(&root).unwrap();
+    let own = OwnDirs::new(&dir.path().join("app"));
+    let config = active_config(&root);
+    let path = root.join("slow.pdf");
+    std::fs::write(&path, b"bytes").unwrap();
+    let mut tracker = SettleTracker::default();
+    let start = Instant::now();
+
+    // First sighting.
+    tracker.observe(&path, 5, start);
+    // Deadline re-checks inside the 5-second window keep restarting nothing.
+    for seconds in [1u64, 2, 4] {
+        let observation = tracker.advance(&path, 5, start + Duration::from_secs(seconds));
+        assert_eq!(
+            watch::classify(&observation, &config, &own),
+            Some(IgnoreReason::StillChanging),
+            "still inside the {}-second window",
+            config.settle_secs
+        );
+    }
+    // Past the window: settled, with the original start preserved. This is the
+    // regression: with `observe` instead of `advance` the start would have been
+    // the last re-check, and this would still read StillChanging.
+    let settled = tracker.advance(&path, 5, start + Duration::from_secs(6));
+    assert_eq!(watch::classify(&settled, &config, &own), None);
+}
+
+/// Own paths and directories are dropped while the batch is buffered, not after,
+/// and the buffer is bounded. A recursive watch emits directory and attribute
+/// events too; letting them fill the buffer would starve the real files.
+#[test]
+fn a_burst_is_filtered_and_bounded_while_buffering() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("app");
+    let own = OwnDirs::new(&app);
+    std::fs::create_dir_all(app.join("quarantine/2024")).unwrap();
+    std::fs::write(app.join("inbox.db"), b"x").unwrap();
+    std::fs::write(app.join("quarantine/2024/a.pdf"), b"x").unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel::<notify::Event>();
+
+    // A burst of directories and own paths first: none may consume the budget.
+    let noise = notify::Event {
+        paths: vec![
+            dir.path().to_path_buf(),
+            app.clone(),
+            app.join("quarantine"),
+            app.join("inbox.db"),
+            app.join("quarantine/2024/a.pdf"),
+        ],
+        ..Default::default()
+    };
+    sender.send(noise).unwrap();
+
+    // Then real files, more than the limit.
+    let mut written = Vec::new();
+    for index in 0..150 {
+        let path = dir.path().join(format!("f{index}.pdf"));
+        std::fs::write(&path, b"x").unwrap();
+        written.push(path.clone());
+        let event = notify::Event {
+            paths: vec![path],
+            ..Default::default()
+        };
+        sender.send(event).unwrap();
+    }
+
+    let batch = tidyr_core::watch_source::next_batch_until(
+        &receiver,
+        Duration::from_millis(60),
+        None,
+        &own,
+        100,
+    )
+    .unwrap()
+    .expect("a batch is produced");
+    assert_eq!(batch.paths.len(), 100, "the buffer is bounded");
+    assert!(
+        batch.paths.iter().all(|path| !own.contains(path)),
+        "own paths never enter the buffer"
+    );
+    assert!(
+        batch.paths.iter().all(|path| path.is_file()),
+        "only regular files enter the buffer"
+    );
+    assert!(
+        batch.paths.iter().any(|path| written.contains(path)),
+        "real files survive the noise"
+    );
+}

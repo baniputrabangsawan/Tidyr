@@ -312,6 +312,26 @@ impl SettleTracker {
         }
     }
 
+    /// Re-observe a known path *without* restarting its settle window.
+    ///
+    /// This is what a deadline re-check must use. Calling `observe` again would
+    /// treat the re-check itself as a new sighting, reset the window, and the
+    /// file would never settle.
+    pub fn advance(&mut self, path: &Path, size: u64, now: std::time::Instant) -> Observed {
+        match self.seen.get(path).copied() {
+            // Same size: keep the original start, so `stable_for` keeps growing.
+            Some((seen_size, first_at)) if seen_size == size => Observed {
+                path: path.to_path_buf(),
+                size,
+                is_file: true,
+                stable_for: now.duration_since(first_at),
+                previous_size: Some(size),
+            },
+            // Size changed or unseen: this is a genuine new sighting.
+            _ => self.observe(path, size, now),
+        }
+    }
+
     /// Forget a path, so a re-created file starts its settle window over.
     pub fn forget(&mut self, path: &Path) {
         self.seen.remove(path);

@@ -13,7 +13,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tidyr_core::backend::FsBackend;
 use tidyr_core::scan::{CancelFlag, ScanProgress};
-use tidyr_core::{apply, catalog, detect, journal, keeper, plan, quarantine, rules, safety};
+use tidyr_core::{apply, catalog, detect, journal, plan, quarantine, rules, safety};
 
 /// Shared handles for cooperative cancellation of background tasks.
 #[derive(Default)]
@@ -418,15 +418,13 @@ async fn activate_preset(app: AppHandle, preset_id: String) -> Result<rules::Rul
     Ok(settings.rules)
 }
 
-/// Dry-run bulk rename over the reviewed scan (F10). Touches nothing.
-#[tauri::command]
-async fn preview_bulk_rename_cmd(
-    app: AppHandle,
-    template: String,
-) -> Result<rules::RenamePreview, String> {
-    rules::validate_rename_template(&template).map_err(|e| e.to_string())?;
-    let store = read_store(&app_data_dir(&app)?)?;
-    // Only files the plan does not already remove are rename candidates.
+/// Rename candidates from the reviewed catalog: every non-empty file.
+///
+/// One definition so the preview and the applied set cannot drift; the applied
+/// command recomputes from exactly this list.
+fn rename_candidates(
+    store: &catalog::PlanStore,
+) -> Result<Vec<tidyr_core::scan::FileEntry>, String> {
     let mut entries = Vec::new();
     let mut after = 0;
     loop {
@@ -444,6 +442,18 @@ async fn preview_bulk_rename_cmd(
             entries.push(member.file);
         }
     }
+    Ok(entries)
+}
+
+/// Dry-run bulk rename over the reviewed scan (F10). Touches nothing.
+#[tauri::command]
+async fn preview_bulk_rename_cmd(
+    app: AppHandle,
+    template: String,
+) -> Result<rules::RenamePreview, String> {
+    rules::validate_rename_template(&template).map_err(|e| e.to_string())?;
+    let store = read_store(&app_data_dir(&app)?)?;
+    let entries = rename_candidates(&store)?;
     rules::preview_bulk_rename(&entries, &template, &CancelFlag::new()).map_err(|e| e.to_string())
 }
 
@@ -1039,7 +1049,7 @@ async fn schedule_run_if_due(
 
     let _lease = TaskLease::acquire(&state)?;
     let keeper = settings.keeper.clone();
-    let review = settings.review;
+    let review = settings.review.clone();
     let rule_set = settings.rules.clone();
     let junk = settings.junk.clone();
     let store_dir = dir.clone();
@@ -1120,7 +1130,8 @@ async fn schedule_run_if_due(
         FsBackend::write(
             settings_path,
             serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?,
-        )?;
+        )
+        .map_err(|e| e.to_string())?;
         return Ok(None);
     }
     let proposal = tidyr_core::watch::InboxPlan {
@@ -1143,7 +1154,8 @@ async fn schedule_run_if_due(
     FsBackend::write(
         settings_path,
         serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?,
-    )?;
+    )
+    .map_err(|e| e.to_string())?;
     Ok(Some(proposal.id))
 }
 

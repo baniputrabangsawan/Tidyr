@@ -90,6 +90,8 @@ pub fn next_batch_until(
     receiver: &Receiver<notify::Event>,
     debounce: Duration,
     deadline: Option<Instant>,
+    own: &OwnDirs,
+    limit: usize,
 ) -> Result<Option<Batch>> {
     let wait = match deadline {
         Some(at) => at.saturating_duration_since(Instant::now()),
@@ -102,8 +104,32 @@ pub fn next_batch_until(
     };
     let deadline_at = Instant::now() + debounce;
     let mut paths: BTreeMap<PathBuf, ()> = BTreeMap::new();
-    for path in first.paths {
+    // A recursive watch emits directory events, attribute changes and paths
+    // under Beres's own stores. Only regular files matter here: keeping a
+    // directory would spend the whole per-pass budget on something the decision
+    // engine can never propose, and the real file would be dropped from the
+    // burst. Bound both the work (paths examined) and the result (paths kept).
+    let mut examined = 0usize;
+    // A `stat` costs about a microsecond, so this bounds one debounce window at
+    // a few milliseconds while leaving room for a real file behind a burst of
+    // cache churn. The result cap (`limit`) is what keeps a pass small.
+    let examine_budget = 20_000usize;
+    let mut push = |path: PathBuf, paths: &mut BTreeMap<PathBuf, ()>| {
+        if paths.len() >= limit || examined >= examine_budget {
+            return;
+        }
+        examined += 1;
+        if own.contains(&path) {
+            return;
+        }
+        // A directory, a vanished path or a special file is not a candidate.
+        if !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+            return;
+        }
         paths.insert(path, ());
+    };
+    for path in first.paths {
+        push(path, &mut paths);
     }
     loop {
         let remaining = deadline_at.saturating_duration_since(Instant::now());
@@ -113,7 +139,7 @@ pub fn next_batch_until(
         match receiver.recv_timeout(remaining) {
             Ok(event) => {
                 for path in event.paths {
-                    paths.insert(path, ());
+                    push(path, &mut paths);
                 }
             }
             Err(RecvTimeoutError::Timeout) => break,
@@ -158,6 +184,10 @@ pub fn next_batch(receiver: &Receiver<notify::Event>, debounce: Duration) -> Res
     Ok(Some(Batch {
         paths: paths.into_keys().collect(),
     }))
+}
+
+fn now_instant() -> Instant {
+    Instant::now()
 }
 
 fn now_secs() -> i64 {
@@ -261,15 +291,34 @@ impl Worker {
                 // Wake on an event, or once at the earliest settle deadline.
                 // With nothing pending this blocks indefinitely: no polling.
                 let deadline = tracker.earliest_settle(config.settle());
-                let batch = match next_batch_until(&receiver, DEFAULT_DEBOUNCE, deadline) {
-                    Ok(Some(batch)) => batch,
-                    // No event before the deadline: re-examine what is pending
-                    // so a file that stopped changing can finally settle.
-                    Ok(None) => Batch {
-                        paths: tracker.paths(),
-                    },
-                    Err(_) => continue,
-                };
+                // Bound the buffer to what one pass may propose, so a burst of
+                // thousands of events cannot grow memory or starve the pass.
+                let limit = config.max_files_per_pass.saturating_mul(8).max(64);
+                let batch =
+                    match next_batch_until(&receiver, DEFAULT_DEBOUNCE, deadline, &own, limit) {
+                        Ok(Some(batch)) => batch,
+                        // No event before the deadline: re-examine what is pending
+                        // so a file that stopped changing can finally settle.
+                        // `advance` keeps the settle window moving; a plain
+                        // `observe` would treat every re-check as a new sighting
+                        // and the file would never settle.
+                        Ok(None) => {
+                            let mut batch_paths = Vec::new();
+                            for path in tracker.paths() {
+                                let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                                    tracker.forget(&path);
+                                    continue;
+                                };
+                                if !metadata.is_file() {
+                                    continue;
+                                }
+                                tracker.advance(&path, metadata.len(), now_instant());
+                                batch_paths.push(path);
+                            }
+                            Batch { paths: batch_paths }
+                        }
+                        Err(_) => continue,
+                    };
                 if batch.paths.is_empty() {
                     continue;
                 }
@@ -281,7 +330,14 @@ impl Worker {
                 };
                 // Back-pressure, not an error: a refused push drops the
                 // proposal, which the next event can recreate.
-                if inbox.push(&plan, config.max_pending_plans).unwrap_or(false) {
+                // A proposed file is done: keeping it would leave a deadline in
+                // the past, so the loop would re-examine it immediately and
+                // propose it again every wake-up.
+                for entry in &plan.entries {
+                    tracker.forget(&entry.from);
+                }
+                let pushed = inbox.push(&plan, config.max_pending_plans);
+                if pushed.unwrap_or(false) {
                     on_proposal(&plan);
                 }
             }
