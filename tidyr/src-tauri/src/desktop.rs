@@ -369,6 +369,53 @@ async fn set_keeper(
 /// Read one page of large/old review suggestions. Sorting and keyset paging
 /// are executed by SQLite in the catalog; this command only forwards them.
 /// Per-category storage totals derived from the scan rows (F6).
+/// Every selectable preset: shipped built-ins first, then the user's copies.
+#[tauri::command]
+async fn list_presets(app: AppHandle) -> Result<Vec<rules::RulePreset>, String> {
+    let settings = read_settings(&app_data_dir(&app)?.join("settings.json")).unwrap_or_default();
+    settings.presets.validate().map_err(|e| e.to_string())?;
+    Ok(settings.presets.all())
+}
+
+/// Save one user preset (built-in ids and flags are refused in core).
+#[tauri::command]
+async fn save_preset(
+    app: AppHandle,
+    preset: rules::RulePreset,
+) -> Result<Vec<rules::RulePreset>, String> {
+    let path = app_data_dir(&app)?.join("settings.json");
+    let mut settings = read_settings(&path)?;
+    settings.presets.save(preset).map_err(|e| e.to_string())?;
+    std::fs::write(
+        &path,
+        serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(settings.presets.all())
+}
+
+/// Activate a preset: its rules become the active rule set, so a preset is
+/// simply a named bundle the existing engine already understands.
+#[tauri::command]
+async fn activate_preset(app: AppHandle, preset_id: String) -> Result<rules::RuleSet, String> {
+    let path = app_data_dir(&app)?.join("settings.json");
+    let mut settings = read_settings(&path)?;
+    let preset = settings
+        .presets
+        .all()
+        .into_iter()
+        .find(|p| p.id == preset_id)
+        .ok_or_else(|| "preset-not-found".to_string())?;
+    settings.rules = preset.rule_set();
+    settings.active_preset = Some(preset.id);
+    std::fs::write(
+        &path,
+        serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(settings.rules)
+}
+
 #[tauri::command]
 async fn category_usage(app: AppHandle) -> Result<Vec<catalog::CategoryUsage>, String> {
     read_store(&app_data_dir(&app)?)?
@@ -737,6 +784,12 @@ pub struct Settings {
     /// Declarative user rules (F8), evaluated first-match-wins.
     #[serde(default)]
     pub rules: tidyr_core::rules::RuleSet,
+    /// Editable preset library (F9). Built-ins are never stored here.
+    #[serde(default)]
+    pub presets: tidyr_core::rules::PresetLibrary,
+    /// Preset currently active; its rules are what `rules` was derived from.
+    #[serde(default)]
+    pub active_preset: Option<String>,
 }
 
 impl Default for Settings {
@@ -754,6 +807,8 @@ impl Default for Settings {
             last_folder: None,
             review: tidyr_core::rules::LargeOldReviewConfig::default(),
             rules: tidyr_core::rules::RuleSet::default(),
+            presets: tidyr_core::rules::PresetLibrary::default(),
+            active_preset: None,
         }
     }
 }
@@ -799,6 +854,9 @@ pub fn run() {
             set_group_enabled,
             apply_outcomes_page,
             undo_outcomes_page,
+            list_presets,
+            save_preset,
+            activate_preset,
             category_usage,
             review_suggestions_page,
             plan_needs_confirmation,

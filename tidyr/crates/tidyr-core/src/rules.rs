@@ -126,6 +126,225 @@ impl LargeOldReviewConfig {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Editable presets built on the shared rule set (F9)
+//
+// A preset owns a name and an ordered rule list; it is data, not a second
+// engine. Built-ins are returned as values that the caller copies before
+// editing, so a shipped default can never be mutated by a user.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RulePreset {
+    /// Stable id; used for selection and for duplicating.
+    pub id: String,
+    /// Display name chosen by the user (Indonesian default for built-ins).
+    pub name: String,
+    /// Built-in presets are recreated on demand and never overwritten.
+    #[serde(default)]
+    pub built_in: bool,
+    pub rules: Vec<UserRule>,
+}
+
+impl RulePreset {
+    pub fn validate(&self) -> crate::Result<()> {
+        if self.id.trim().is_empty() {
+            return Err(crate::Error::ActionFailed(
+                "preset-id-must-not-be-empty".to_string(),
+            ));
+        }
+        if self.name.trim().is_empty() {
+            return Err(crate::Error::ActionFailed(
+                "preset-name-must-not-be-empty".to_string(),
+            ));
+        }
+        RuleSet {
+            rules: self.rules.clone(),
+        }
+        .validate()
+    }
+
+    /// A copy with a new id and name, ready to edit. Rule ids are prefixed with
+    /// the new preset id so two presets can never share a rule id.
+    pub fn duplicate(&self, new_id: &str, new_name: &str) -> crate::Result<Self> {
+        if new_id.trim().is_empty() || new_name.trim().is_empty() {
+            return Err(crate::Error::ActionFailed(
+                "preset-copy-needs-an-id-and-name".to_string(),
+            ));
+        }
+        let rules = self
+            .rules
+            .iter()
+            .map(|rule| {
+                let mut copy = rule.clone();
+                copy.id = format!("{new_id}-{}", rule.id);
+                copy
+            })
+            .collect();
+        let preset = Self {
+            id: new_id.to_string(),
+            name: new_name.to_string(),
+            built_in: false,
+            rules,
+        };
+        preset.validate()?;
+        Ok(preset)
+    }
+
+    pub fn rule_set(&self) -> RuleSet {
+        RuleSet {
+            rules: self.rules.clone(),
+        }
+    }
+}
+
+/// The shipped presets. Values are constructed fresh on each call so a caller
+/// that edits one cannot affect the next.
+pub fn builtin_presets() -> Vec<RulePreset> {
+    vec![
+        RulePreset {
+            id: "unduhan".to_string(),
+            name: "Unduhan".to_string(),
+            built_in: true,
+            rules: vec![
+                UserRule {
+                    id: "unduhan-installer".to_string(),
+                    condition: RuleCondition {
+                        extension: Some("exe".to_string()),
+                        ..Default::default()
+                    },
+                    action: RuleAction::Move {
+                        dest: "Installer lama".to_string(),
+                    },
+                    enabled: true,
+                },
+                UserRule {
+                    id: "unduhan-arsip".to_string(),
+                    condition: RuleCondition {
+                        category: Some(crate::classify::FileCategory::Arsip),
+                        ..Default::default()
+                    },
+                    action: RuleAction::Move {
+                        dest: "Arsip".to_string(),
+                    },
+                    enabled: true,
+                },
+            ],
+        },
+        RulePreset {
+            id: "foto".to_string(),
+            name: "Foto".to_string(),
+            built_in: true,
+            rules: vec![UserRule {
+                id: "foto-tanggal".to_string(),
+                condition: RuleCondition {
+                    category: Some(crate::classify::FileCategory::Gambar),
+                    ..Default::default()
+                },
+                action: RuleAction::Rename {
+                    template: "{date}-{name}.{ext}".to_string(),
+                },
+                enabled: true,
+            }],
+        },
+        RulePreset {
+            id: "kuliah".to_string(),
+            name: "Kuliah".to_string(),
+            built_in: true,
+            rules: vec![UserRule {
+                id: "kuliah-dokumen".to_string(),
+                condition: RuleCondition {
+                    category: Some(crate::classify::FileCategory::Dokumen),
+                    name_contains: Some("tugas".to_string()),
+                    ..Default::default()
+                },
+                action: RuleAction::Move {
+                    dest: "Kuliah/Tugas".to_string(),
+                },
+                enabled: true,
+            }],
+        },
+        RulePreset {
+            id: "kerja".to_string(),
+            name: "Kerja".to_string(),
+            built_in: true,
+            rules: vec![UserRule {
+                id: "kerja-laporan".to_string(),
+                condition: RuleCondition {
+                    name_glob: Some("laporan*".to_string()),
+                    ..Default::default()
+                },
+                action: RuleAction::Move {
+                    dest: "Kerja/Laporan".to_string(),
+                },
+                enabled: true,
+            }],
+        },
+    ]
+}
+
+/// User-owned presets. Built-in presets are never stored here, so an edited
+/// built-in becomes an ordinary copy and the original stays available.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PresetLibrary {
+    pub presets: Vec<RulePreset>,
+}
+
+impl PresetLibrary {
+    pub fn validate(&self) -> crate::Result<()> {
+        let mut seen = std::collections::HashSet::new();
+        for preset in &self.presets {
+            if preset.built_in {
+                return Err(crate::Error::ActionFailed(
+                    "preset-library-must-not-store-built-ins".to_string(),
+                ));
+            }
+            preset.validate()?;
+            if !seen.insert(preset.id.as_str()) {
+                return Err(crate::Error::ActionFailed(
+                    "preset-ids-must-be-unique".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Insert or replace by id, rejecting a built-in id so a shipped default can
+    /// never be shadowed or lost.
+    pub fn save(&mut self, preset: RulePreset) -> crate::Result<()> {
+        if preset.built_in {
+            return Err(crate::Error::ActionFailed(
+                "cannot-save-a-built-in-preset".to_string(),
+            ));
+        }
+        if builtin_presets().iter().any(|b| b.id == preset.id) {
+            return Err(crate::Error::ActionFailed(
+                "preset-id-is-reserved-by-a-built-in".to_string(),
+            ));
+        }
+        preset.validate()?;
+        match self.presets.iter_mut().find(|p| p.id == preset.id) {
+            Some(existing) => *existing = preset,
+            None => self.presets.push(preset),
+        }
+        Ok(())
+    }
+
+    pub fn remove(&mut self, id: &str) -> bool {
+        let before = self.presets.len();
+        self.presets.retain(|p| p.id != id);
+        self.presets.len() != before
+    }
+
+    /// Built-ins first, then the user's own presets.
+    pub fn all(&self) -> Vec<RulePreset> {
+        let mut out = builtin_presets();
+        out.extend(self.presets.iter().cloned());
+        out
+    }
+}
 /// One scanner exclusion. Folder prefixes stay exact and cheap; glob patterns
 /// match `/`-separated paths relative to the scan root, so a user can exclude
 /// `*.tmp` or `Photos/2024/**`.

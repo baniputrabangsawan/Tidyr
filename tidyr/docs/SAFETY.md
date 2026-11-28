@@ -177,6 +177,24 @@ Tauri shell and the CLI inherit them automatically.
   cancellation without creating an output, symlink identity, URI rejection,
   quarantine-root purge containment, and streaming short reads/writes.
 
+## Rule presets
+
+- A preset is a named bundle of the same rules; activating one installs those
+  rules into the existing engine, so a preset can never bypass validation,
+  journaling, or undo.
+- Built-ins are rebuilt on every call and are never stored in the user library,
+  so editing a shipped preset cannot change the default for anyone.
+- Duplicating namespaces rule ids, so two presets can never share a rule id.
+- Enforced by `tests/presets.rs`: `every_builtin_preset_is_valid_and_distinct`,
+  `builtins_are_fresh_each_call_so_editing_one_cannot_leak`,
+  `duplicating_produces_an_independent_editable_copy`,
+  `a_copy_can_be_edited_and_saved_without_touching_the_builtin`,
+  `the_library_refuses_builtin_ids_and_builtin_flags`,
+  `removal_reports_whether_something_was_removed`,
+  `all_lists_builtins_then_user_presets`,
+  `an_invalid_preset_is_rejected_before_it_can_reach_a_plan`,
+  `a_saved_preset_actually_moves_files_through_the_shared_executor`.
+
 ## Declarative user rules
 
 - A rule produces only `Move` or `Rename`, i.e. actions whose durable inverse
