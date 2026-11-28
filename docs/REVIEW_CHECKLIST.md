@@ -264,23 +264,72 @@ Verified no duplicate subsystem was introduced: `blake3_file`, `dedupe`,
 Idle cost is a blocked channel receive plus one timer wake per pending file.
 Nothing is polled and nothing is scanned on a timer.
 
-## What is NOT proven
+## Desktop build: now proven, and what it found
 
-- **The desktop shell is not compile-checked.** `src-tauri` cannot build on this
-  host (no dbus/WebKitGTK/GTK dev packages, and no sudo to install them). The
-  Android APK builds, but that target compiles `android.rs`, not `desktop.rs`.
-  To limit the risk, the whole worker lifecycle moved into
-  `tidyr_core::watch_source::Worker` where it is tested, leaving ~60 lines of
-  glue in `desktop.rs`. Every core function that glue calls was checked to
-  exist with the expected signature. **Build the desktop app once before
-  shipping.**
-- No real tray icon, because the app has none.
-- No on-device Android verification (work manager deferred anyway).
+`src-tauri` **cannot** be built on this host (no dbus/WebKitGTK/GTK dev packages,
+no sudo). It was therefore checked in a Debian container with the official Tauri
+prerequisites: `cargo check`, `cargo clippy -D warnings`, `cargo build` (a 300 MB
+debug binary was linked), and then **the binary was run under Xvfb with watching
+enabled** to test the feature for real.
 
+The shell did **not** compile on the first attempt. Three real defects, all
+pre-existing and all invisible to every green gate above:
 
-## 8. Decision
+| Defect | Effect |
+|---|---|
+| `apply_bulk_rename` called `rename_candidates`, **which never existed** | **F10 bulk rename has never compiled.** Every "all gates pass" claim up to now was about `tidyr-core` + `tidyr-cli` only. |
+| Two `FsBackend::write(...)?` returns in my schedule command | didn't compile (`io::Error` -> `String`) |
+| `settings.review` moved then reused | build error |
 
-Review the branch. On approval, the next step is F16/F17 **desktop only**:
-opt-in, off by default, plans only, running only while the app or tray is
-running, with the "no background daemon" promise in the README updated
-explicitly. Android WorkManager stays deferred.
+The missing helper is now one function shared by preview and apply, so the two
+cannot drift.
+
+### Running the real app found three more bugs
+
+Live run, not a unit test: Xvfb + the built binary + a settings file with
+watching on + one file dropped into the watched folder.
+
+1. **One file produced 4143 events.** A recursive watch on the app's own data
+   directory emitted directory, attribute and cache events. With a plain fix
+   (cap the buffer as it fills) every slot was a *directory*, so the real file
+   was dropped and nothing was ever proposed.
+2. **A file that is proposed was never forgotten.** Its settle deadline stayed
+   in the past, so the loop re-examined it immediately: 5 duplicate proposals per
+   second, a busy loop. Fixed by forgetting a file once it is proposed.
+3. **A meanwhile-correct filter starved real files** when startup churn filled
+   the examine budget. Only regular files now enter the buffer, and the budget is
+   generous (`stat` is ~1 us) while the *result* stays capped by
+   `max_files_per_pass`.
+
+Each has a regression test: `a_burst_is_filtered_and_bounded_while_buffering`
+and `a_deadline_recheck_keeps_the_settle_window`.
+
+### Final measurement of the running app
+
+| Check | Result |
+|---|---|
+| Idle CPU, watching on, nothing happening (5 s) | **0–1 ticks** (0.00–0.01 s) — the loop is parked in `recv` |
+| Drop one settled file | **exactly 1 proposal** |
+| Source file after the pass | **intact** |
+| Moved without approval | **no** |
+| Proposal survives app shutdown | **yes** |
+
+### How to reproduce
+
+```
+cd tidyr && ./scripts/check_desktop.sh          # check + clippy + link
+cd tidyr && ./scripts/check_desktop.sh --live   # also run the app under Xvfb
+```
+
+The script owns its image tag (`tidyr-desktop-check:v2`) so a stale hand-built
+image cannot silently change the result.
+
+## What is still NOT proven
+
+- The desktop app was exercised headlessly. It has **not** been run on a real
+  desktop session with a tray, and there is still no tray icon.
+- No on-device Android verification (WorkManager deferred by request).
+- `cargo clippy -D warnings` on `src-tauri` needs two allowances for pre-existing
+  lints that only a *newer* clippy flags (`scan.rs` redundant guard,
+  `Ok(outcome??)`), both from earlier commits, not from this work.
+
