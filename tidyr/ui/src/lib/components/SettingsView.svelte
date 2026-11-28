@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import { api, formatBytes } from "../api";
   import type { QuarantineInfo } from "../api";
-  import { id } from "../i18n/id";
+  import { language, rememberLanguage, t } from "../i18n";
   import { settings } from "../store";
 
   let error = "";
@@ -90,41 +90,41 @@
       const { check } = await import("@tauri-apps/plugin-updater");
       const update = await check();
       if (update) {
-        error = `${id.settings.updateAvailable}: v${update.version}`;
+        error = `${$t.settings.updateAvailable}: v${update.version}`;
       } else {
         saved = true;
       }
     } catch {
       // With placeholder pubkey/endpoint or offline, gracefully inform user without crashing
-      error = id.settings.updaterPlaceholderNotice;
+      error = $t.settings.updaterPlaceholderNotice;
     }
   }
 </script>
 
 {#if $settings}
   <div class="card">
-    <h2>{id.settings.title}</h2>
+    <h2>{$t.settings.title}</h2>
 
     <div class="row" style="flex-direction: column; align-items: flex-start; gap: 4px; margin-bottom: 16px;">
-      <strong>{id.settings.quarantineDir}</strong>
-      <code>{quarantineInfo?.path ?? id.common.loading}</code>
-      <span class="muted">{id.settings.quarantineSize}: {formatBytes(quarantineInfo?.total_bytes ?? 0)} ({quarantineInfo?.count ?? 0} file)</span>
-      <button class="ghost" style="margin-top: 6px;" on:click={openQuarantine}>{id.settings.openFolder}</button>
+      <strong>{$t.settings.quarantineDir}</strong>
+      <code>{quarantineInfo?.path ?? $t.common.loading}</code>
+      <span class="muted">{$t.settings.quarantineSize}: {formatBytes(quarantineInfo?.total_bytes ?? 0)} ({quarantineInfo?.count ?? 0} file)</span>
+      <button class="ghost" style="margin-top: 6px;" on:click={openQuarantine}>{$t.settings.openFolder}</button>
     </div>
 
     <div class="row" style="margin-bottom: 16px;">
       <label>
-        {id.settings.retention}:
+        {$t.settings.retention}:
         <input type="number" min="1" max="365" bind:value={$settings.retention_days} />
       </label>
     </div>
 
     <div style="margin-bottom: 16px;">
-      <strong>{id.settings.excluded}</strong>
+      <strong>{$t.settings.excluded}</strong>
       <div class="row" style="margin-top: 6px; gap: 8px;">
         <input
           type="text"
-          placeholder={id.settings.excludedPlaceholder}
+          placeholder={$t.settings.excludedPlaceholder}
           bind:value={newExcluded}
           style="flex: 1;"
           on:keydown={(e) => {
@@ -134,11 +134,11 @@
             }
           }}
         />
-        <button class="ghost" on:click={addExcluded}>{id.settings.addExcluded}</button>
+        <button class="ghost" on:click={addExcluded}>{$t.settings.addExcluded}</button>
       </div>
 
       {#if ($settings.excluded_folders ?? []).length === 0}
-        <p class="muted" style="margin-top: 6px; font-size: 0.9em;">{id.settings.excludedEmpty}</p>
+        <p class="muted" style="margin-top: 6px; font-size: 0.9em;">{$t.settings.excludedEmpty}</p>
       {:else}
         <ul style="margin-top: 8px; padding-left: 20px;">
           {#each $settings.excluded_folders as folder, idx}
@@ -149,7 +149,7 @@
                 style="padding: 2px 6px; margin-left: 8px; font-size: 0.85em;"
                 on:click={() => removeExcluded(idx)}
               >
-                {id.settings.removeExcluded}
+                {$t.settings.removeExcluded}
               </button>
             </li>
           {/each}
@@ -158,23 +158,23 @@
     </div>
 
     <div class="card">
-      <h2>{id.settings.keeperStrategy}</h2>
-      <label for="keeper-strategy">{id.settings.keeperStrategy}</label>
+      <h2>{$t.settings.keeperStrategy}</h2>
+      <label for="keeper-strategy">{$t.settings.keeperStrategy}</label>
       <select
         id="keeper-strategy"
         value={$settings.keeper.strategy}
         on:change={(e) => setKeeperStrategy(e.currentTarget.value)}
       >
         {#each keeperStrategies as strategy}
-          <option value={strategy}>{id.settings.keeperStrategies[strategy]}</option>
+          <option value={strategy}>{$t.settings.keeperStrategies[strategy]}</option>
         {/each}
       </select>
       {#if $settings.keeper.strategy === "preferred_folder"}
         <p class="muted" style="margin-top: 6px; font-size: 0.9em;">
-          {$settings.keeper.preferred_folder ? $settings.keeper.preferred_folder : id.settings.preferredFolderNote}
+          {$settings.keeper.preferred_folder ? $settings.keeper.preferred_folder : $t.settings.preferredFolderNote}
         </p>
         <div class="row">
-          <button class="ghost" on:click={choosePreferredFolder}>{id.settings.choosePreferredFolder}</button>
+          <button class="ghost" on:click={choosePreferredFolder}>{$t.settings.choosePreferredFolder}</button>
         </div>
       {/if}
     </div>
@@ -182,29 +182,45 @@
     <div class="row" style="margin-bottom: 16px;">
       <label>
         <input type="checkbox" bind:checked={$settings.auto_update_check} />
-        {id.settings.autoUpdate}
+        {$t.settings.autoUpdate}
       </label>
     </div>
 
     <div class="row" style="margin-bottom: 16px;">
       <label>
-        {id.settings.theme}:
-        <select bind:value={$settings.theme}>
-          <option value="system">{id.settings.themeSystem}</option>
-          <option value="light">{id.settings.themeLight}</option>
-          <option value="dark">{id.settings.themeDark}</option>
+        {$t.settings.language}:
+        <select
+          value={$language}
+          on:change={(e) => {
+            const next = rememberLanguage(e.currentTarget.value);
+            if ($settings) $settings.language = next;
+          }}
+        >
+          <option value="id">Bahasa Indonesia</option>
+          <option value="en">English</option>
         </select>
       </label>
     </div>
 
-    <p class="muted" style="margin-bottom: 16px;">{id.settings.privacyNote}</p>
-
-    <div class="row">
-      <button class="primary" on:click={save}>{id.settings.save}</button>
-      <button class="ghost" on:click={checkUpdate}>{id.settings.checkUpdate}</button>
+    <div class="row" style="margin-bottom: 16px;">
+      <label>
+        {$t.settings.theme}:
+        <select bind:value={$settings.theme}>
+          <option value="system">{$t.settings.themeSystem}</option>
+          <option value="light">{$t.settings.themeLight}</option>
+          <option value="dark">{$t.settings.themeDark}</option>
+        </select>
+      </label>
     </div>
 
-    {#if saved}<p role="status">{id.settings.saved}</p>{/if}
+    <p class="muted" style="margin-bottom: 16px;">{$t.settings.privacyNote}</p>
+
+    <div class="row">
+      <button class="primary" on:click={save}>{$t.settings.save}</button>
+      <button class="ghost" on:click={checkUpdate}>{$t.settings.checkUpdate}</button>
+    </div>
+
+    {#if saved}<p role="status">{$t.settings.saved}</p>{/if}
     {#if error}<p class="error" role="alert">{error}</p>{/if}
   </div>
 {/if}

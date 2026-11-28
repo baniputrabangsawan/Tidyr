@@ -1,6 +1,6 @@
 <script lang="ts">
   import { api, formatBytes } from "../api";
-  import { id } from "../i18n/id";
+  import { t } from "../i18n";
   import { screen, applyResult } from "../store";
 
   let error = "";
@@ -72,10 +72,10 @@
   <!-- Success banner with the inline Undo shortcut -->
   <div class="banner-success" role="status">
     <span class="tick" aria-hidden="true">✓</span>
-    <strong>{id.done.title}</strong>
+    <strong>{$t.done.title}</strong>
     <span class="muted">
-      {$applyResult.files_moved} {id.done.moved} ·
-      {$applyResult.files_quarantined} {id.done.quarantined}
+      {$applyResult.files_moved} {$t.done.moved} ·
+      {$applyResult.files_quarantined} {$t.done.quarantined}
     </span>
     {#if !undone}
       <button
@@ -83,34 +83,34 @@
         style="margin-left: auto; min-height: 38px; padding: 6px 16px;"
         on:click={undo}
       >
-        {id.done.undo}
+        {$t.done.undo}
       </button>
     {:else}
-      <span class="badge" style="margin-left: auto;">{id.history.undone}</span>
+      <span class="badge" style="margin-left: auto;">{$t.history.undone}</span>
     {/if}
   </div>
 
   <div class="card">
-    <h2>{id.done.summaryTitle}</h2>
-    <p class="muted" style="margin-top: -4px;">{id.done.summaryHint}</p>
+    <h2>{$t.done.summaryTitle}</h2>
+    <p class="muted" style="margin-top: -4px;">{$t.done.summaryHint}</p>
 
     {#if ($applyResult.not_applied_count ?? notApplied.length) > 0}
-      <p role="status">{id.done.notAppliedTitle}: {$applyResult.not_applied_count ?? notApplied.length}</p>
+      <p role="status">{$t.done.notAppliedTitle}: {$applyResult.not_applied_count ?? notApplied.length}</p>
     {/if}
     {#if $applyResult.outcome_next != null || outcomePrevious.length > 0}
-      <div class="row" aria-label={id.plan.actionPages}>
-        <button class="ghost" disabled={paging || outcomePrevious.length === 0} on:click={() => outcomePage(false)}>{id.plan.previousPage}</button>
-        <button class="ghost" disabled={paging || $applyResult.outcome_next == null} on:click={() => outcomePage(true)}>{id.plan.nextPage}</button>
+      <div class="row" aria-label={$t.plan.actionPages}>
+        <button class="ghost" disabled={paging || outcomePrevious.length === 0} on:click={() => outcomePage(false)}>{$t.plan.previousPage}</button>
+        <button class="ghost" disabled={paging || $applyResult.outcome_next == null} on:click={() => outcomePage(true)}>{$t.plan.nextPage}</button>
       </div>
     {/if}
     {#if notApplied.length > 0}
       <div class="card" role="alert" style="margin-top: 14px; background: var(--bg-sunk);">
-        <h3>{notApplied.length} {id.done.notAppliedTitle}</h3>
-        <p class="muted">{id.done.notAppliedBody}</p>
+        <h3>{notApplied.length} {$t.done.notAppliedTitle}</h3>
+        <p class="muted">{$t.done.notAppliedBody}</p>
         <ul style="margin-top: 8px; padding-left: 20px;">
           {#each notApplied as o}
             <li style="margin-bottom: 4px;">
-              <span class="badge">{o.status === "failed" ? id.done.failed : id.done.skipped}</span>
+              <span class="badge">{o.status === "failed" ? $t.done.failed : $t.done.skipped}</span>
               <code>{o.path}</code>
               {#if o.note}· <span class="muted">{o.note}</span>{/if}
             </li>
@@ -120,7 +120,7 @@
     {/if}
 
     {#if $applyResult.cancelled}
-      <p class="muted">{id.applying.cancelled}</p>
+      <p class="muted">{$t.applying.cancelled}</p>
     {/if}
     {#if error}
       <p class="error" role="alert">{error}</p>
@@ -128,8 +128,8 @@
 
     {#if undoFailureCount > 0}
       <div class="card" role="alert" style="margin-top: 14px; background: var(--bg-sunk);">
-        <h3>{undoFailureCount} {id.done.undoPartialTitle}</h3>
-        <p class="muted">{id.done.undoPartialBody}</p>
+        <h3>{undoFailureCount} {$t.done.undoPartialTitle}</h3>
+        <p class="muted">{$t.done.undoPartialBody}</p>
         <ul style="margin-top: 8px; padding-left: 20px;">
           {#each undoFailed as f}
             <li style="margin-bottom: 4px;">
@@ -139,9 +139,9 @@
           {/each}
         </ul>
         {#if undoNext !== null || undoPrevious.length > 0}
-          <div class="row" aria-label={id.plan.actionPages}>
-            <button class="ghost" disabled={paging || undoPrevious.length === 0} on:click={() => undoPage(false)}>{id.plan.previousPage}</button>
-            <button class="ghost" disabled={paging || undoNext === null} on:click={() => undoPage(true)}>{id.plan.nextPage}</button>
+          <div class="row" aria-label={$t.plan.actionPages}>
+            <button class="ghost" disabled={paging || undoPrevious.length === 0} on:click={() => undoPage(false)}>{$t.plan.previousPage}</button>
+            <button class="ghost" disabled={paging || undoNext === null} on:click={() => undoPage(true)}>{$t.plan.nextPage}</button>
           </div>
         {/if}
       </div>
@@ -149,14 +149,14 @@
 
     <!-- Hierarchy: finishing is primary; undo stays a clear outline action. -->
     <div class="row" style="margin-top: 18px;">
-      <button class="primary" on:click={() => screen.set("home")}>{id.done.backHome}</button>
+      <button class="primary" on:click={() => screen.set("home")}>{$t.done.backHome}</button>
       {#if !undone}
-        <button class="ghost" on:click={undo}>{id.done.undo}</button>
+        <button class="ghost" on:click={undo}>{$t.done.undo}</button>
       {:else}
-        <span class="badge">{id.history.undone}</span>
+        <span class="badge">{$t.history.undone}</span>
       {/if}
     </div>
   </div>
 {:else}
-  <div class="card"><p class="muted">{id.common.loading}</p></div>
+  <div class="card"><p class="muted">{$t.common.loading}</p></div>
 {/if}

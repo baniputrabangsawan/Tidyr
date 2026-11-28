@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import { api } from "../api";
   import type { SessionInfo, QuarantineRecord } from "../api";
-  import { id } from "../i18n/id";
+  import { t } from "../i18n";
 
   let sessions: SessionInfo[] = [];
   let crashed: SessionInfo[] = [];
@@ -43,8 +43,8 @@
       sessions = await api.listSessions();
       crashed = await api.interruptedSessions();
       quarantined = await api.listQuarantined();
-      notice = result.failed_count === 0 ? id.history.undone
-        : `${id.history.undonePartial}: ${result.failed_count} ${id.history.undoPartialCount}`;
+      notice = result.failed_count === 0 ? $t.history.undone
+        : `${$t.history.undonePartial}: ${result.failed_count} ${$t.history.undoPartialCount}`;
     } catch (e) {
       error = String(e);
     }
@@ -56,7 +56,7 @@
     try {
       const dest = await api.restoreQuarantined(qid);
       quarantined = await api.listQuarantined();
-      notice = `${id.history.restoredTo} ${dest}`;
+      notice = `${$t.history.restoredTo} ${dest}`;
     } catch (e) {
       error = String(e);
     }
@@ -65,21 +65,21 @@
 
 {#if crashed.length > 0}
   <div class="card" role="alert">
-    <h2>{id.history.crashTitle}</h2>
-    <p>{id.history.crashBody}</p>
+    <h2>{$t.history.crashTitle}</h2>
+    <p>{$t.history.crashBody}</p>
     {#each crashed as c}
       <div class="row">
         <span>{c.label}</span>
-        <button class="primary" on:click={() => undo(c.id)}>{id.history.crashRollback}</button>
+        <button class="primary" on:click={() => undo(c.id)}>{$t.history.crashRollback}</button>
       </div>
     {/each}
   </div>
 {/if}
 
 <div class="card">
-  <h2>{id.history.title}</h2>
+  <h2>{$t.history.title}</h2>
   {#if sessions.length === 0}
-    <p class="muted">{id.history.empty}</p>
+    <p class="muted">{$t.history.empty}</p>
   {:else}
     <table class="list">
       <tbody>
@@ -88,14 +88,14 @@
             <td>
               {s.label}
               <div class="muted">
-                {s.started_at} · {s.files_moved} {id.history.moved}, {s.files_quarantined} {id.history.quarantined}
+                {s.started_at} · {s.files_moved} {$t.history.moved}, {s.files_quarantined} {$t.history.quarantined}
               </div>
             </td>
             <td>
               {#if s.status === "undone"}
-                <span class="badge">{id.history.undone}</span>
+                <span class="badge">{$t.history.undone}</span>
               {:else}
-                <button class="ghost" on:click={() => undo(s.id)}>{id.history.undo}</button>
+                <button class="ghost" on:click={() => undo(s.id)}>{$t.history.undo}</button>
               {/if}
             </td>
           </tr>
@@ -106,9 +106,9 @@
 </div>
 
 <div class="card">
-  <h2>{id.history.quarantinedFiles} ({quarantined.length})</h2>
+  <h2>{$t.history.quarantinedFiles} ({quarantined.length})</h2>
   {#if quarantined.length === 0}
-    <p class="muted">{id.history.empty}</p>
+    <p class="muted">{$t.history.empty}</p>
   {:else}
     <div
       class="virtual-quarantine-viewport"
@@ -122,9 +122,9 @@
           {/if}
           {#each renderedQuarantine as q (q.id)}
             <tr style="height: {ROW_HEIGHT}px;">
-              <td>{q.original_path}{#if q.kind === "empty_directory"} <span class="badge">{id.history.emptyDirectory}</span>{/if}</td>
+              <td>{q.original_path}{#if q.kind === "empty_directory"} <span class="badge">{$t.history.emptyDirectory}</span>{/if}</td>
               <td>
-                <button class="ghost" on:click={() => restore(q.id)}>{id.history.restore}</button>
+                <button class="ghost" on:click={() => restore(q.id)}>{$t.history.restore}</button>
               </td>
             </tr>
           {/each}
@@ -136,7 +136,7 @@
     </div>
     {#if quarantined.length > visibleCount}
       <p class="muted" style="margin-top: 6px;">
-        {id.history.showingRows} {renderedQuarantine.length} {id.history.ofRows} {quarantined.length}
+        {$t.history.showingRows} {renderedQuarantine.length} {$t.history.ofRows} {quarantined.length}
       </p>
     {/if}
   {/if}

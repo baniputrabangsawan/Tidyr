@@ -2,7 +2,7 @@
   import { onMount, onDestroy } from "svelte";
   import { api, formatBytes, isTauri, SCAN_CANCELLED } from "../api";
   import type { DetectedFolder } from "../api";
-  import { id } from "../i18n/id";
+  import { t } from "../i18n";
   import { screen, scanOutcome, plan, settings } from "../store";
 
   let folder = "";
@@ -148,8 +148,8 @@
   }
 
   function chipMeta(d: DetectedFolder): string {
-    if (d.file_count === null || d.bytes === null) return id.home.files;
-    return `${d.file_count.toLocaleString("id-ID")} ${id.home.files} · ${formatBytes(d.bytes)}`;
+    if (d.file_count === null || d.bytes === null) return $t.home.files;
+    return `${d.file_count.toLocaleString("id-ID")} ${$t.home.files} · ${formatBytes(d.bytes)}`;
   }
 
   function shortPath(p: string): string {
@@ -160,13 +160,13 @@
 
 <!-- Step 1: auto-detected quick targets -->
 <section class="card">
-  <h2>{id.home.detectedTitle}</h2>
-  <p class="muted" style="margin-top: -4px;">{id.home.detectedHint}</p>
+  <h2>{$t.home.detectedTitle}</h2>
+  <p class="muted" style="margin-top: -4px;">{$t.home.detectedHint}</p>
 
   {#if detecting}
-    <p class="muted" aria-live="polite">{id.home.detectedLoading}</p>
+    <p class="muted" aria-live="polite">{$t.home.detectedLoading}</p>
   {:else if detected.length === 0}
-    <p class="muted">{id.home.detectedNone}</p>
+    <p class="muted">{$t.home.detectedNone}</p>
   {:else}
     <div class="folder-grid">
       {#each detected as d (d.key)}
@@ -178,7 +178,7 @@
           <span class="chip-name">
             {d.label}
             {#if d.last_used}
-              <span class="chip-tag">{id.home.lastUsedBadge}</span>
+              <span class="chip-tag">{$t.home.lastUsedBadge}</span>
             {/if}
           </span>
           <span class="chip-meta">{chipMeta(d)}</span>
@@ -194,31 +194,31 @@
 
 <!-- Selected target + mode + the single primary action -->
 <section class="card">
-  <h2>{id.home.selectedTitle}</h2>
+  <h2>{$t.home.selectedTitle}</h2>
   {#if folder}
     <p style="margin: 0 0 4px; font-weight: 600;">{shortPath(folder)}</p>
-    <p class="muted" style="margin-top: 0;">{id.home.selectedHint}</p>
+    <p class="muted" style="margin-top: 0;">{$t.home.selectedHint}</p>
   {:else}
-    <p class="muted">{id.home.empty}</p>
+    <p class="muted">{$t.home.empty}</p>
   {/if}
 
   <div class="row" style="margin-top: 16px; gap: 16px;">
-    <div class="segmented" role="group" aria-label={id.home.mode}>
+    <div class="segmented" role="group" aria-label={$t.home.mode}>
       <button
         aria-pressed={mode === "by-type"}
         on:click={() => (mode = "by-type")}
       >
-        {id.home.modeByType}
+        {$t.home.modeByType}
       </button>
       <button
         aria-pressed={mode === "by-date"}
         on:click={() => (mode = "by-date")}
       >
-        {id.home.modeByDate}
+        {$t.home.modeByDate}
       </button>
     </div>
     <button class="primary" disabled={!folder || busy} on:click={analyze}>
-      {busy ? id.home.scanningNow : id.home.analyze}
+      {busy ? $t.home.scanningNow : $t.home.analyze}
     </button>
   </div>
 
@@ -229,13 +229,13 @@
 
 <!-- Secondary: custom folder, de-emphasised but always available -->
 <section class="card">
-  <h3>{id.home.customTitle}</h3>
+  <h3>{$t.home.customTitle}</h3>
   <div
     class="dropzone"
     class:over={dragOver}
     role="button"
     tabindex="0"
-    aria-label={id.home.dropHint}
+    aria-label={$t.home.dropHint}
     on:keydown={(e) => {
       if (e.key === "Enter" || e.key === " ") choose();
     }}
@@ -247,11 +247,11 @@
     on:dragleave={() => (dragOver = false)}
     on:drop={onDrop}
   >
-    <span class="dropzone-title">{id.home.chooseFolder}</span>
-    <span class="dropzone-hint">{id.home.dropHint}</span>
+    <span class="dropzone-title">{$t.home.chooseFolder}</span>
+    <span class="dropzone-hint">{$t.home.dropHint}</span>
     {#if extraFolders.length > 0}
       <span class="dropzone-hint">
-        {extraFolders.length} {id.home.extraFolders}
+        {extraFolders.length} {$t.home.extraFolders}
       </span>
     {/if}
   </div>

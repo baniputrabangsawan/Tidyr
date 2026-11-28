@@ -1,12 +1,14 @@
 <script lang="ts">
+  // Android view of the active dictionary; `$t` is the whole store.
+  $: a = $t.android;
   import { onMount } from "svelte";
   import { listen } from "@tauri-apps/api/event";
   import { android, saf } from "./lib/platform/android";
   import type { Access, CleanupRules, MediaPlan, Operation, Progress, SafOperation, SafPlan } from "./lib/platform/android";
   import { formatBytes, SCAN_CANCELLED } from "./lib/api";
-  import { id } from "./lib/i18n/id";
+  import { t } from "./lib/i18n";
   import Logo from "./lib/components/Logo.svelte";
-  const t = id.android;
+  
   let view: "home" | "scan" | "plan" | "confirm" | "applying" | "history" = "home";
   let access: Access = { images: false, videos: false, partial: false };
   let busy = true;
@@ -33,18 +35,19 @@
   let safMode = false;
   let safAfter: number | null = null;
   let safOpsNext: number | null = null;
-  const categories = [
-    { key: "duplikat" as const, label: t.duplicateTab },
-    { key: "screenshot" as const, label: t.screenshotTab },
-    { key: "whatsapp" as const, label: t.whatsappTab },
-    { key: "saran" as const, label: t.suggestionTab },
+  // Reactive so the filter labels follow a language switch (F7).
+  $: categories = [
+    { key: "duplikat" as const, label: a.duplicateTab },
+    { key: "screenshot" as const, label: a.screenshotTab },
+    { key: "whatsapp" as const, label: a.whatsappTab },
+    { key: "saran" as const, label: a.suggestionTab },
   ];
   $: selected = plan?.totals.selected ?? 0;
   $: selectedBytes = plan?.totals.selected_bytes ?? 0;
   $: visible = plan?.actions.filter((a) => a.category === category) ?? [];
   $: safSelected = safPlan?.selected_count ?? 0;
-  const states = t.operationStates as Record<string, string>;
-  const stateLabel = (state: string) => states[state] ?? t.operationStates.unknown;
+  const states = a.operationStates as Record<string, string>;
+  const stateLabel = (state: string) => states[state] ?? a.operationStates.unknown;
 
   onMount(() => {
     let disposed = false;
@@ -77,8 +80,8 @@
     catch (e) {
       const message = String(e);
       if (!message.includes(SCAN_CANCELLED)) {
-        error = message.includes("scan-low-battery") ? t.lowBattery
-          : message.includes("large-batch-confirmation-required") ? id.plan.confirmBody : message;
+        error = message.includes("scan-low-battery") ? a.lowBattery
+          : message.includes("large-batch-confirmation-required") ? $t.plan.confirmBody : message;
       }
     }
     finally { busy = false; }
@@ -211,111 +214,111 @@
 <div class="mobile-app">
   <header class="mobile-header">
     <Logo />
-    <div><strong>{id.appName}</strong><p>{t.tagline}</p></div>
+    <div><strong>{$t.appName}</strong><p>{a.tagline}</p></div>
   </header>
-  <nav aria-label={id.appName}>
-    <button class:active={view === "home"} disabled={busy} on:click={() => { view = "home"; error = ""; }}>{id.nav.home}</button>
-    <button class:active={view === "plan" || view === "confirm"} disabled={busy || (!plan && !safPlan)} on:click={() => view = "plan"}>{t.plan}</button>
-    <button class:active={view === "history"} disabled={busy} on:click={refresh}>{t.history}</button>
+  <nav aria-label={$t.appName}>
+    <button class:active={view === "home"} disabled={busy} on:click={() => { view = "home"; error = ""; }}>{$t.nav.home}</button>
+    <button class:active={view === "plan" || view === "confirm"} disabled={busy || (!plan && !safPlan)} on:click={() => view = "plan"}>{a.plan}</button>
+    <button class:active={view === "history"} disabled={busy} on:click={refresh}>{a.history}</button>
   </nav>
   <main aria-busy={busy}>
-    {#if error}<section class="error" role="alert"><strong>{t.error}</strong><p>{error}</p></section>{/if}
+    {#if error}<section class="error" role="alert"><strong>{a.error}</strong><p>{error}</p></section>{/if}
     {#if view === "home"}
       <section>
-        <h1>{t.access}</h1>
-        <p>{access.partial ? t.partialAccess : access.images || access.videos ? t.fullAccess : t.deniedAccess}</p>
-        <p>{t.imagesAccess}: {access.images ? "✓" : "—"} · {t.videosAccess}: {access.videos ? "✓" : "—"}</p>
-        <button disabled={busy} on:click={() => work(async () => { access = await android.permissions(true); plan = null; })}>{t.allow}</button>
+        <h1>{a.access}</h1>
+        <p>{access.partial ? a.partialAccess : access.images || access.videos ? a.fullAccess : a.deniedAccess}</p>
+        <p>{a.imagesAccess}: {access.images ? "✓" : "—"} · {a.videosAccess}: {access.videos ? "✓" : "—"}</p>
+        <button disabled={busy} on:click={() => work(async () => { access = await android.permissions(true); plan = null; })}>{a.allow}</button>
       </section>
       <section>
         <fieldset disabled={busy}>
-          <legend>{t.source}</legend>
-          <label><input type="radio" bind:group={scope} value="media" />{t.media}</label>
-          <label><input type="radio" bind:group={scope} value="whatsapp" />{t.whatsapp}</label>
-          <label><input type="radio" bind:group={scope} value="screenshots" />{t.screenshot}</label>
+          <legend>{a.source}</legend>
+          <label><input type="radio" bind:group={scope} value="media" />{a.media}</label>
+          <label><input type="radio" bind:group={scope} value="whatsapp" />{a.whatsapp}</label>
+          <label><input type="radio" bind:group={scope} value="screenshots" />{a.screenshot}</label>
         </fieldset>
-        <p class="muted">{t.scopeNote}</p>
+        <p class="muted">{a.scopeNote}</p>
       </section>
       <section>
         <fieldset disabled={busy}>
-          <legend>{t.rules}</legend>
-          <label><input type="checkbox" bind:checked={rules.duplicates} />{t.duplicates}</label>
-          <label><input type="checkbox" bind:checked={rules.screenshots} />{t.oldScreenshots}</label>
-          <label class="parameter"><input type="number" aria-label={t.oldScreenshots} min="1" max="36500" bind:value={rules.screenshot_days} />{t.days}</label>
-          <label><input type="checkbox" bind:checked={rules.whatsapp_sent} />{t.sent}</label>
-          <label><input type="checkbox" bind:checked={rules.old_whatsapp_video} />{t.oldWhatsapp}</label>
-          <label><input type="checkbox" bind:checked={rules.large_videos} />{t.largeVideos}</label>
-          <label class="parameter"><input type="number" aria-label={t.largeVideos} min="1" max="100000" bind:value={rules.video_megabytes} />{t.megabytes}</label>
-          <label class="parameter"><input type="number" aria-label={t.oldWhatsapp} min="1" max="36500" bind:value={rules.video_days} />{t.days}</label>
+          <legend>{a.rules}</legend>
+          <label><input type="checkbox" bind:checked={rules.duplicates} />{a.duplicates}</label>
+          <label><input type="checkbox" bind:checked={rules.screenshots} />{a.oldScreenshots}</label>
+          <label class="parameter"><input type="number" aria-label={a.oldScreenshots} min="1" max="36500" bind:value={rules.screenshot_days} />{a.days}</label>
+          <label><input type="checkbox" bind:checked={rules.whatsapp_sent} />{a.sent}</label>
+          <label><input type="checkbox" bind:checked={rules.old_whatsapp_video} />{a.oldWhatsapp}</label>
+          <label><input type="checkbox" bind:checked={rules.large_videos} />{a.largeVideos}</label>
+          <label class="parameter"><input type="number" aria-label={a.largeVideos} min="1" max="100000" bind:value={rules.video_megabytes} />{a.megabytes}</label>
+          <label class="parameter"><input type="number" aria-label={a.oldWhatsapp} min="1" max="36500" bind:value={rules.video_days} />{a.days}</label>
         </fieldset>
-        <button class="primary" disabled={busy || !(access.images || access.videos || access.partial)} on:click={scan}>{t.scan}</button>
+        <button class="primary" disabled={busy || !(access.images || access.videos || access.partial)} on:click={scan}>{a.scan}</button>
       </section>
       <section>
-        <h2>{t.manual}</h2><p>{t.safNote}</p>
-        <div class="buttons"><button disabled={busy} on:click={() => pick(true)}>{t.pickFolder}</button><button disabled={busy} on:click={() => pick(false)}>{t.pickFiles}</button></div>
+        <h2>{a.manual}</h2><p>{a.safNote}</p>
+        <div class="buttons"><button disabled={busy} on:click={() => pick(true)}>{a.pickFolder}</button><button disabled={busy} on:click={() => pick(false)}>{a.pickFiles}</button></div>
         {#if safTree}
-          <p><strong>{t.documentsChosen}</strong></p>
-          <label class="parameter"><input type="checkbox" bind:checked={safMode} />{t.safOrganize}</label>
-          <p class="muted">{t.safJournaled}</p>
-          <p class="muted">{t.safEmptyNote}</p>
-          <button class="primary" disabled={busy} on:click={safScan}>{t.safScan}</button>
+          <p><strong>{a.documentsChosen}</strong></p>
+          <label class="parameter"><input type="checkbox" bind:checked={safMode} />{a.safOrganize}</label>
+          <p class="muted">{a.safJournaled}</p>
+          <p class="muted">{a.safEmptyNote}</p>
+          <button class="primary" disabled={busy} on:click={safScan}>{a.safScan}</button>
           {#if picked.length}<ul>{#each picked as uri}<li><code>{uri}</code></li>{/each}</ul>{/if}
         {/if}
       </section>
     {:else if view === "scan" || view === "applying"}
       <section role="status" aria-live="polite">
-        <h1>{view === "applying" ? t.applying : progress.phase === "memindai" ? t.scanning : t.hashing}</h1>
+        <h1>{view === "applying" ? a.applying : progress.phase === "memindai" ? a.scanning : a.hashing}</h1>
         {#if view === "scan"}<p>{progress.done}{progress.total ? ` / ${progress.total}` : ""}</p>{/if}
         {#if progress.total > 0 && view === "scan"}<progress max={progress.total} value={progress.done}></progress>{/if}
-        <button on:click={() => android.cancel().catch((e) => error = String(e))}>{t.cancel}</button>
+        <button on:click={() => android.cancel().catch((e) => error = String(e))}>{a.cancel}</button>
       </section>
     {:else if view === "plan" && safPlan}
-      <section><h1>{t.safPlanTitle}</h1>
-        <p>{safPlan.files_found} {t.found} · {safSelected} {t.selected} · {formatBytes(safPlan.selected_bytes)}</p>
-        <p class="muted">{t.safJournaled}</p>
-        <p>{t.safEmptyFile}: {safPlan.empty_files} · {t.safEmptyDirectory}: {safPlan.empty_directories}</p>
-        <p class="muted">{t.retention}</p>
+      <section><h1>{a.safPlanTitle}</h1>
+        <p>{safPlan.files_found} {a.found} · {safSelected} {a.selected} · {formatBytes(safPlan.selected_bytes)}</p>
+        <p class="muted">{a.safJournaled}</p>
+        <p>{a.safEmptyFile}: {safPlan.empty_files} · {a.safEmptyDirectory}: {safPlan.empty_directories}</p>
+        <p class="muted">{a.retention}</p>
       </section>
       {#each safPlan.actions as action (safPlan.id + "-" + action.index)}
         {@const document = safPlan.documents[action.document_index]}
         <section><label class="media-row">
           <input type="checkbox" checked={action.selected} disabled={busy} on:change={(event) => safToggle(action.index, event.currentTarget.checked)} />
           <span><strong>{document.display_name}</strong>
-            <small>{action.kind === "quarantine_empty_file" ? t.safEmptyFile : action.kind === "quarantine_empty_directory" ? t.safEmptyDirectory : action.kind === "quarantine" ? t.safQuarantine : t.safOrganizeTo} {action.destination_by_type ?? ""}</small>
+            <small>{action.kind === "quarantine_empty_file" ? a.safEmptyFile : action.kind === "quarantine_empty_directory" ? a.safEmptyDirectory : action.kind === "quarantine" ? a.safQuarantine : a.safOrganizeTo} {action.destination_by_type ?? ""}</small>
             <small>{formatBytes(document.size)}</small></span>
         </label></section>
       {/each}
       <div class="buttons">
-        {#if safAfter !== null}<button disabled={busy} on:click={() => safPage(null)}>{t.back}</button>{/if}
-        {#if safPlan.next !== null}<button disabled={busy} on:click={() => safPage(safPlan!.next)}>{t.more}</button>{/if}
+        {#if safAfter !== null}<button disabled={busy} on:click={() => safPage(null)}>{a.back}</button>{/if}
+        {#if safPlan.next !== null}<button disabled={busy} on:click={() => safPage(safPlan!.next)}>{a.more}</button>{/if}
       </div>
       <div class="buttons sticky">
-        <button disabled={busy} on:click={() => { safPlan = null; safMode = false; view = "home"; }}>{t.back}</button>
-        <button class="primary" disabled={busy || safSelected === 0} on:click={() => view = "confirm"}>{t.confirm} {safSelected}</button>
+        <button disabled={busy} on:click={() => { safPlan = null; safMode = false; view = "home"; }}>{a.back}</button>
+        <button class="primary" disabled={busy || safSelected === 0} on:click={() => view = "confirm"}>{a.confirm} {safSelected}</button>
       </div>
     {:else if view === "confirm" && safPlan}
-      <section><h1>{t.confirm}</h1>
-        <p>{safSelected} {t.selected} · {formatBytes(safPlan.selected_bytes)}</p>
-        <p>{t.safJournaled}</p><p>{id.plan.confirmBody}</p>
+      <section><h1>{a.confirm}</h1>
+        <p>{safSelected} {a.selected} · {formatBytes(safPlan.selected_bytes)}</p>
+        <p>{a.safJournaled}</p><p>{$t.plan.confirmBody}</p>
         <div class="buttons">
-          <button disabled={busy} on:click={() => view = "plan"}>{t.back}</button>
-          <button class="primary" disabled={busy} on:click={safApply}>{id.plan.confirmYes}</button>
+          <button disabled={busy} on:click={() => view = "plan"}>{a.back}</button>
+          <button class="primary" disabled={busy} on:click={safApply}>{$t.plan.confirmYes}</button>
         </div>
       </section>
     {:else if view === "plan" && plan}
-      <section><h1>{t.plan}</h1><p>{plan.totals.items} {t.found} · {selected} {t.selected} · {formatBytes(selectedBytes)}</p><p class="muted">{t.retention}</p><p class="muted">{t.photoProof}</p></section>
-      <div class="category-tabs" role="group" aria-label={t.plan}>
+      <section><h1>{a.plan}</h1><p>{plan.totals.items} {a.found} · {selected} {a.selected} · {formatBytes(selectedBytes)}</p><p class="muted">{a.retention}</p><p class="muted">{a.photoProof}</p></section>
+      <div class="category-tabs" role="group" aria-label={a.plan}>
         {#each categories as c}<button disabled={busy} aria-pressed={category === c.key} on:click={() => mediaPage(0, c.key)}>{c.label}</button>{/each}
       </div>
-      {#if !plan.actions.length}<section><p>{t.empty}</p></section>{/if}
-      <div class="buttons"><button disabled={busy} on:click={() => work(async () => { plan = await android.selectAll(plan!, category, true); })}>{t.selectCategory}</button><button disabled={busy} on:click={() => work(async () => { plan = await android.selectAll(plan!, category, false); })}>{t.clearCategory}</button></div>
+      {#if !plan.actions.length}<section><p>{a.empty}</p></section>{/if}
+      <div class="buttons"><button disabled={busy} on:click={() => work(async () => { plan = await android.selectAll(plan!, category, true); })}>{a.selectCategory}</button><button disabled={busy} on:click={() => work(async () => { plan = await android.selectAll(plan!, category, false); })}>{a.clearCategory}</button></div>
         {#each plan.groups as group (group.id)}
           <section>
             <p>{group.reason}</p>
             {#each [group.keeper, ...group.indices.filter((i) => i !== group.keeper)] as index}
               {@const item = plan.items[index]}
               <div class="media-row"><div><strong>{item.display_name}</strong><small>{item.relative_path} · {formatBytes(item.size)}</small></div>
-              {#if index === group.keeper}<span class="kept">{t.keeper}</span>{:else}<button disabled={busy} on:click={() => work(async () => { plan = await android.keeper(plan!, group.id, plan!.item_ids[index]); })}>{t.keepThis}</button>{/if}</div>
+              {#if index === group.keeper}<span class="kept">{a.keeper}</span>{:else}<button disabled={busy} on:click={() => work(async () => { plan = await android.keeper(plan!, group.id, plan!.item_ids[index]); })}>{a.keepThis}</button>{/if}</div>
             {/each}
           </section>
         {/each}
@@ -324,53 +327,53 @@
         <section><label class="media-row"><input type="checkbox" checked={action.enabled} disabled={busy} on:change={(event) => work(async () => { plan = await android.select(plan!, action.id, event.currentTarget.checked); })} /><span><strong>{item.display_name}</strong><small>{item.relative_path} · {formatBytes(item.size)}</small><small>{action.reason}</small></span></label></section>
       {/each}
       <div class="buttons">
-        {#if plan.previous_cursor !== null}<button disabled={busy} on:click={() => mediaPage(plan!.previous_cursor!)}>{t.back}</button>{/if}
-        {#if plan.next_cursor !== null}<button disabled={busy} on:click={() => mediaPage(plan!.next_cursor!)}>{t.more}</button>{/if}
+        {#if plan.previous_cursor !== null}<button disabled={busy} on:click={() => mediaPage(plan!.previous_cursor!)}>{a.back}</button>{/if}
+        {#if plan.next_cursor !== null}<button disabled={busy} on:click={() => mediaPage(plan!.next_cursor!)}>{a.more}</button>{/if}
       </div>
-      <div class="buttons sticky"><button disabled={busy} on:click={() => view = "home"}>{t.newScan}</button><button class="primary" disabled={busy || selected === 0} on:click={() => view = "confirm"}>{t.review} {selected}</button></div>
+      <div class="buttons sticky"><button disabled={busy} on:click={() => view = "home"}>{a.newScan}</button><button class="primary" disabled={busy || selected === 0} on:click={() => view = "confirm"}>{a.review} {selected}</button></div>
     {:else if view === "confirm" && plan}
-      <section><h1>{t.confirm}</h1><p>{selected} {t.selected} · {formatBytes(selectedBytes)}</p><p>{t.consentNote}</p><p>{Math.ceil(selected / 128)} {t.dialogs}</p><p>{t.retention}</p>
-        <div class="buttons"><button disabled={busy} on:click={() => view = "plan"}>{t.back}</button><button class="primary" disabled={busy} on:click={apply}>{t.continue}</button></div>
+      <section><h1>{a.confirm}</h1><p>{selected} {a.selected} · {formatBytes(selectedBytes)}</p><p>{a.consentNote}</p><p>{Math.ceil(selected / 128)} {a.dialogs}</p><p>{a.retention}</p>
+        <div class="buttons"><button disabled={busy} on:click={() => view = "plan"}>{a.back}</button><button class="primary" disabled={busy} on:click={apply}>{a.continue}</button></div>
       </section>
     {:else if view === "history"}
-      <section><h1>{t.history}</h1><p>{t.retention}</p><button disabled={busy} on:click={refresh}>{t.refresh}</button></section>
-      {#if !operations.length}<section><p>{t.emptyHistory}</p></section>{/if}
+      <section><h1>{a.history}</h1><p>{a.retention}</p><button disabled={busy} on:click={refresh}>{a.refresh}</button></section>
+      {#if !operations.length}<section><p>{a.emptyHistory}</p></section>{/if}
       {#each operations as operation (operation.id)}
         <section><h2>{stateLabel(operation.state)}</h2><p>{new Date(operation.started_at * 1000).toLocaleString("id-ID")}</p>
           {#each operation.items as entry (entry.id)}
-            <div class="media-row"><div><strong>{entry.item.display_name}</strong><small>{stateLabel(entry.state)}</small>{#if entry.expires_at}<small>{t.expires}: {new Date(entry.expires_at * 1000).toLocaleDateString("id-ID")}</small>{/if}</div></div>
+            <div class="media-row"><div><strong>{entry.item.display_name}</strong><small>{stateLabel(entry.state)}</small>{#if entry.expires_at}<small>{a.expires}: {new Date(entry.expires_at * 1000).toLocaleDateString("id-ID")}</small>{/if}</div></div>
           {/each}
-          <p>{operation.total_items} {t.found}</p>
-          {#if operationAfter[operation.id]}<button disabled={busy} on:click={() => operationPage(operation, operation.previous_cursor ?? 0)}>{t.back}</button>{/if}
-          {#if operation.next_cursor !== null}<button disabled={busy} on:click={() => operationPage(operation, operation.next_cursor!)}>{t.more}</button>{/if}
-          {#if operation.trashed_items > 0}<button disabled={busy} on:click={() => work(async () => { await android.undo(operation.id); await loadMediaHistory(historyAfter); })}>{t.undo}</button>{/if}
+          <p>{operation.total_items} {a.found}</p>
+          {#if operationAfter[operation.id]}<button disabled={busy} on:click={() => operationPage(operation, operation.previous_cursor ?? 0)}>{a.back}</button>{/if}
+          {#if operation.next_cursor !== null}<button disabled={busy} on:click={() => operationPage(operation, operation.next_cursor!)}>{a.more}</button>{/if}
+          {#if operation.trashed_items > 0}<button disabled={busy} on:click={() => work(async () => { await android.undo(operation.id); await loadMediaHistory(historyAfter); })}>{a.undo}</button>{/if}
         </section>
       {/each}
       <div class="buttons">
-        {#if historyAfter !== null}<button disabled={busy} on:click={() => work(() => loadMediaHistory(historyPrevious))}>{t.back}</button>{/if}
-        {#if historyNext !== null}<button disabled={busy} on:click={() => work(() => loadMediaHistory(historyNext))}>{t.more}</button>{/if}
+        {#if historyAfter !== null}<button disabled={busy} on:click={() => work(() => loadMediaHistory(historyPrevious))}>{a.back}</button>{/if}
+        {#if historyNext !== null}<button disabled={busy} on:click={() => work(() => loadMediaHistory(historyNext))}>{a.more}</button>{/if}
       </div>
       {#if safOps.length}
-        <section><h2>{t.safHistory}</h2><p class="muted">{t.safJournaled}</p></section>
+        <section><h2>{a.safHistory}</h2><p class="muted">{a.safJournaled}</p></section>
         {#each safOps as operation (operation.id)}
           <section><h2>{stateLabel(operation.state)}</h2>
             <p>{operation.original.display_name}</p>
-            <p class="muted">{operation.kind === "quarantine_empty_file" ? t.safEmptyFile : operation.kind === "quarantine_empty_directory" ? t.safEmptyDirectory : operation.kind === "quarantine" ? t.safQuarantine : t.safOrganizeTo}</p>
+            <p class="muted">{operation.kind === "quarantine_empty_file" ? a.safEmptyFile : operation.kind === "quarantine_empty_directory" ? a.safEmptyDirectory : operation.kind === "quarantine" ? a.safQuarantine : a.safOrganizeTo}</p>
             <div class="buttons">
               {#if operation.state === "moved"}
-                <button disabled={busy} on:click={() => safUndo(operation.id)}>{t.undo}</button>
+                <button disabled={busy} on:click={() => safUndo(operation.id)}>{a.undo}</button>
                 {#if operation.kind !== "organize"}
-                  <button disabled={busy} on:click={() => purgeSaf(operation.id)}>{t.safPurge}</button>
+                  <button disabled={busy} on:click={() => purgeSaf(operation.id)}>{a.safPurge}</button>
                 {/if}
               {/if}
             </div>
           </section>
         {/each}
-        {#if safOpsNext !== null}<button disabled={busy} on:click={() => work(() => loadSafHistory(safOpsNext))}>{t.more}</button>{/if}
+        {#if safOpsNext !== null}<button disabled={busy} on:click={() => work(() => loadSafHistory(safOpsNext))}>{a.more}</button>{/if}
       {/if}
     {/if}
   </main>
-  <footer>{t.local}</footer>
+  <footer>{a.local}</footer>
 </div>
 
 <style>

@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import { api, formatBytes, isTauri } from "../api";
   import type { CatalogMember, Category, CategoryUsage, PlanDupGroup, PreviewTree } from "../api";
-  import { id } from "../i18n/id";
+  import { t } from "../i18n";
   import { screen, plan, largeBatchApproved } from "../store";
 
   let tab: Category | "semua" = "semua";
@@ -158,12 +158,13 @@
   // which also keeps the virtual maths bounded for a 10k-file group.
   const MAX_ROWS_PER_GROUP = 6;
 
-  const tabDefs: Array<{ id: Category | "semua"; label: string }> = [
-    { id: "semua", label: id.plan.all },
-    { id: "duplikat", label: id.plan.tabs.duplikat },
-    { id: "rapikan", label: id.plan.tabs.rapikan },
-    { id: "installer", label: id.plan.tabs.installer },
-    { id: "folder_kosong", label: id.plan.tabs.folder_kosong },
+  // Reactive so the tab labels follow a language switch (F7).
+  $: tabDefs = [
+    { id: "semua" as const, label: $t.plan.all },
+    { id: "duplikat" as Category, label: $t.plan.tabs.duplikat },
+    { id: "rapikan" as Category, label: $t.plan.tabs.rapikan },
+    { id: "installer" as Category, label: $t.plan.tabs.installer },
+    { id: "folder_kosong" as Category, label: $t.plan.tabs.folder_kosong },
   ];
 
   $: visibleActions = ($plan?.actions ?? []).filter(
@@ -225,7 +226,7 @@
     switch (act.kind) {
       case "move":
       case "rename":
-        return `${id.plan.from} ${act.from} → ${id.plan.to} ${act.to}`;
+        return `${$t.plan.from} ${act.from} → ${$t.plan.to} ${act.to}`;
       case "quarantine":
       case "quarantine_empty_dir":
       case "delete_empty_dir":
@@ -340,31 +341,31 @@
 {#if $plan}
   <div class="card">
     <p>
-      {$plan.summary.files_found} {id.plan.summaryFiles}. {$plan.summary
+      {$plan.summary.files_found} {$t.plan.summaryFiles}. {$plan.summary
         .duplicate_files} duplikat (hemat {formatBytes(
         $plan.summary.bytes_reclaimable,
       )}), {$plan.summary.photos_to_move} foto dipindah, {$plan.summary
         .installers_archived} installer diarsipkan.
       {#if ($plan.summary.empty_files ?? 0) + $plan.summary.empty_dirs > 0}
-        {$plan.summary.empty_files ?? 0} {id.plan.summaryEmptyFiles},
-        {$plan.summary.empty_dirs} {id.plan.summaryEmptyDirs}.
+        {$plan.summary.empty_files ?? 0} {$t.plan.summaryEmptyFiles},
+        {$plan.summary.empty_dirs} {$t.plan.summaryEmptyDirs}.
       {/if}
     </p>
     <p class="muted">
-      {$plan.summary.enabled_actions} / {$plan.summary.total_actions} {id.plan.activeActions}
+      {$plan.summary.enabled_actions} / {$plan.summary.total_actions} {$t.plan.activeActions}
     </p>
   </div>
 
   {#if usage.length > 0}
     <div class="card">
-      <h2>{id.plan.usageTitle}</h2>
-      <p class="muted" style="margin-top: -4px;">{id.plan.usageHint}</p>
+      <h2>{$t.plan.usageTitle}</h2>
+      <p class="muted" style="margin-top: -4px;">{$t.plan.usageHint}</p>
       <div class="usage-cards">
         {#each usage as row (row.category)}
           <div class="usage-card">
-            <strong>{id.plan.usageCategories[row.category]}</strong>
+            <strong>{$t.plan.usageCategories[row.category]}</strong>
             <span class="usage-bytes">{formatBytes(row.bytes)}</span>
-            <span class="muted">{row.files} {id.plan.usageFiles}</span>
+            <span class="muted">{row.files} {$t.plan.usageFiles}</span>
           </div>
         {/each}
       </div>
@@ -374,12 +375,12 @@
   {#if previewRows.length > 0}
     <div class="card">
       <div class="row" style="justify-content: space-between; align-items: baseline; margin-bottom: 8px;">
-        <h2>{id.plan.previewTitle}</h2>
+        <h2>{$t.plan.previewTitle}</h2>
         <span class="muted" style="font-size: 0.85rem;">
-          {id.plan.previewBefore} → {id.plan.previewAfter}
+          {$t.plan.previewBefore} → {$t.plan.previewAfter}
         </span>
       </div>
-      <p class="muted" style="margin-top: -4px;">{id.plan.previewHint}</p>
+      <p class="muted" style="margin-top: -4px;">{$t.plan.previewHint}</p>
 
       <div class="preview-list">
         {#each previewRows.slice(0, PREVIEW_MAX_ROWS) as row (row.dir)}
@@ -390,9 +391,9 @@
             <span class="prev-count after" class:zero={row.after === 0}>{row.after}</span>
             <span class="prev-tag">
               {#if row.changed}
-                {row.after === 0 ? id.plan.previewEmptied : id.plan.previewChanged}
+                {row.after === 0 ? $t.plan.previewEmptied : $t.plan.previewChanged}
               {:else}
-                {id.plan.previewUnchanged}
+                {$t.plan.previewUnchanged}
               {/if}
             </span>
           </div>
@@ -400,13 +401,13 @@
       </div>
       {#if previewRows.length > PREVIEW_MAX_ROWS}
         <p class="muted" style="margin: 6px 0 0; font-size: 0.84rem;">
-          +{previewRows.length - PREVIEW_MAX_ROWS} {id.plan.previewMore}
+          +{previewRows.length - PREVIEW_MAX_ROWS} {$t.plan.previewMore}
         </p>
       {/if}
       {#if preview?.next != null || previewPrevious.length > 0}
-        <div class="row" aria-label={id.plan.previewTitle}>
-          <button class="ghost" disabled={previewPrevious.length === 0} on:click={() => previewPage(false)}>{id.plan.previousPage}</button>
-          <button class="ghost" disabled={preview?.next == null} on:click={() => previewPage(true)}>{id.plan.nextPage}</button>
+        <div class="row" aria-label={$t.plan.previewTitle}>
+          <button class="ghost" disabled={previewPrevious.length === 0} on:click={() => previewPage(false)}>{$t.plan.previousPage}</button>
+          <button class="ghost" disabled={preview?.next == null} on:click={() => previewPage(true)}>{$t.plan.nextPage}</button>
           <span class="muted">{previewRows.length} / {preview?.total_dirs}</span>
         </div>
       {/if}
@@ -416,15 +417,15 @@
   {#if dupGroups.length > 0 && (tab === "semua" || tab === "duplikat")}
     <div class="card">
       <div class="row" style="justify-content: space-between; align-items: center; margin-bottom: 8px;">
-        <h2>{id.plan.tabs.duplikat} ({$plan.summary.duplicate_groups})</h2>
+        <h2>{$t.plan.tabs.duplikat} ({$plan.summary.duplicate_groups})</h2>
         <span class="muted">
-          {id.plan.showing} {renderedGroups.length} {id.plan.of} {dupGroups.length} {id.plan.groupsTotal}
+          {$t.plan.showing} {renderedGroups.length} {$t.plan.of} {dupGroups.length} {$t.plan.groupsTotal}
         </span>
       </div>
       {#if $plan.catalog}
-        <div class="row" aria-label={id.plan.groupPages}>
-          <button class="ghost" disabled={paging || groupPrevious.length === 0} on:click={() => groupPage(false)}>{id.plan.previousPage}</button>
-          <button class="ghost" disabled={paging || groupNext === null} on:click={() => groupPage(true)}>{id.plan.nextPage}</button>
+        <div class="row" aria-label={$t.plan.groupPages}>
+          <button class="ghost" disabled={paging || groupPrevious.length === 0} on:click={() => groupPage(false)}>{$t.plan.previousPage}</button>
+          <button class="ghost" disabled={paging || groupNext === null} on:click={() => groupPage(true)}>{$t.plan.nextPage}</button>
         </div>
       {/if}
 
@@ -442,13 +443,13 @@
                 <input
                   type="checkbox"
                   checked={isGroupEnabled(g.id)}
-                  aria-label="{id.plan.toggleGroup}: {g.id}"
+                  aria-label="{$t.plan.toggleGroup}: {g.id}"
                   on:change={(e) => toggleGroup(g.id, e.currentTarget.checked)}
                   style="margin-right: 8px;"
                 />
                 {g.reason}
               </span>
-              <span class="dup-savings">{id.plan.saves} {formatBytes(g.reclaimable_bytes)}</span>
+              <span class="dup-savings">{$t.plan.saves} {formatBytes(g.reclaimable_bytes)}</span>
             </div>
 
             <div class="dup-files">
@@ -458,27 +459,27 @@
                   <span class="fpath">{f.path}</span>
                   <span class="fsize">{formatBytes(f.size)}</span>
                   {#if i === g.keeper}
-                    <span class="badge">{id.plan.keeper}</span>
+                    <span class="badge">{$t.plan.keeper}</span>
                   {:else}
                     <button
                       class="ghost"
                       style="min-height: 32px; padding: 4px 12px; font-size: 0.82rem;"
                       on:click={() => chooseKeeper(g.id, i)}
                     >
-                      {id.plan.setKeeper}
+                      {$t.plan.setKeeper}
                     </button>
                   {/if}
                 </div>
               {/each}
               {#if (g.member_count ?? g.files.length) > MAX_ROWS_PER_GROUP}
                 <p class="muted" style="margin: 2px 0 0; font-size: 0.84rem;">
-                  +{(g.member_count ?? g.files.length) - g.files.length} {id.plan.moreFiles}
+                  +{(g.member_count ?? g.files.length) - g.files.length} {$t.plan.moreFiles}
                 </p>
               {/if}
               {#if g.member_ids}
-                <div class="row" aria-label={id.plan.memberPages}>
-                  <button class="ghost" disabled={paging || !g.member_previous?.length} on:click={() => memberPage(g, false)}>{id.plan.previousPage}</button>
-                  <button class="ghost" disabled={paging || g.member_next == null} on:click={() => memberPage(g, true)}>{id.plan.nextPage}</button>
+                <div class="row" aria-label={$t.plan.memberPages}>
+                  <button class="ghost" disabled={paging || !g.member_previous?.length} on:click={() => memberPage(g, false)}>{$t.plan.previousPage}</button>
+                  <button class="ghost" disabled={paging || g.member_next == null} on:click={() => memberPage(g, true)}>{$t.plan.nextPage}</button>
                 </div>
               {/if}
             </div>
@@ -511,24 +512,24 @@
   <div class="card">
     <div class="row" style="justify-content: space-between; align-items: center; margin-bottom: 12px;">
       <div class="row" style="gap: 8px;">
-        <button class="ghost" on:click={() => toggleAll(true)}>{id.plan.selectAll}</button>
-        <button class="ghost" on:click={() => toggleAll(false)}>{id.plan.deselectAll}</button>
+        <button class="ghost" on:click={() => toggleAll(true)}>{$t.plan.selectAll}</button>
+        <button class="ghost" on:click={() => toggleAll(false)}>{$t.plan.deselectAll}</button>
       </div>
       {#if visibleActions.length > 0}
         <span class="muted">
-          {id.plan.showing} {renderedActions.length} {id.plan.of} {visibleActions.length} {id.plan.actionsTotal}
+          {$t.plan.showing} {renderedActions.length} {$t.plan.of} {visibleActions.length} {$t.plan.actionsTotal}
         </span>
       {/if}
     </div>
     {#if $plan.catalog}
-      <div class="row" aria-label={id.plan.actionPages}>
-        <button class="ghost" disabled={paging || actionPrevious.length === 0} on:click={() => actionPage(false)}>{id.plan.previousPage}</button>
-        <button class="ghost" disabled={paging || $plan.action_next == null} on:click={() => actionPage(true)}>{id.plan.nextPage}</button>
+      <div class="row" aria-label={$t.plan.actionPages}>
+        <button class="ghost" disabled={paging || actionPrevious.length === 0} on:click={() => actionPage(false)}>{$t.plan.previousPage}</button>
+        <button class="ghost" disabled={paging || $plan.action_next == null} on:click={() => actionPage(true)}>{$t.plan.nextPage}</button>
       </div>
     {/if}
 
     {#if visibleActions.length === 0}
-      <p class="muted">{id.plan.empty}</p>
+      <p class="muted">{$t.plan.empty}</p>
     {:else}
       <div
         class="virtual-actions-viewport"
@@ -572,17 +573,17 @@
   {/if}
 
   {#if confirming}
-    <div class="card" role="alertdialog" aria-label={id.plan.confirmTitle}>
-      <h2>{id.plan.confirmTitle}</h2>
-      <p>{id.plan.confirmBody}</p>
+    <div class="card" role="alertdialog" aria-label={$t.plan.confirmTitle}>
+      <h2>{$t.plan.confirmTitle}</h2>
+      <p>{$t.plan.confirmBody}</p>
       <div class="row">
-        <button class="primary" on:click={onApply}>{id.plan.confirmYes}</button>
-        <button class="ghost" on:click={() => (confirming = false)}>{id.plan.confirmNo}</button>
+        <button class="primary" on:click={onApply}>{$t.plan.confirmYes}</button>
+        <button class="ghost" on:click={() => (confirming = false)}>{$t.plan.confirmNo}</button>
       </div>
     </div>
   {:else}
-    <button class="primary" on:click={onApply}>{id.plan.apply}</button>
+    <button class="primary" on:click={onApply}>{$t.plan.apply}</button>
   {/if}
 {:else}
-  <div class="card"><p class="muted">{id.plan.empty}</p></div>
+  <div class="card"><p class="muted">{$t.plan.empty}</p></div>
 {/if}

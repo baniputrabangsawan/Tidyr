@@ -3,7 +3,7 @@
   import { fade, fly } from "svelte/transition";
   import { api, formatBytes, isTauri } from "./lib/api";
   import type { SessionInfo } from "./lib/api";
-  import { id } from "./lib/i18n/id";
+  import { t } from "./lib/i18n";
   import {
     screen,
     scanOutcome,
@@ -53,7 +53,7 @@
       // Purge expired quarantine on startup and report results
       const report = await api.purgeQuarantine($settings?.retention_days ?? 30);
       if (report && report.count > 0) {
-        purgeNotice = `${report.count} ${id.history.purgedNotice} (${formatBytes(report.bytes)})`;
+        purgeNotice = `${report.count} ${$t.history.purgedNotice} (${formatBytes(report.bytes)})`;
       }
       // Check for interrupted crash sessions
       const crashed = await api.interruptedSessions();
@@ -93,7 +93,7 @@
       }
       interruptedSessions = [];
       showRecoveryModal = false;
-      purgeNotice = id.history.recoverySuccess;
+      purgeNotice = $t.history.recoverySuccess;
     } catch (e) {
       recoveryError = String(e);
     }
@@ -111,7 +111,7 @@
         await update.downloadAndInstall();
       }
     } catch (e) {
-      purgeNotice = `${id.common.error}: ${String(e)}`;
+      purgeNotice = `${$t.common.error}: ${String(e)}`;
     }
   }
 
@@ -132,11 +132,13 @@
 
   $: if ($settings) applyTheme($settings.theme);
 
-  const tabs: Array<{ id: typeof $screen; label: string }> = [
-    { id: "home", label: id.nav.home },
-    { id: "plan", label: id.nav.plan },
-    { id: "history", label: id.nav.history },
-    { id: "settings", label: id.nav.settings },
+  // Reactive, not `const`: a const captured the labels once at init, so the
+  // navigation stayed in the startup language after a switch (F7).
+  $: tabs = [
+    { id: "home" as const, label: $t.nav.home },
+    { id: "plan" as const, label: $t.nav.plan },
+    { id: "history" as const, label: $t.nav.history },
+    { id: "settings" as const, label: $t.nav.settings },
   ];
 </script>
 
@@ -150,8 +152,8 @@
 />
 <header class="topbar">
   <Logo size={32} alt="Tidyr" />
-  <h1>{id.appName}</h1>
-  <span class="muted">{id.tagline}</span>
+  <h1>{$t.appName}</h1>
+  <span class="muted">{$t.tagline}</span>
 </header>
 
 {#if !isTauri()}
@@ -161,7 +163,7 @@
     style="margin: 0 0 16px 0; padding: 12px 16px; font-size: 0.9rem; background: var(--accent-soft); border-color: var(--accent-line); box-shadow: none;"
   >
     <span>
-      <strong>{id.previewNoticeTitle}</strong> {id.previewNoticeBody}
+      <strong>{$t.previewNoticeTitle}</strong> {$t.previewNoticeBody}
     </span>
   </div>
 {/if}
@@ -169,16 +171,16 @@
 {#if !$onboarded}
   <main>
     <div class="card" role="dialog" aria-label="Pengenalan">
-      <h2>{id.onboarding[onboardStep].title}</h2>
-      <p>{id.onboarding[onboardStep].body}</p>
+      <h2>{$t.onboarding[onboardStep].title}</h2>
+      <p>{$t.onboarding[onboardStep].body}</p>
       <div class="row">
-        {#if onboardStep < id.onboarding.length - 1}
+        {#if onboardStep < $t.onboarding.length - 1}
           <button class="primary" on:click={() => (onboardStep += 1)}>
-            {id.onboardingNext}
+            {$t.onboardingNext}
           </button>
         {:else}
           <button class="primary" on:click={markOnboarded}>
-            {id.onboardingStart}
+            {$t.onboardingStart}
           </button>
         {/if}
       </div>
@@ -199,14 +201,14 @@
   <main>
     {#if updateBanner}
       <div class="card" role="alert" style="margin-bottom: 12px; border-left: 4px solid var(--accent, #3182ce);">
-        <h3>{id.settings.updateAvailable}: v{updateBanner.version}</h3>
+        <h3>{$t.settings.updateAvailable}: v{updateBanner.version}</h3>
         {#if updateBanner.body}
           <p class="muted" style="margin-top: 4px;">{updateBanner.body}</p>
         {/if}
         <div class="row" style="margin-top: 10px; gap: 8px;">
-          <button class="primary" on:click={installUpdate}>{id.settings.updateNow}</button>
-          <button class="ghost" on:click={() => (updateBanner = null)}>{id.settings.updateLater}</button>
-          <button class="ghost" on:click={skipThisVersion}>{id.settings.updateSkip}</button>
+          <button class="primary" on:click={installUpdate}>{$t.settings.updateNow}</button>
+          <button class="ghost" on:click={() => (updateBanner = null)}>{$t.settings.updateLater}</button>
+          <button class="ghost" on:click={skipThisVersion}>{$t.settings.updateSkip}</button>
         </div>
       </div>
     {/if}
@@ -214,14 +216,14 @@
     {#if purgeNotice}
       <div class="card" role="status" style="margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center;">
         <span>{purgeNotice}</span>
-        <button class="ghost" on:click={() => (purgeNotice = "")}>{id.common.close}</button>
+        <button class="ghost" on:click={() => (purgeNotice = "")}>{$t.common.close}</button>
       </div>
     {/if}
 
     {#if showRecoveryModal && interruptedSessions.length > 0}
-      <div class="card" role="alertdialog" aria-label={id.history.crashTitle} style="margin-bottom: 16px;">
-        <h2>{id.history.crashTitle}</h2>
-        <p>{id.history.crashBody}</p>
+      <div class="card" role="alertdialog" aria-label={$t.history.crashTitle} style="margin-bottom: 16px;">
+        <h2>{$t.history.crashTitle}</h2>
+        <p>{$t.history.crashBody}</p>
         <ul>
           {#each interruptedSessions as s}
             <li><strong>{s.label}</strong> ({s.started_at}) — {s.files_moved} dipindah, {s.files_quarantined} dikarantina</li>
@@ -231,8 +233,8 @@
           <p class="error" role="alert">{recoveryError}</p>
         {/if}
         <div class="row" style="margin-top: 12px; gap: 8px;">
-          <button class="primary" on:click={rollbackAllInterrupted}>{id.history.recoveryRollbackAll}</button>
-          <button class="ghost" on:click={dismissRecovery}>{id.history.recoveryLater}</button>
+          <button class="primary" on:click={rollbackAllInterrupted}>{$t.history.recoveryRollbackAll}</button>
+          <button class="ghost" on:click={dismissRecovery}>{$t.history.recoveryLater}</button>
         </div>
       </div>
     {/if}

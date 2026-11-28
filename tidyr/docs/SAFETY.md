@@ -177,6 +177,20 @@ Tauri shell and the CLI inherit them automatically.
   cancellation without creating an output, symlink identity, URI rejection,
   quarantine-root purge containment, and streaming short reads/writes.
 
+## Language switching
+
+- Strings come from one reactive store, so switching language re-renders the
+  current screen instead of only affecting the next launch.
+- A captured (`const`) label list is a defect: it silently froze the startup
+  language in navigation and tab labels, which is now covered by a regression.
+- Any missing or unsupported stored language falls back to Indonesian rather
+  than rendering blank labels.
+- Enforced by `ui/tests/i18n.test.mjs`: `language normalisation falls back to Indonesian for unknown values`,
+  `switching language changes the actual strings a screen renders`,
+  `English is complete for every key Indonesian defines`,
+  `a rendered screen shows English text after switching`,
+  `the navigation labels are derived from the active dictionary`.
+
 ## Storage summaries
 
 - Category totals are derived by one aggregate over the existing scan rows, so

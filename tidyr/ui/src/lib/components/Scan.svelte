@@ -2,12 +2,12 @@
   import { onMount, onDestroy } from "svelte";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { api, formatBytes, isTauri } from "../api";
-  import { id } from "../i18n/id";
+  import { t } from "../i18n";
   import { screen, scanOutcome } from "../store";
 
   let files = 0;
   let bytes = 0;
-  let phase: string = id.scan.phase_scan;
+  let phase: string = $t.scan.phase_scan;
   let hashing = false;
   let hashedDone = 0;
   let hashedTotal = 0;
@@ -44,9 +44,9 @@
         bytes = e.payload.bytes;
         if (e.payload.phase === "mencari-duplikat") {
           hashing = true;
-          phase = id.scan.phase_hash;
+          phase = $t.scan.phase_hash;
         } else {
-          phase = id.scan.phase_scan;
+          phase = $t.scan.phase_scan;
         }
       },
     );
@@ -55,7 +55,7 @@
       "tidyr://hash-progress",
       (e) => {
         hashing = true;
-        phase = id.scan.phase_hash;
+        phase = $t.scan.phase_hash;
         hashedDone = e.payload.files;
         hashedTotal = e.payload.bytes;
         now = performance.now();
@@ -75,14 +75,14 @@
   }
 
   function fmtEta(s: number): string {
-    if (s < 60) return `±${Math.max(1, Math.round(s))} ${id.scan.seconds}`;
+    if (s < 60) return `±${Math.max(1, Math.round(s))} ${$t.scan.seconds}`;
     const m = Math.floor(s / 60);
-    return `±${m} ${id.scan.minutes}`;
+    return `±${m} ${$t.scan.minutes}`;
   }
 </script>
 
 <div class="card" role="status" aria-live="polite">
-  <h2>{id.scan.title}</h2>
+  <h2>{$t.scan.title}</h2>
   <p>{phase}…</p>
 
   <!-- Informative counter, not a generic spinner -->
@@ -92,24 +92,24 @@
     </div>
     <p class="muted" style="margin-top: 8px;">
       {hashedDone.toLocaleString("id-ID")} / {hashedTotal.toLocaleString("id-ID")}
-      {id.scan.hashed}
-      {#if showEta}· {id.scan.remaining} {fmtEta(etaSecs)}{/if}
+      {$t.scan.hashed}
+      {#if showEta}· {$t.scan.remaining} {fmtEta(etaSecs)}{/if}
     </p>
   {:else if files > 0}
     <p class="muted" style="margin-top: 8px;">
-      {files.toLocaleString("id-ID")} {id.scan.files}
+      {files.toLocaleString("id-ID")} {$t.scan.files}
       {#if bytes > 0}· {formatBytes(bytes)}{/if}
     </p>
   {:else}
-    <p class="muted" style="margin-top: 8px;">{id.scan.starting}</p>
+    <p class="muted" style="margin-top: 8px;">{$t.scan.starting}</p>
   {/if}
 
   {#if $scanOutcome}
     <p class="muted">
-      {$scanOutcome.unreadable_count} {id.scan.unreadable} ·
-      {$scanOutcome.symlink_count} {id.scan.symlinks} ·
-      {$scanOutcome.empty_count} {id.scan.emptyFiles}
+      {$scanOutcome.unreadable_count} {$t.scan.unreadable} ·
+      {$scanOutcome.symlink_count} {$t.scan.symlinks} ·
+      {$scanOutcome.empty_count} {$t.scan.emptyFiles}
     </p>
   {/if}
-  <button class="ghost" on:click={cancel} style="margin-top: 6px;">{id.scan.cancel}</button>
+  <button class="ghost" on:click={cancel} style="margin-top: 6px;">{$t.scan.cancel}</button>
 </div>
