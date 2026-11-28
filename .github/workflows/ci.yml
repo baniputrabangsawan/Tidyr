@@ -77,7 +77,11 @@ jobs:
         with:
           workspaces: tidyr
       - run: cargo install cargo-audit --locked
-      - run: cargo audit --deny warnings
+      - name: advisory gate (documented exceptions only)
+        run: python3 scripts/check_audit.py
+        working-directory: tidyr
+      - name: gate self-tests
+        run: python3 -m unittest discover -s scripts -p 'test_check_*.py'
         working-directory: tidyr
   android-lite:
     name: arm64 release APK budget

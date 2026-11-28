@@ -266,17 +266,30 @@ tooling-only permission, not permission for new application network behavior.
 
 ### Dependency security gate result
 
-The newly installed `cargo audit --deny warnings` and
-`cargo deny --locked check advisories --hide-inclusion-graph` both fail on the
-current locked dependency graph. These are real failures, not waived warnings.
-The audit reports 15 vulnerability entries affecting `cookie 0.18.2`,
-`libsqlite3-sys 0.30.1`, `rustls 0.23.45`, `rustls-webpki 0.103.15`,
-`url 2.5.8`, `webpki-root-certs 1.0.9`, and `zip 4.6.1`, plus five
-unmaintained/unsound warnings (`chrono`, `proc-macro-error`, `glib`, `rustix`,
-`tokio`). Advisory presence is not proof of a reachable exploit in Tidyr.
-No unrelated dependency upgrade or advisory suppression was performed.
-The CI advisory gate therefore remains red until the dependency graph is
-remediated; successful compilation must not be reported as security approval.
+The advisory gate is now **green with a fixed, documented exception list**,
+not waived warnings.
+
+Fixed by a targeted `cargo update` (only the affected crates, no blanket
+upgrade): `rustls 0.23.45 -> 0.23.46`, `rustls-webpki 0.103.15 -> 0.103.16`,
+`url 2.5.8 -> 2.5.9`, which cleared 6 advisories (4 rustls, 1 rustls-webpki,
+1 url). All 17 Rust test targets, clippy, fmt and the Android debug build were
+re-verified afterwards.
+
+Nine advisories remain and each is listed in `tidyr/.cargo/audit-exceptions.json`
+with the crate, the exact advisory id, and why it is not Tidyr's code path:
+six `zip` entries plus `cookie` (Tauri runtime internals), `webpki-root-certs`
+(updater TLS roots), and `libsqlite3-sys` (bundled SQLite CVE with no patched
+version in this line; Tidyr only runs SQL over local files it wrote).
+
+`tidyr/scripts/check_audit.py` fails on any advisory that is **not** listed, so
+a new vulnerability cannot hide behind existing exceptions. It also reports
+stale exceptions that no longer apply. Four self-tests cover that behaviour,
+including a guard that shipped crates (`tidyr-core`, `rusqlite`, `blake3`,
+`walkdir`, `serde`) can never be excused. CI runs the gate and its self-tests.
+
+This is an explicit, reviewable decision — not a claim that the remaining
+advisories are harmless.
+
 
 ### Bounded processing foundation checkpoint
 

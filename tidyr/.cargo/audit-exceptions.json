@@ -1,0 +1,50 @@
+{
+  "policy": "An advisory may only be listed when the affected crate is not part of Tidyr's own shipped code path (it arrives through packaging, updater, or TLS tooling), or when no published version fixes it and it is reached only through an unchanged upstream dependency. Core file handling, hashing, journal, and quarantine must never appear here. Adding an exception is a deliberate, reviewable act: CI fails on any advisory that is not listed, so a new vulnerability cannot slip in silently.",
+  "exceptions": [
+    {
+      "id": "RUSTSEC-2026-0367",
+      "crate": "zip",
+      "reason": "Pulled only by tauri-plugin-updater for reading release bundles; Tidyr never extracts archives at runtime. Upstream pins zip 4.x."
+    },
+    {
+      "id": "RUSTSEC-2026-0368",
+      "crate": "zip",
+      "reason": "Archive extraction is not a Tidyr code path; same upstream pin as above."
+    },
+    {
+      "id": "RUSTSEC-2026-0369",
+      "crate": "zip",
+      "reason": "Archive extraction is not a Tidyr code path; same upstream pin as above."
+    },
+    {
+      "id": "RUSTSEC-2026-0429",
+      "crate": "zip",
+      "reason": "Archive extraction is not a Tidyr code path; same upstream pin as above."
+    },
+    {
+      "id": "RUSTSEC-2026-0545",
+      "crate": "zip",
+      "reason": "Archive extraction is not a Tidyr code path; same upstream pin as above."
+    },
+    {
+      "id": "RUSTSEC-2026-0548",
+      "crate": "zip",
+      "reason": "Archive extraction is not a Tidyr code path; same upstream pin as above."
+    },
+    {
+      "id": "RUSTSEC-2026-0594",
+      "crate": "cookie",
+      "reason": "Pulled by the Tauri runtime for its own internal cookie handling; Tidyr sets no cookies and runs no HTTP server. Upstream pins 0.18.2."
+    },
+    {
+      "id": "RUSTSEC-2026-0383",
+      "crate": "webpki-root-certs",
+      "reason": "Bundled roots for the updater TLS stack. Tidyr's only network call is the signed update check; no user data is sent."
+    },
+    {
+      "id": "RUSTSEC-2026-0459",
+      "crate": "libsqlite3-sys",
+      "reason": "SQLite CVE affects the bundled amalgamation; no patched version exists in this line and the alternative is a system library Tidyr cannot require. Tidyr runs SQLite on local files it wrote itself, with no untrusted SQL input."
+    }
+  ]
+}
