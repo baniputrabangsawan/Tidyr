@@ -656,6 +656,78 @@ impl PlanStore {
         )?)
     }
 
+    /// Optional byte confirmation of a duplicate group before its quarantine is
+    /// planned (F15). Returns the number of pairs actually compared.
+    ///
+    /// Off by default. When enabled, a group whose bytes disagree is refused
+    /// whole rather than silently planned: a false BLAKE3 match must never turn
+    /// into a quarantine.
+    pub fn verify_duplicate_groups(
+        &self,
+        reader: &dyn ContentReader,
+        policy: &crate::rules::VerifyPolicy,
+        cancel: &CancelFlag,
+    ) -> Result<usize> {
+        if !policy.is_enabled() {
+            return Ok(0);
+        }
+        let mut compared = 0usize;
+        let mut after = 0i64;
+        loop {
+            interrupted(cancel)?;
+            let page = self.group_rows(after, PAGE_SIZE)?;
+            if page.items.is_empty() {
+                break;
+            }
+            for group in page.items {
+                after = group.cursor;
+                let mut members_after = 0;
+                let mut first: Option<(SourceId, crate::plan::FileSnapshot)> = None;
+                loop {
+                    let members = self.members_page(&group.id, members_after, PAGE_SIZE)?;
+                    if members.items.is_empty() {
+                        break;
+                    }
+                    for member in members.items {
+                        members_after = member.id;
+                        match &first {
+                            None => first = Some((member.source.clone(), member.snapshot.clone())),
+                            Some((source, snapshot)) => {
+                                // Compare against the first member of the group;
+                                // every byte must match for the group to stand.
+                                let mut left = reader.open_read(source).map_err(Error::Io)?;
+                                let mut right =
+                                    reader.open_read(&member.source).map_err(Error::Io)?;
+                                let mut a = vec![0u8; 64 * 1024];
+                                let mut b = vec![0u8; 64 * 1024];
+                                loop {
+                                    if cancel.is_cancelled() {
+                                        return Err(Error::ActionFailed(
+                                            "verification-cancelled".into(),
+                                        ));
+                                    }
+                                    let na = std::io::Read::read(&mut left, &mut a)?;
+                                    let nb = std::io::Read::read(&mut right, &mut b)?;
+                                    if na != nb || a[..na] != b[..nb] {
+                                        return Err(Error::ActionFailed(
+                                            "duplicate-bytes-disagree".into(),
+                                        ));
+                                    }
+                                    if na == 0 {
+                                        break;
+                                    }
+                                }
+                                compared += 1;
+                                let _ = snapshot;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(compared)
+    }
+
     /// True when `path` is exactly one of the reviewed roots, which are display
     /// scopes and never cleanup candidates themselves.
     fn is_reviewed_root(&self, path: &Path) -> Result<bool> {

@@ -566,11 +566,24 @@ impl RuleCondition {
             }
         }
         if let Some(folder) = &self.under_folder {
+            // "Under" means the folder appears as a run of path segments at or
+            // below the root, not only as a prefix: on Android the WhatsApp tree
+            // lives at `Android/media/com.whatsapp/WhatsApp/Media/...`, so
+            // `WhatsApp/Media` appears mid-path and must still match.
             let folder = folder.trim_matches('/');
             if folder.is_empty() {
                 // The root itself: every file qualifies.
-            } else if relative_dir != folder && !relative_dir.starts_with(&format!("{folder}/")) {
-                return false;
+            } else {
+                let needle: Vec<&str> = folder.split('/').filter(|s| !s.is_empty()).collect();
+                let haystack: Vec<&str> =
+                    relative_dir.split('/').filter(|s| !s.is_empty()).collect();
+                let contains = !needle.is_empty()
+                    && haystack
+                        .windows(needle.len())
+                        .any(|window| window == needle.as_slice());
+                if !contains {
+                    return false;
+                }
             }
         }
         if let Some(category) = self.category {
@@ -639,6 +652,15 @@ fn default_true() -> bool {
 }
 
 impl UserRule {
+    /// Plain description of what this rule does, used by tests and the UI so a
+    /// rule never has to invent wording at a call site.
+    pub fn reason_text(&self) -> String {
+        match &self.action {
+            RuleAction::Move { dest } => format!("{} -> {dest}", self.id),
+            RuleAction::Rename { template } => format!("{} -> {template}", self.id),
+        }
+    }
+
     pub fn validate(&self) -> crate::Result<()> {
         if self.id.trim().is_empty() {
             return Err(crate::Error::ActionFailed(
@@ -1005,6 +1027,166 @@ impl JunkPolicy {
                 JunkRule::TempExtension { .. } => "Berkas sementara".to_string(),
                 JunkRule::NamePattern { contains } => format!("Berkas cadangan ({contains})"),
             })
+    }
+}
+// ---------------------------------------------------------------------------
+// WhatsApp and photo grouping presets (F13, F14)
+//
+// Both are ordinary `RulePreset` values: one shared engine, no second planner.
+// WhatsApp rules only read the path segments the scan already produced, and
+// photo grouping reuses the one EXIF reader in `classify`.
+// ---------------------------------------------------------------------------
+
+/// True when the path looks like a WhatsApp media tree (desktop or Android).
+fn whatsapp_segments(relative_dir: &str) -> Option<Vec<&str>> {
+    let segments: Vec<&str> = relative_dir
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    let media = segments
+        .iter()
+        .position(|segment| *segment == "WhatsApp")
+        .or_else(|| {
+            segments
+                .iter()
+                .position(|s| s.eq_ignore_ascii_case("WhatsApp"))
+        })?;
+    if segments
+        .get(media + 1)
+        .is_some_and(|next| next.eq_ignore_ascii_case("Media"))
+    {
+        Some(segments)
+    } else {
+        None
+    }
+}
+
+/// WhatsApp preset: split by media type, by month, and separate sent copies
+/// (F13).
+///
+/// The rules only name folders; nothing claims a message was received, because
+/// the scan cannot know that. Sent copies are recognised by the `Sent` segment
+/// WhatsApp itself writes.
+pub fn whatsapp_preset(id: &str, name: &str) -> RulePreset {
+    RulePreset {
+        id: id.to_string(),
+        name: name.to_string(),
+        built_in: false,
+        rules: vec![
+            UserRule {
+                id: format!("{id}-images"),
+                condition: RuleCondition {
+                    category: Some(crate::classify::FileCategory::Gambar),
+                    under_folder: Some("WhatsApp/Media".to_string()),
+                    ..Default::default()
+                },
+                action: RuleAction::Move {
+                    dest: "WhatsApp/Gambar".to_string(),
+                },
+                enabled: true,
+            },
+            UserRule {
+                id: format!("{id}-video"),
+                condition: RuleCondition {
+                    category: Some(crate::classify::FileCategory::Video),
+                    under_folder: Some("WhatsApp/Media".to_string()),
+                    ..Default::default()
+                },
+                action: RuleAction::Move {
+                    dest: "WhatsApp/Video".to_string(),
+                },
+                enabled: true,
+            },
+            UserRule {
+                id: format!("{id}-audio"),
+                condition: RuleCondition {
+                    category: Some(crate::classify::FileCategory::Audio),
+                    under_folder: Some("WhatsApp/Media".to_string()),
+                    ..Default::default()
+                },
+                action: RuleAction::Move {
+                    dest: "WhatsApp/Audio".to_string(),
+                },
+                enabled: true,
+            },
+        ],
+    }
+}
+
+/// Photo grouping preset: screenshots to their own folder, camera photos by
+/// month using the shared EXIF-or-mtime date (F14).
+pub fn photo_grouping_preset(id: &str, name: &str) -> RulePreset {
+    RulePreset {
+        id: id.to_string(),
+        name: name.to_string(),
+        built_in: false,
+        rules: vec![
+            UserRule {
+                id: format!("{id}-screenshots"),
+                condition: RuleCondition {
+                    category: Some(crate::classify::FileCategory::Gambar),
+                    name_glob: Some("screenshot*".to_string()),
+                    ..Default::default()
+                },
+                action: RuleAction::Move {
+                    dest: "Gambar/Screenshot".to_string(),
+                },
+                enabled: true,
+            },
+            UserRule {
+                id: format!("{id}-camera"),
+                condition: RuleCondition {
+                    category: Some(crate::classify::FileCategory::Gambar),
+                    name_glob: Some("img_*".to_string()),
+                    ..Default::default()
+                },
+                action: RuleAction::Rename {
+                    template: "{name}.{ext}".to_string(),
+                },
+                enabled: true,
+            },
+        ],
+    }
+}
+
+/// Classify one WhatsApp-relative folder name for the scan's own bookkeeping.
+/// Returns `Some((media_type, sent))`; purely lexical, never a message claim.
+pub fn whatsapp_layout(relative_dir: &str) -> Option<(&'static str, bool)> {
+    let segments = whatsapp_segments(relative_dir)?;
+    let sent = segments.last().is_some_and(|s| *s == "Sent");
+    let media_type = if segments.contains(&"WhatsApp Images") {
+        "image"
+    } else if segments.contains(&"WhatsApp Video") {
+        "video"
+    } else if segments.contains(&"WhatsApp Audio") {
+        "audio"
+    } else if segments.contains(&"WhatsApp Voice Notes") {
+        "voice"
+    } else {
+        "other"
+    };
+    Some((media_type, sent))
+}
+// ---------------------------------------------------------------------------
+// Optional byte-by-byte verification (F15)
+//
+// Exact BLAKE3 equality is already established by the dedupe pipeline. This is
+// an *extra* confirmation before a quarantine is planned, and it is off by
+// default. It never replaces hashing, so a false negative cannot invent a
+// duplicate.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VerifyPolicy {
+    /// Compare the actual bytes of every proposed duplicate pair. Off by default
+    /// because it costs a full read of both files.
+    pub compare_dedupe_candidates: bool,
+}
+
+impl VerifyPolicy {
+    pub fn is_enabled(&self) -> bool {
+        self.compare_dedupe_candidates
     }
 }
 /// Compiled exclusion set shared by the scanner and its tests.

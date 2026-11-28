@@ -177,6 +177,27 @@ Tauri shell and the CLI inherit them automatically.
   cancellation without creating an output, symlink identity, URI rejection,
   quarantine-root purge containment, and streaming short reads/writes.
 
+## WhatsApp, photo grouping, and byte verification
+
+- WhatsApp and photo presets are ordinary rule presets, so they pass through the
+  same validation, journal, keeper check, and undo path as any other rule.
+- WhatsApp classification reads path segments only; no rule or label claims a
+  message was received.
+- A folder condition matches a run of path segments anywhere below the root,
+  which is what Android's `Android/media/.../WhatsApp/Media` layout requires.
+- Byte verification is off by default, streams with cancellation, and refuses a
+  disagreeing group instead of planning it; it supplements BLAKE3 and never
+  replaces it.
+- Enforced by `tests/grouping_rules.rs`: `whatsapp_layout_reads_only_path_segments`,
+  `the_whatsapp_preset_splits_by_media_type`,
+  `no_whatsapp_rule_claims_a_message_was_received`,
+  `the_photo_preset_separates_screenshots_into_their_own_folder`,
+  `the_photo_preset_only_targets_images`,
+  `verification_is_off_by_default_and_compares_nothing`,
+  `enabling_verification_confirms_real_duplicate_pairs`,
+  `a_group_whose_bytes_disagree_is_refused_not_planned`,
+  `verification_can_be_cancelled_mid_comparison`.
+
 ## Exports and logging
 
 - A report contains the user's own paths because that is what they asked to
