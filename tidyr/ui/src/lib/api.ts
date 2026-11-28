@@ -430,9 +430,9 @@ export const api = {
     if (isTauri()) return invoke<string>("validate_folder", { path });
     return path;
   },
-  scanFolder: async (path: string, mode: string): Promise<ScanOutcome> => {
+  scanFolder: async (path: string, mode: string, paths?: string[]): Promise<ScanOutcome> => {
     if (isTauri()) {
-      const result = await invoke<ScanOutcome & { next: number | null }>("scan_folder_cmd", { path, mode });
+      const result = await invoke<ScanOutcome & { next: number | null }>("scan_folder_cmd", { path, mode, paths });
       return { ...result, plan: { ...result.plan, catalog: true, action_next: result.next } };
     }
     await delay(600);

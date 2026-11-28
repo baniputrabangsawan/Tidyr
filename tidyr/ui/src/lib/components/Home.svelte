@@ -6,6 +6,9 @@
   import { screen, scanOutcome, plan, settings } from "../store";
 
   let folder = "";
+  // F4: additional folders scanned together with `folder`. Empty means the
+  // single-folder behaviour this screen had before.
+  let extraFolders: string[] = [];
   let mode: "by-type" | "by-date" = "by-type";
   let error = "";
   let busy = false;
@@ -58,6 +61,7 @@
           dragOver = false;
           if (event.payload.paths.length > 0) {
             folder = event.payload.paths[0];
+            extraFolders = event.payload.paths.slice(1);
             error = "";
           }
         }
@@ -106,7 +110,13 @@
       const valid = await api.validateFolder(folder);
       await rememberFolder(valid);
       screen.set("scan");
-      const outcome = await api.scanFolder(valid, mode);
+      const extra: string[] = [];
+      for (const candidate of extraFolders) {
+        // Validate each extra folder: a protected path is refused, never
+        // silently skipped as if it had been scanned.
+        extra.push(await api.validateFolder(candidate));
+      }
+      const outcome = await api.scanFolder(valid, mode, extra.length ? extra : undefined);
       let currentScreen: string = "";
       const unsub = screen.subscribe((s) => (currentScreen = s));
       unsub();
@@ -239,5 +249,10 @@
   >
     <span class="dropzone-title">{id.home.chooseFolder}</span>
     <span class="dropzone-hint">{id.home.dropHint}</span>
+    {#if extraFolders.length > 0}
+      <span class="dropzone-hint">
+        {extraFolders.length} {id.home.extraFolders}
+      </span>
+    {/if}
   </div>
 </section>

@@ -177,6 +177,20 @@ Tauri shell and the CLI inherit them automatically.
   cancellation without creating an output, symlink identity, URI rejection,
   quarantine-root purge containment, and streaming short reads/writes.
 
+## Multi-folder scans
+
+- Several folders scan into one catalog with the existing dedupe engine, so a
+  duplicate group may span folders and still keeps exactly one file.
+- Roots must be distinct and must not nest; an overlapping root would count one
+  file twice and make the planner treat a single file as two.
+- Every reviewed root is recorded; mutations stay bounded to those roots, and
+  organization resolves each file's own root instead of the display root.
+- Enforced by `tests/multi_root.rs`: `duplicates_across_folders_form_one_group_with_a_keeper`,
+  `nested_or_duplicated_roots_are_refused`, `every_root_is_recorded_and_bounds_ownership`,
+  `organizing_uses_each_files_own_root`,
+  `duplicate_actions_never_span_two_roots_incorrectly`,
+  `a_single_root_plan_reports_exactly_that_root`.
+
 ## Scanner exclusions
 
 - Exclusions are lexical only: folder prefixes match the canonical path, and

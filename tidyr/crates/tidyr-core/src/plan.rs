@@ -187,7 +187,13 @@ pub struct DirectorySnapshot {
 /// reads the filesystem (plus the hash cache).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Plan {
+    /// Display/preview root: the first reviewed folder, or the common ancestor
+    /// of every reviewed folder. Actions may live under any of `roots`.
     pub root: PathBuf,
+    /// Every folder this plan was reviewed against (F4). `serde(default)` keeps
+    /// older persisted plans readable.
+    #[serde(default)]
+    pub roots: Vec<PathBuf>,
     pub actions: Vec<PlanAction>,
     pub dup_groups: Vec<PlanDupGroup>,
     pub summary: PlanSummary,

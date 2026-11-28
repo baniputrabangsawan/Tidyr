@@ -143,6 +143,7 @@ export const id = {
   home: {
     chooseFolder: "Pilih folder lain",
     dropHint: "Seret folder ke sini, atau klik untuk memilih",
+    extraFolders: "folder lain ikut dipindai bersama",
     analyze: "Analisis",
     mode: "Mode merapikan",
     modeByType: "Berdasarkan jenis",

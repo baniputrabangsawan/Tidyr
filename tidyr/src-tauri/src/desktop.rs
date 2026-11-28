@@ -146,11 +146,26 @@ async fn scan_folder_cmd(
     state: State<'_, TaskState>,
     path: String,
     mode: String,
+    paths: Option<Vec<String>>,
 ) -> Result<ScanOutcome, String> {
     let _lease = TaskLease::acquire(&state)?;
     let dir = app_data_dir(&app)?;
-    let root = safety::check_scan_root(std::path::Path::new(&path), &dir)
-        .map_err(|_| "Folder ini dilindungi sistem dan tidak bisa dirapikan.".to_string())?;
+    // F4: an explicit list scans several folders into one catalog. Every folder
+    // is validated independently, so one protected path cannot smuggle others.
+    let requested: Vec<String> = match paths {
+        Some(list) if !list.is_empty() => list,
+        _ => vec![path],
+    };
+    let mut checked = Vec::with_capacity(requested.len());
+    for candidate in &requested {
+        checked.push(
+            safety::check_scan_root(std::path::Path::new(candidate), &dir).map_err(|_| {
+                "Folder ini dilindungi sistem dan tidak bisa dirapikan.".to_string()
+            })?,
+        );
+    }
+    let roots = checked.clone();
+    let root = checked.remove(0);
     let organize_mode = match mode.as_str() {
         "by-date" => rules::OrganizeMode::ByDate,
         _ => rules::OrganizeMode::ByType,
@@ -206,16 +221,13 @@ async fn scan_folder_cmd(
         let mut store =
             catalog::PlanStore::open(&dir.join("cache.db")).map_err(|e| e.to_string())?;
         store.set_resource_policy(policy);
-        let source = tidyr_core::source::SourceId::from(root.clone());
+        let sources: Vec<tidyr_core::source::SourceId> = roots
+            .iter()
+            .cloned()
+            .map(tidyr_core::source::SourceId::from)
+            .collect();
         let counts = store
-            .scan_with_exclusions(
-                &FsBackend,
-                tidyr_core::backend::ListingRoot::Directory(&source),
-                &exclusions,
-                &progress,
-                &cancel,
-                &|_| true,
-            )
+            .scan_many(&FsBackend, &sources, &exclusions, &progress, &cancel)
             .map_err(|e| {
                 if cancel.is_cancelled() {
                     SCAN_CANCELLED.into()

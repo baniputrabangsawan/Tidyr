@@ -172,7 +172,7 @@ impl PlanStore {
         let conn = cache::open(path)?;
         conn.execute_batch(
             "PRAGMA temp_store=FILE;
-             CREATE TABLE IF NOT EXISTS scan_state (id INTEGER PRIMARY KEY CHECK(id=1), root TEXT NOT NULL, phase TEXT NOT NULL, config TEXT, plan_id TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS scan_state (id INTEGER PRIMARY KEY CHECK(id=1), root TEXT NOT NULL, phase TEXT NOT NULL, config TEXT, plan_id TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL DEFAULT 0, roots TEXT NOT NULL DEFAULT '');
              CREATE TABLE IF NOT EXISTS scan_entries (
                id INTEGER PRIMARY KEY, source_key TEXT NOT NULL UNIQUE, source TEXT NOT NULL,
                path TEXT NOT NULL, file TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL,
@@ -201,6 +201,7 @@ impl PlanStore {
             // INTEGER affinity: review paging orders by this column, so its
             // numeric type must survive migration of an existing catalog.
             ("scan_actions", "mtime", "INTEGER"),
+            ("scan_state", "roots", "TEXT DEFAULT ''"),
         ] {
             let probe = format!("SELECT {column} FROM {table} LIMIT 0");
             if conn.prepare(&probe).is_err() {
@@ -240,29 +241,178 @@ impl PlanStore {
         progress: &ScanProgress,
         cancel: &CancelFlag,
     ) -> Result<ScanCounts> {
+        self.scan_many(
+            backend,
+            roots,
+            &crate::rules::Exclusions::default(),
+            progress,
+            cancel,
+        )
+    }
+
+    /// Scan several folders into one catalog (F4).
+    ///
+    /// Folders must not nest: an overlapping root would double-count its files
+    /// and make the duplicate planner treat one file as two. The first root is
+    /// kept as the display root; every root is recorded so mutations stay
+    /// bounded to reviewed folders.
+    pub fn scan_many<B: FileBackend>(
+        &self,
+        backend: &B,
+        roots: &[SourceId],
+        exclusions: &crate::rules::Exclusions,
+        progress: &ScanProgress,
+        cancel: &CancelFlag,
+    ) -> Result<ScanCounts> {
+        if roots.is_empty() {
+            return Err(Error::ActionFailed("scan-roots-empty".into()));
+        }
+        exclusions.validate()?;
+        let mut canonical_roots: Vec<PathBuf> = Vec::with_capacity(roots.len());
+        for root in roots {
+            let SourceId::Path { path } = root else {
+                return Err(Error::ActionFailed(
+                    "multi-root-scan-requires-filesystem-folders".into(),
+                ));
+            };
+            let canonical = crate::safety::canonicalize_best_effort(path);
+            if canonical_roots.contains(&canonical) {
+                return Err(Error::ActionFailed("scan-roots-must-be-distinct".into()));
+            }
+            if canonical_roots
+                .iter()
+                .any(|other| other.starts_with(&canonical) || canonical.starts_with(other))
+            {
+                return Err(Error::ActionFailed("scan-roots-must-not-nest".into()));
+            }
+            canonical_roots.push(canonical);
+        }
         let tx = self.conn.unchecked_transaction()?;
         tx.execute_batch("DELETE FROM scan_entries; DELETE FROM scan_dirs; DELETE FROM scan_issues; DELETE FROM scan_groups; DELETE FROM scan_actions; DELETE FROM scan_state;")?;
         tx.execute("INSERT INTO scan_state(id,root,phase,plan_id) VALUES(1,'\"\"','scanning',lower(hex(randomblob(16))))",[])?;
         tx.commit()?;
+        let display_root = match roots[0] {
+            SourceId::Path { ref path } => crate::safety::canonicalize_best_effort(path),
+            _ => unreachable!("roots were validated as paths above"),
+        };
+        let recorded = serde_json::to_string(&canonical_roots)?;
+        self.conn.execute(
+            "UPDATE scan_state SET root=?1, roots=?2 WHERE id=1",
+            [serde_json::to_string(&display_root)?, recorded],
+        )?;
+        let excluded_folders = exclusions.folders();
         for root in roots {
             interrupted(cancel)?;
             let entry = backend.metadata(root)?;
             if entry.kind != EntryKind::Directory {
                 return Err(Error::ActionFailed("scan-root-not-directory".into()));
             }
-            let entries = backend.list(ListingRoot::Directory(root), cancel)?;
-            let no_exclusions = crate::rules::Exclusions::default();
+            // Each root's own directory row is the traversal seed; the
+            // recursive loop below walks every descendant exactly once.
+            self.insert_directory(&entry)?;
+            let root_path = crate::safety::canonicalize_best_effort(&entry.file.path);
+            self.conn.execute(
+                "UPDATE scan_dirs SET visited=1 WHERE source_key=?1",
+                [entry.source.key()],
+            )?;
             let filter = ScanFilter {
-                folders: &[],
-                exclusions: &no_exclusions,
-                root: None,
+                folders: &excluded_folders,
+                exclusions,
+                root: Some(&root_path),
             };
+            let entries = backend.list(ListingRoot::Directory(root), cancel)?;
             self.consume_listing(entries, true, &filter, progress, cancel, &|_| true)?;
+        }
+        loop {
+            interrupted(cancel)?;
+            let pending: Option<(i64, String, String)> = self
+                .conn
+                .query_row(
+                    "SELECT id,source,path FROM scan_dirs WHERE visited=0 ORDER BY id LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((id, source, path)) = pending else {
+                break;
+            };
+            let source: SourceId = serde_json::from_str(&source)?;
+            let owner = canonical_roots
+                .iter()
+                .find(|root| {
+                    crate::safety::canonicalize_best_effort(&PathBuf::from(&path)).starts_with(root)
+                })
+                .cloned();
+            match backend.list(ListingRoot::Directory(&source), cancel) {
+                Ok(entries) => {
+                    let filter = ScanFilter {
+                        folders: &excluded_folders,
+                        exclusions,
+                        root: owner.as_deref(),
+                    };
+                    self.consume_listing(entries, true, &filter, progress, cancel, &|_| true)?;
+                }
+                Err(error) => {
+                    self.issue("unreadable", &PathBuf::from(&path), &error.to_string())?;
+                    return Err(error.into());
+                }
+            }
+            self.conn
+                .execute("UPDATE scan_dirs SET visited=1 WHERE id=?1", [id])?;
         }
         interrupted(cancel)?;
         self.conn
             .execute("UPDATE scan_state SET phase='scanned' WHERE id=1", [])?;
         self.counts()
+    }
+
+    /// The reviewed root that contains `path`. Never falls back to the display
+    /// root: a file from another root must be organized inside its own folder.
+    fn owning_root<'a>(roots: &'a [PathBuf], path: &Path) -> Option<&'a Path> {
+        roots
+            .iter()
+            .filter(|root| path.starts_with(root))
+            .max_by_key(|root| root.components().count())
+            .map(PathBuf::as_path)
+    }
+
+    /// Every folder this plan was reviewed against (F4). A legacy single-root
+    /// catalog returns exactly one entry.
+    pub fn roots(&self) -> Result<Vec<PathBuf>> {
+        let (root, joined): (String, String) = self.conn.query_row(
+            "SELECT root,coalesce(roots,'') FROM scan_state WHERE id=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let recorded: Vec<PathBuf> = if joined.is_empty() {
+            Vec::new()
+        } else {
+            serde_json::from_str(&joined)?
+        };
+        if recorded.is_empty() {
+            return Ok(vec![serde_json::from_str(&root)?]);
+        }
+        Ok(recorded)
+    }
+
+    /// True when `path` lives inside one of the reviewed roots. Every mutation
+    /// must be bounded by this, never by the display root alone.
+    pub fn owns(&self, path: &Path) -> Result<bool> {
+        let canonical = crate::safety::canonicalize_best_effort(path);
+        Ok(self
+            .roots()?
+            .iter()
+            .any(|root| canonical.starts_with(crate::safety::canonicalize_best_effort(root))))
+    }
+
+    /// True when `path` is exactly one of the reviewed roots, which are display
+    /// scopes and never cleanup candidates themselves.
+    fn is_reviewed_root(&self, path: &Path) -> Result<bool> {
+        let canonical = crate::safety::canonicalize_best_effort(path);
+        Ok(self
+            .roots()?
+            .iter()
+            .any(|root| crate::safety::canonicalize_best_effort(root) == canonical))
     }
 
     fn require_phase(&self, phase: &str) -> Result<()> {
@@ -890,6 +1040,7 @@ impl PlanStore {
         // outranks a cosmetic move; quarantine-backed intentions (duplicates,
         // empty files) were planned first and therefore win.
         self.build_review_suggestions(root, review, now, cancel)?;
+        let reviewed_roots = self.roots()?;
         let mut after = 0;
         let mut ordinal = 0;
         loop {
@@ -903,8 +1054,11 @@ impl PlanStore {
                 interrupted(cancel)?;
                 after = id;
                 let member = self.member(id)?;
+                let Some(owner) = Self::owning_root(&reviewed_roots, &member.file.path) else {
+                    continue;
+                };
                 if let Some(action) =
-                    plan::organization_action(root, &member.file, mode, rules, now, ordinal + 1)
+                    plan::organization_action(owner, &member.file, mode, rules, now, ordinal + 1)
                 {
                     ordinal += 1;
                     self.insert_action(&action)?;
@@ -1024,7 +1178,7 @@ impl PlanStore {
                 let target = PathBuf::from(destination.unwrap_or(path));
                 let mut parent = target.parent();
                 while let Some(path) = parent {
-                    if path == root || !path.starts_with(root) {
+                    if self.is_reviewed_root(path)? || !self.owns(path)? {
                         break;
                     }
                     tx.prepare_cached("UPDATE scan_dirs SET blocked=1 WHERE path=?1")?
@@ -1207,6 +1361,7 @@ impl PlanStore {
     ) -> Result<PlanPage> {
         let mut plan = Plan {
             root: self.root()?,
+            roots: self.roots()?,
             summary: self.summary()?,
             ..Default::default()
         };
@@ -1702,6 +1857,7 @@ impl PlanStore {
     pub(crate) fn execution_plan(&self, action: &PlanAction) -> Result<Plan> {
         let mut plan = Plan {
             root: self.root()?,
+            roots: self.roots()?,
             ..Default::default()
         };
         if let Some(path) = action.action.target_path() {

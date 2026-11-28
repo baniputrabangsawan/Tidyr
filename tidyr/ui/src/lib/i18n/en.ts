@@ -128,6 +128,7 @@ export const en = {
   home: {
     chooseFolder: "Choose another folder",
     dropHint: "Drag a folder here, or click to choose",
+    extraFolders: "more folders scanned together",
     analyze: "Analyze",
     mode: "Organization mode",
     modeByType: "By type",
