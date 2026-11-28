@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { api, formatBytes } from "../api";
-  import type { CatalogMember, Category, PlanDupGroup, PreviewTree } from "../api";
+  import { api, formatBytes, isTauri } from "../api";
+  import type { CatalogMember, Category, CategoryUsage, PlanDupGroup, PreviewTree } from "../api";
   import { id } from "../i18n/id";
   import { screen, plan, largeBatchApproved } from "../store";
 
@@ -80,6 +80,8 @@
   // match what "Terapkan" would actually do.
   let preview: PreviewTree | null = null;
   let previewRows: Array<{ dir: string; before: number; after: number; changed: boolean }> = [];
+  // F6: storage totals per category, computed from the scan rows.
+  let usage: CategoryUsage[] = [];
   let previewAfter = 0;
   let previewPrevious: number[] = [];
 
@@ -115,7 +117,17 @@
     }
   }
 
-  onMount(async () => { await refreshPages(); await refreshPreview(); });
+  onMount(async () => {
+    await refreshPages();
+    await refreshPreview();
+    if (isTauri()) {
+      try {
+        usage = await api.categoryUsage();
+      } catch (e) {
+        error = String(e);
+      }
+    }
+  });
 
   /** Show the last two path segments: full paths are too long for one row. */
   function shortDir(dir: string): string {
@@ -342,6 +354,22 @@
       {$plan.summary.enabled_actions} / {$plan.summary.total_actions} {id.plan.activeActions}
     </p>
   </div>
+
+  {#if usage.length > 0}
+    <div class="card">
+      <h2>{id.plan.usageTitle}</h2>
+      <p class="muted" style="margin-top: -4px;">{id.plan.usageHint}</p>
+      <div class="usage-cards">
+        {#each usage as row (row.category)}
+          <div class="usage-card">
+            <strong>{id.plan.usageCategories[row.category]}</strong>
+            <span class="usage-bytes">{formatBytes(row.bytes)}</span>
+            <span class="muted">{row.files} {id.plan.usageFiles}</span>
+          </div>
+        {/each}
+      </div>
+    </div>
+  {/if}
 
   {#if previewRows.length > 0}
     <div class="card">

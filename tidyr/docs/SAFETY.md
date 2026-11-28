@@ -177,6 +177,20 @@ Tauri shell and the CLI inherit them automatically.
   cancellation without creating an output, symlink identity, URI rejection,
   quarantine-root purge containment, and streaming short reads/writes.
 
+## Storage summaries
+
+- Category totals are derived by one aggregate over the existing scan rows, so
+  adding the summary cannot trigger a second traversal or hold the file list in
+  memory.
+- A card describes what is on disk now; what a plan would free is reported
+  separately, so disabling an action never changes the storage numbers.
+- A row without a persisted category is skipped, never guessed.
+- Enforced by `tests/category_usage.rs`: `totals_match_the_written_files_exactly`,
+  `categories_are_ordered_by_size_and_empty_ones_are_omitted`,
+  `the_summary_does_not_change_when_a_plan_disables_actions`,
+  `subdirectories_are_included_without_a_second_traversal`,
+  `an_empty_catalog_reports_no_categories`.
+
 ## Keeper strategies
 
 - Every strategy still keeps exactly one file per duplicate group; the choice

@@ -99,6 +99,15 @@ export interface DetectedFolder {
   last_used: boolean;
 }
 
+/** Per-category storage totals derived from the scan rows (F6). */
+export type UsageCategory =
+  | "dokumen" | "gambar" | "video" | "audio" | "arsip" | "installer" | "lainnya";
+export interface CategoryUsage {
+  category: UsageCategory;
+  files: number;
+  bytes: number;
+}
+
 export interface ScanOutcome {
   plan: Plan;
   unreadable_count: number;
@@ -528,6 +537,8 @@ export const api = {
     }
     throw new Error("No mock plan");
   },
+  categoryUsage: (): Promise<CategoryUsage[]> =>
+    invoke<CategoryUsage[]>("category_usage"),
   planPage: (after = 0, category: Category | null = null): Promise<PlanPage> =>
     invoke<PlanPage>("plan_page", { after, limit: 128, category }),
   duplicateGroupsPage: (after = 0): Promise<CatalogPage<CatalogGroupHeader>> =>

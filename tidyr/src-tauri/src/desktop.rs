@@ -366,6 +366,14 @@ async fn set_keeper(
 
 /// Read one page of large/old review suggestions. Sorting and keyset paging
 /// are executed by SQLite in the catalog; this command only forwards them.
+/// Per-category storage totals derived from the scan rows (F6).
+#[tauri::command]
+async fn category_usage(app: AppHandle) -> Result<Vec<catalog::CategoryUsage>, String> {
+    read_store(&app_data_dir(&app)?)?
+        .category_usage()
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 async fn review_suggestions_page(
     app: AppHandle,
@@ -785,6 +793,7 @@ pub fn run() {
             set_group_enabled,
             apply_outcomes_page,
             undo_outcomes_page,
+            category_usage,
             review_suggestions_page,
             plan_needs_confirmation,
             preview_tree_cmd,

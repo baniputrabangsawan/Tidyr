@@ -115,6 +115,16 @@ impl ScanFilter<'_> {
     }
 }
 
+/// Total size and count for one file category, derived from the scan rows (F6).
+/// `files` counts every row, including ones a plan later removes, so the card
+/// describes what is on disk now rather than what a plan would leave behind.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CategoryUsage {
+    pub category: crate::classify::FileCategory,
+    pub files: u64,
+    pub bytes: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ScanCounts {
     pub files: u64,
@@ -176,7 +186,7 @@ impl PlanStore {
              CREATE TABLE IF NOT EXISTS scan_entries (
                id INTEGER PRIMARY KEY, source_key TEXT NOT NULL UNIQUE, source TEXT NOT NULL,
                path TEXT NOT NULL, file TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL,
-               alias TEXT NOT NULL, backend TEXT NOT NULL, partial TEXT, full_hash TEXT, group_id TEXT, current_path TEXT, parent TEXT);
+               alias TEXT NOT NULL, backend TEXT NOT NULL, partial TEXT, full_hash TEXT, group_id TEXT, current_path TEXT, parent TEXT, category TEXT NOT NULL DEFAULT '');
              CREATE INDEX IF NOT EXISTS scan_size ON scan_entries(size, id);
              CREATE INDEX IF NOT EXISTS scan_alias ON scan_entries(alias,id);
              CREATE INDEX IF NOT EXISTS scan_partial ON scan_entries(size,partial,id);
@@ -184,6 +194,7 @@ impl PlanStore {
              CREATE INDEX IF NOT EXISTS scan_group ON scan_entries(group_id,id);
              CREATE INDEX IF NOT EXISTS scan_path ON scan_entries(path);
              CREATE INDEX IF NOT EXISTS scan_entries_parent ON scan_entries(parent,id);
+             CREATE INDEX IF NOT EXISTS scan_entries_category ON scan_entries(category,size);
              CREATE TABLE IF NOT EXISTS scan_dirs (id INTEGER PRIMARY KEY, source_key TEXT UNIQUE NOT NULL, source TEXT NOT NULL, path TEXT NOT NULL, depth INTEGER NOT NULL, visited INTEGER NOT NULL DEFAULT 0, blocked INTEGER NOT NULL DEFAULT 0, identity TEXT, parent TEXT);
              CREATE TABLE IF NOT EXISTS scan_issues (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, path TEXT NOT NULL, reason TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS scan_groups (cursor INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, hash TEXT NOT NULL, size INTEGER NOT NULL, count INTEGER NOT NULL, keeper INTEGER, reason TEXT NOT NULL DEFAULT '');
@@ -202,6 +213,7 @@ impl PlanStore {
             // numeric type must survive migration of an existing catalog.
             ("scan_actions", "mtime", "INTEGER"),
             ("scan_state", "roots", "TEXT DEFAULT ''"),
+            ("scan_entries", "category", "TEXT NOT NULL DEFAULT ''"),
         ] {
             let probe = format!("SELECT {column} FROM {table} LIMIT 0");
             if conn.prepare(&probe).is_err() {
@@ -403,6 +415,52 @@ impl PlanStore {
             .roots()?
             .iter()
             .any(|root| canonical.starts_with(crate::safety::canonicalize_best_effort(root))))
+    }
+
+    /// Storage summary per category, largest first (F6).
+    ///
+    /// Derived with one aggregate over the existing scan rows: no second pass
+    /// over the disk and no whole-file list in memory. Empty categories are
+    /// omitted so the UI can render cards without filtering.
+    pub fn category_usage(&self) -> Result<Vec<CategoryUsage>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT category,count(*),coalesce(sum(size),0) FROM scan_entries
+             WHERE category<>'' GROUP BY category ORDER BY sum(size) DESC,category ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, u64>(1)?,
+                r.get::<_, u64>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (raw, files, bytes) = row?;
+            // A row written by an older build has no category; skip it rather
+            // than invent one, and let the next scan fill it in.
+            let Ok(category) = serde_json::from_str::<crate::classify::FileCategory>(&raw) else {
+                continue;
+            };
+            out.push(CategoryUsage {
+                category,
+                files,
+                bytes,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Bytes a plan would free if every enabled duplicate/empty action ran.
+    /// Kept separate from `category_usage`, which describes what is on disk.
+    pub fn reclaimable_bytes(&self) -> Result<u64> {
+        self.require_phase("ready")?;
+        Ok(self.conn.query_row(
+            "SELECT coalesce(sum(bytes),0) FROM scan_actions WHERE enabled=1
+               AND json_extract(action,'$.action.kind') IN ('quarantine','quarantine_empty_dir')",
+            [],
+            |r| r.get(0),
+        )?)
     }
 
     /// True when `path` is exactly one of the reviewed roots, which are display
@@ -660,7 +718,10 @@ impl PlanStore {
                             .unwrap_or_else(|| entry.source.key()),
                         _ => entry.source.key(),
                     };
-                    self.conn.prepare_cached("INSERT OR IGNORE INTO scan_entries(source_key,source,path,file,size,mtime,alias,backend,parent) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)")?.execute(params![entry.source.key(),serde_json::to_string(&entry.source)?,entry.file.path.to_string_lossy(),serde_json::to_string(&entry.file)?,entry.file.size as i64,entry.file.mtime,alias,serde_json::to_string(entry)?,entry.file.path.parent().map(|p| p.to_string_lossy().into_owned())])?;
+                    let category = serde_json::to_string(&crate::classify::classify_by_extension(
+                        &entry.file.path,
+                    ))?;
+                    self.conn.prepare_cached("INSERT OR IGNORE INTO scan_entries(source_key,source,path,file,size,mtime,alias,backend,parent,category) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)")?.execute(params![entry.source.key(),serde_json::to_string(&entry.source)?,entry.file.path.to_string_lossy(),serde_json::to_string(&entry.file)?,entry.file.size as i64,entry.file.mtime,alias,serde_json::to_string(entry)?,entry.file.path.parent().map(|p| p.to_string_lossy().into_owned()),category])?;
                     if entry.file.size > 0 {
                         progress.files_scanned.fetch_add(1, Ordering::Relaxed);
                         progress
