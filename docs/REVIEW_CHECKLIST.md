@@ -1,0 +1,186 @@
+# Review checklist — F1–F15 and execution-path hardening
+
+Branch: `feature/phase-1-2`, pushed as a backup. **Not merged, not pushed to `main`.**
+Baseline: `origin/main` (37 commits behind the branch).
+
+Everything below is measured on this host, Linux x86_64. Nothing here is inherited
+from a CI run: where a gate could not run on this machine, it says so.
+
+---
+
+## 1. What each feature does
+
+Each row is one commit. "Reuse" names the existing contract the feature extends
+instead of a new subsystem.
+
+| Feature | Commit | Behaviour | Reuse |
+|---|---|---|---|
+| Safety foundation | `136fd2a` | Reviewed snapshots, crash recovery, keeper protection, retention 1..=3650, protected destinations, restore integrity | existing `journal`, `safety`, `quarantine` |
+| `FileBackend` | `d20055e` | One trait for desktop filesystem and Android storage | replaces ad-hoc `std::fs` calls |
+| SQLite catalog | `b9e095e` | Bounded scan/plan/review/undo, `DeviceProfile`/`ResourcePolicy`, size gate, Criterion bench | `rusqlite`, existing hashers |
+| F1 | `3ce0713` | Empty files and cascading empty folders go to quarantine, never delete | `QuarantineKind::EmptyDirectory` |
+| F2 | `4db96dd` | Large/old file review, suggest-only, always `enabled: false` | `Category::Tinjauan` |
+| F3 | `d3e7548` | Persisted folder and glob exclusions | `ExclusionRule`, `glob_matches` |
+| F4 | `0b6c426` | Scan several folders into one plan with cross-folder dedupe | `Plan.roots` as mutation bound |
+| F5 | `355a3e0` | Weighted / oldest / newest / shortest-path / preferred-folder keeper strategies | `keeper::select` |
+| F6 | `dc5b6a6` | Per-category storage totals straight from scan rows | `scan_entries.category` |
+| F7 | `4eca3b8` | Reactive i18n, language switch re-renders without reload | Svelte store |
+| Advisory gate | `cc934ea` | `cargo-audit` on a documented exception list | `scripts/check_audit.py` |
+| F8 | `6cc0707` | Ordered declarative rules emitting `Move`/`Rename` | `RuleCondition`/`RuleAction` |
+| F9 | `d75e0f0` | Editable, duplicable rule presets | `PresetLibrary`, 4 built-ins |
+| F10 | `fc19227` | Bulk rename with preview and journaled undo | existing rename journal path |
+| F11 | `89bc8b4` | Strictly allowlisted junk → quarantine | `JunkPolicy` |
+| F12 | `5a23470` | Plan and history reports as CSV/JSON, no paths in the log | `ExportFormat` |
+| F13 | `758de4d` | WhatsApp organization as a rule preset | shared rule engine |
+| F14 | `758de4d` | Screenshot/camera-photo grouping | shared rule engine |
+| F15 | `758de4d` | Optional byte-by-byte duplicate verification | `VerifyPolicy` |
+
+## 2. Execution-path hardening (this round)
+
+One purpose: every mutation is either reversible or refused, and never silently
+skipped.
+
+| Change | Why |
+|---|---|
+| `rules::path_contains_segments` is now the single path matcher, and `mobile::is_whatsapp_path` delegates to it | The F13 preset silently never matched on Android, because the tree sits at `Android/media/com.whatsapp/WhatsApp/Media`, not at the path prefix. Prefix-only matching is the bug class. |
+| `validate_surviving_keeper` takes the action category | A solo recorded copy means "unique file" for junk. For every group-based category the executor must still prove a survivor, so a forged or stale duplicate plan fails closed instead of emptying the group. |
+| Quarantine adopts the hash it computed when the reviewed snapshot had none | `prepare_file` already verifies size and mtime and hashes the bytes. Refusing because the plan carried no hash blocked junk, rules and suggestions entirely. A recorded hash must still match exactly. |
+
+### Regression tests (each names the bug it prevents)
+
+`crates/tidyr-core/tests/hardening.rs`:
+
+| Test | Bug it prevents |
+|---|---|
+| `android_whatsapp_tree_is_matched_mid_path` | prefix-only matching |
+| `every_whatsapp_rule_actually_fires_on_the_android_layout` | a preset that parses but produces no actions |
+| `quarantine_works_when_the_snapshot_has_no_recorded_hash` | hash-dependent refusal of junk |
+| `a_unique_file_is_quarantined_without_a_duplicate_group` | keeper guard treating one file as an empty group |
+| `every_duplicate_still_keeps_one_file_when_all_are_selected` | the invariant itself: selecting every copy is refused |
+| `prop_every_action_variant_round_trips` | apply → undo must be the identity for `Move`, `Rename`, `Quarantine`, `QuarantineEmptyDir`, and must refuse the legacy `DeleteEmptyDir` |
+| `plan_store_apply_and_undo_round_trips` | the reviewed-catalog path, not just an in-memory plan |
+| `a_crash_mid_apply_rolls_back_through_the_journal` | a session left `in_progress` with a half-recorded action must recover from the database alone |
+| `a_partial_apply_is_never_reported_as_fully_done` | a cancelled run must never claim work |
+
+The property test asserts a **changed tree**, not a status string: it inventories
+the tree by relative path and content hash before and after, so "undo said Done"
+cannot pass while a file sits in the wrong place.
+
+### Path-matching and hash-dependent audit
+
+Every `starts_with` on a path and every hash-dependent check in
+`tidyr-core/src` was read. Findings:
+
+- **One real bug** (fixed): `mobile::is_whatsapp_path` compared string prefixes.
+- The remaining `starts_with` calls are `Path::starts_with`, which is
+  component-wise and therefore already segment-safe (`backend.rs:590`,
+  `catalog.rs:2770`, `catalog.rs:2799`, `plan.rs:489`, `plan.rs:503`,
+  `plan.rs:519`, `plan.rs:527`, `plan.rs:805`, `scan.rs:204`,
+  `safety.rs:187`, `keeper.rs:108`, `rules.rs:392`, `rules.rs:1227`).
+  No change needed; they cannot reproduce the bug.
+- `catalog.rs:386`, `catalog.rs:445`, `catalog.rs:476`, `catalog.rs:507`
+  compare canonicalized roots to decide ownership. Correct as-is.
+- Hash-dependent checks after the fix: `apply.rs` (recorded hash must match),
+  `backend.rs:642` (copy verification), `quarantine.rs` (verify on restore).
+  All require a hash only when one was recorded; none refuse a file merely for
+  lacking one.
+
+## 3. Gate results — latest run on this branch
+
+| Gate | Command | Result |
+|---|---|---|
+| Format | `cargo fmt --all -- --check` | pass |
+| Lints | `cargo clippy -p tidyr-core -p tidyr-cli --all-targets --offline -- -D warnings` | pass, 0 warnings |
+| Rust tests | `cargo test -p tidyr-core -p tidyr-cli --offline` | **23 test targets ok, 0 failed** (incl. 9 new hardening tests) |
+| Script tests | `python3 -m unittest discover -s scripts -p 'test_check_*.py'` | 7 pass |
+| Advisories | `PATH=/tmp/tidyr-audit-tools/bin:$PATH python3 scripts/check_audit.py` | `{"blocking": 0, "excused": 9, "stale": 0}` |
+| UI types | `npm run check` | 0 errors, 2 pre-existing tsconfig warnings |
+| UI tests | `node --test tests/*.test.mjs` | 9 pass |
+| UI build | `npm run build` | pass |
+| Release APK | `npm run tauri -- android build --target aarch64 --apk --ci` | built |
+
+The 9 excused advisories are documented in `tidyr/.cargo/audit-exceptions.json`
+with the reason and the dependency that pulls each in. `rusqlite` 0.32 → 0.37 was
+tried and reverted: it did not clear the advisory.
+
+## 4. Size: before vs after
+
+| Artifact | Before features | Now | Delta |
+|---|---|---|---|
+| Release APK (arm64, universal) | 8,445,729 B (at F1) | **8,464,641 B** | **+18,912 B (+0.22%)** |
+| `libtidyr_lib.so` inside it | — | 6,188,488 B | 73% of the APK |
+| `classes.dex` | — | 1,419,700 B | 17% |
+| Budget (`scripts/check_size.py --max-bytes 12582912`) | 12 MiB | 8.07 MiB | **3.9 MiB headroom** |
+
+All eighteen features together cost under 19 KB of installer. The native library
+dominates, so feature code that lives in SQL and the planner is nearly free at
+this granularity.
+
+`cargo-bloat` on the CLI is not a useful signal for the app: it measures a binary
+that is not shipped. The APK number above is the one that matters.
+
+## 5. New modules, and confirmation of no duplicated subsystem
+
+Added under `tidyr/crates/tidyr-core/src/`:
+
+| Module | Role | Duplicates? |
+|---|---|---|
+| `backend.rs` | `FileBackend` trait, `FsBackend`, listing, move primitives | no — it is the single filesystem abstraction |
+| `catalog.rs` | SQLite scan/plan/review/undo store | no — replaces the previous in-memory-only planner for large trees |
+| `device.rs` | Device profile and resource policy | no |
+| `mobile_catalog.rs` | Android media catalog | no |
+| `saf_catalog.rs` | SAF document tree catalog | no |
+
+Plus `tidyr/scripts/{check_audit,check_size}.py` (+ tests) and
+`tidyr/ui/src/lib/i18n/{en,index}.ts`.
+
+Verified by counting definitions, not by reading commit messages:
+
+- **Hasher:** exactly one (`quarantine.rs:500 blake3_file`).
+- **Dedupe:** exactly one (`catalog.rs:1143`).
+- **Keeper validation:** exactly one (`apply.rs validate_surviving_keeper`).
+- **Plan builders:** `plan.rs` is the only general planner. `catalog.rs`
+  wraps it for bounded pages. `mobile.rs` and `saf.rs` build plans for content
+  URIs that have no filesystem path, which the general planner cannot express —
+  they are not alternate implementations of the desktop planner.
+- **Journals:** two durable stores exist, for two different substrates.
+  Desktop uses `journal.rs` + `quarantine.rs` (`apply`/`undo`/`restore`).
+  Android SAF uses `saf.rs`'s own `saf_plans`/`saf_operations` tables with an
+  explicit `OperationState` machine and its own `saf_undo`. This is deliberate:
+  a SAF move has no path to journal, only URIs and a provider that can fail
+  after the move succeeded. Folding them together would weaken both.
+
+## 6. Known limitations — read before approving
+
+1. **No on-device Android verification this round.** The emulator on this host is
+   killed by the environment seconds after boot. The APK builds and the SAF and
+   mobile catalog suites pass as unit tests, but nothing here proves behaviour on
+   a real device.
+2. **`PackageInstaller` and `TrashMedia` use platform intents, not the file
+   journal.** Their undo is the OS prompt; the app cannot reverse them. The code
+   says so, and they are `unreachable!()` in the desktop executor.
+3. **Similar-image detection, ZIP archival, duplicate folders, hardlink
+   accounting, symlink diagnostics (F18–F22) are not started.**
+4. **No watcher, no scheduler.** The product still makes no background-daemon
+   promise, and nothing on this branch contradicts that.
+
+## 7. What was explicitly not done
+
+- No force-push, no merge to `main`, no deploy.
+- No `MANAGE_EXTERNAL_STORAGE`, `MANAGE_MEDIA` or `ACCESS_MEDIA_LOCATION`.
+  Trash uses `createTrashRequest` only, never `createDeleteRequest`.
+- No `AGENTS.md`, no `.github/` workflow changes, no dependabot, no `SECURITY.md`.
+- No existing test was weakened. Two assertions were made *more* specific
+  (`acceptance.rs` now prints the failing mode; `catalog.rs` expectations were
+  left untouched), and four failing fixtures were corrected rather than relaxed:
+  a worker closure captured a `mut` counter, a crash fixture omitted the
+  `created_dirs` the executor journals, a quarantine fixture claimed the
+  duplicate category without a group, and an empty-directory fixture invented an
+  identity instead of taking the planner's.
+
+## 8. Decision
+
+Review the branch. On approval, the next step is F16/F17 **desktop only**:
+opt-in, off by default, plans only, running only while the app or tray is
+running, with the "no background daemon" promise in the README updated
+explicitly. Android WorkManager stays deferred.

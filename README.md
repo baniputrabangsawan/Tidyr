@@ -210,8 +210,10 @@ action uploads artifacts.
 ## Known limitations
 
 - Similar-photo (perceptual hash), OCR, background watching, treemap,
-  WhatsApp-specific rules, cloud, and AI features are out of scope by design.
-  Extension points: add a `Detector` producing `plan::Action`s into `Plan`.
+  cloud, and AI features are out of scope by design. WhatsApp organization and
+  photo grouping are presets over the shared rule engine, not a separate code
+  path. Extension points: add a `Detector` producing `plan::Action`s into
+  `Plan`.
 - Hardlink detection uses inode ids (Unix); on Windows hardlinked copies are
   treated as normal duplicates (still safe: keeper invariant holds).
 - macOS/Linux builds are best-effort (`continue-on-error` in release.yml).
