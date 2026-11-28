@@ -415,6 +415,22 @@ impl PlanStore {
             .any(|root| crate::safety::canonicalize_best_effort(root) == canonical))
     }
 
+    /// The keeper policy used when this plan was reviewed, so a manual keeper
+    /// change keeps the same explanation style as the automatic choice.
+    fn planned_keeper(&self) -> Result<KeeperConfig> {
+        let config: String =
+            self.conn
+                .query_row("SELECT config FROM scan_state WHERE id=1", [], |r| r.get(0))?;
+        let (_, _, keeper, _, _): (
+            OrganizeMode,
+            RulesConfig,
+            KeeperConfig,
+            i64,
+            crate::rules::LargeOldReviewConfig,
+        ) = serde_json::from_str(&config)?;
+        Ok(keeper)
+    }
+
     fn require_phase(&self, phase: &str) -> Result<()> {
         let actual: Option<String> = self
             .conn
@@ -1021,7 +1037,7 @@ impl PlanStore {
                     for member in page.items {
                         interrupted(cancel)?;
                         after = member.id;
-                        let score = keeper::score(&member.file, config, now);
+                        let score = config.rank_for(&member.file, now);
                         if best.as_ref().is_none_or(|(_, s, _)| score > *s) {
                             best = Some((member.id, score, member.file));
                         }
@@ -1030,7 +1046,11 @@ impl PlanStore {
                 let (id, _, file) = best.ok_or(Error::EmptyKeeper)?;
                 self.conn.execute(
                     "UPDATE scan_groups SET keeper=?1,reason=?2 WHERE id=?3",
-                    params![id, keeper::reason_for(&file), group.id],
+                    params![
+                        id,
+                        keeper::reason_with_strategy(&file, config.strategy),
+                        group.id
+                    ],
                 )?;
                 self.write_group_actions(&group.id, id, cancel)?;
             }
@@ -1574,6 +1594,7 @@ impl PlanStore {
         }
         let file = self.member(member)?.file;
         let (mode, rules, now, review) = self.planned_config()?;
+        let keeper_config = self.planned_keeper()?;
         let root = self.root()?;
         self.conn.execute(
             "UPDATE scan_state SET phase='planning',revision=revision+1 WHERE id=1",
@@ -1582,7 +1603,11 @@ impl PlanStore {
         self.conn.execute("DELETE FROM scan_actions WHERE group_id=?1 OR source_path IN (SELECT path FROM scan_entries WHERE group_id=?1)",[group])?;
         self.conn.execute(
             "UPDATE scan_groups SET keeper=?1,reason=?2 WHERE id=?3",
-            params![member, keeper::reason_for(&file), group],
+            params![
+                member,
+                keeper::reason_with_strategy(&file, keeper_config.strategy),
+                group
+            ],
         )?;
         self.write_group_actions(group, member, &CancelFlag::new())?;
         let mut after = 0;

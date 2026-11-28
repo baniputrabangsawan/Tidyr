@@ -154,6 +154,18 @@ export interface SessionInfo {
   label: string;
 }
 
+/** Explicit keeper strategy (F5); `weighted` is the historical default. */
+export type KeeperStrategy = "weighted" | "oldest" | "newest" | "shortest_path" | "preferred_folder";
+export interface KeeperSettings {
+  strategy: KeeperStrategy;
+  preferred_folder: string | null;
+  organized_bonus: number;
+  clean_name_bonus: number;
+  messy_name_penalty: number;
+  age_bonus_per_day: number;
+  depth_penalty_per_level: number;
+}
+
 export interface QuarantineRecord {
   id: number;
   original_path: string;
@@ -176,6 +188,8 @@ export interface Settings {
   // quarantine_dir: omitted by design — quarantine is app-managed in app_data_dir/quarantine
   retention_days: number;
   excluded_folders: string[];
+  excluded_globs: string[];
+  keeper: KeeperSettings;
   auto_update_check: boolean;
   language: string;
   theme: string;
@@ -225,6 +239,16 @@ let mockPlan: Plan | null = null;
 let mockSettings: Settings = {
   retention_days: 30,
   excluded_folders: [],
+  excluded_globs: [],
+  keeper: {
+    strategy: "weighted",
+    preferred_folder: null,
+    organized_bonus: 100,
+    clean_name_bonus: 20,
+    messy_name_penalty: 50,
+    age_bonus_per_day: 1,
+    depth_penalty_per_level: 2,
+  },
   auto_update_check: true,
   last_update_check_secs: null,
   skipped_version: null,

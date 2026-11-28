@@ -177,6 +177,23 @@ Tauri shell and the CLI inherit them automatically.
   cancellation without creating an output, symlink identity, URI rejection,
   quarantine-root purge containment, and streaming short reads/writes.
 
+## Keeper strategies
+
+- Every strategy still keeps exactly one file per duplicate group; the choice
+  changes *which* file, never the invariant.
+- `weighted` is the default, so an unconfigured run ranks files as before.
+  `oldest`/`newest`/`shortest_path`/`preferred_folder` are explicit opt-ins.
+- A `preferred_folder` strategy with no folder is an error, not an arbitrary
+  ranking presented as the user's preference.
+- Ties resolve to the earliest file, so reruns never flip the keeper.
+- Enforced by `tests/keeper_strategies.rs`: `the_default_strategy_is_the_documented_weighted_policy`,
+  `oldest_and_newest_pick_by_timestamp`, `shortest_path_prefers_the_shallow_file`,
+  `preferred_folder_wins_when_the_user_names_it`,
+  `preferred_folder_without_a_folder_is_an_error`,
+  `every_strategy_keeps_exactly_one_file_and_never_quarantines_it`,
+  `the_reason_names_the_active_strategy`,
+  `a_rerun_with_the_same_strategy_does_not_flip_the_keeper`.
+
 ## Multi-folder scans
 
 - Several folders scan into one catalog with the existing dedupe engine, so a

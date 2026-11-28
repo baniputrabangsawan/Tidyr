@@ -197,6 +197,7 @@ async fn scan_folder_cmd(
     // work when settings cannot be loaded.
     let settings = read_settings(&settings_path).unwrap_or_default();
     let review_policy = settings.review;
+    let keeper_policy = settings.keeper;
     let mut rules: Vec<tidyr_core::rules::ExclusionRule> = settings
         .excluded_folders
         .into_iter()
@@ -259,7 +260,7 @@ async fn scan_folder_cmd(
                 &root,
                 organize_mode,
                 &rules::RulesConfig::default(),
-                &keeper::KeeperConfig::default(),
+                &keeper_policy,
                 &review_policy,
                 quarantine::now_secs(),
                 &cancel,
@@ -708,6 +709,9 @@ pub struct Settings {
     /// Glob patterns relative to the scan root, e.g. `*.tmp` or `Photos/**`.
     #[serde(default)]
     pub excluded_globs: Vec<String>,
+    /// Explicit keeper strategy (F5). Defaults to the historical weighting.
+    #[serde(default)]
+    pub keeper: tidyr_core::keeper::KeeperConfig,
     pub auto_update_check: bool,
     pub language: String,
     pub theme: String,
@@ -728,6 +732,7 @@ impl Default for Settings {
             retention_days: 30,
             excluded_folders: Vec::new(),
             excluded_globs: Vec::new(),
+            keeper: tidyr_core::keeper::KeeperConfig::default(),
             auto_update_check: true,
             language: "id".to_string(),
             theme: "system".to_string(),

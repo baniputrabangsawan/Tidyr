@@ -9,7 +9,7 @@
 //!
 //! Hard invariant: at least one file in every group is always kept.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -17,14 +17,38 @@ use crate::dedupe::DuplicateGroup;
 use crate::scan::FileEntry;
 use crate::{Error, Result};
 
+/// Explicit keeper strategy (F5). `Weighted` is the historical behaviour and
+/// stays the default, so an unconfigured run ranks files exactly as before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum KeeperStrategy {
+    /// Documented weighted signals: organized location, clean name, age, depth.
+    #[default]
+    Weighted,
+    /// Keep the oldest file (the original is usually written first).
+    Oldest,
+    /// Keep the newest file.
+    Newest,
+    /// Keep the shortest path, then the least nested file.
+    ShortestPath,
+    /// Keep a file inside a user-chosen folder when one is present.
+    PreferredFolder,
+}
+
 /// Tunable weights for keeper scoring.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct KeeperConfig {
     pub organized_bonus: i64,
     pub clean_name_bonus: i64,
     pub messy_name_penalty: i64,
     pub age_bonus_per_day: i64,
     pub depth_penalty_per_level: i64,
+    /// Which keeper policy applies. See [`KeeperStrategy`].
+    pub strategy: KeeperStrategy,
+    /// Folder that wins under [`KeeperStrategy::PreferredFolder`]. Compared
+    /// after canonicalization; an empty value makes the strategy inert.
+    pub preferred_folder: Option<PathBuf>,
 }
 
 impl Default for KeeperConfig {
@@ -35,6 +59,55 @@ impl Default for KeeperConfig {
             messy_name_penalty: 50,
             age_bonus_per_day: 1,
             depth_penalty_per_level: 2,
+            strategy: KeeperStrategy::default(),
+            preferred_folder: None,
+        }
+    }
+}
+
+impl KeeperConfig {
+    /// Reject a `PreferredFolder` strategy with no folder: silently ranking by
+    /// nothing would present an arbitrary choice as the user's preference.
+    pub fn validate(&self) -> crate::Result<()> {
+        if self.strategy == KeeperStrategy::PreferredFolder
+            && self
+                .preferred_folder
+                .as_ref()
+                .is_none_or(|folder| folder.as_os_str().is_empty())
+        {
+            return Err(crate::Error::ActionFailed(
+                "preferred-folder-strategy-requires-a-folder".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Public ranking entry point, used by the paged catalog so SQLite-built
+    /// plans honour the same strategy as the in-memory helper.
+    pub fn rank_for(&self, entry: &FileEntry, now_secs: i64) -> i64 {
+        self.rank(entry, now_secs)
+    }
+
+    /// Score under the configured strategy, in the same units as [`score`] so
+    /// callers keep comparing one number.
+    fn rank(&self, entry: &FileEntry, now_secs: i64) -> i64 {
+        match self.strategy {
+            KeeperStrategy::Weighted => score(entry, self, now_secs),
+            KeeperStrategy::Oldest => -entry.mtime,
+            KeeperStrategy::Newest => entry.mtime,
+            KeeperStrategy::ShortestPath => {
+                -(entry.path.components().count() as i64) * 1_000_000
+                    - entry.path.as_os_str().len() as i64
+            }
+            KeeperStrategy::PreferredFolder => {
+                let preferred = self
+                    .preferred_folder
+                    .as_ref()
+                    .map(|folder| crate::safety::canonicalize_best_effort(folder));
+                let here = crate::safety::canonicalize_best_effort(&entry.path);
+                let inside = preferred.is_some_and(|folder| here.starts_with(folder));
+                i64::from(inside) * 1_000_000 + score(entry, self, now_secs)
+            }
         }
     }
 }
@@ -135,16 +208,36 @@ pub fn recommend(
     if group.files.is_empty() {
         return Err(Error::EmptyKeeper);
     }
+    config.validate()?;
     let mut best = 0usize;
     let mut best_score = i64::MIN;
     for (i, f) in group.files.iter().enumerate() {
-        let sc = score(f, config, now_secs);
+        let sc = config.rank(f, now_secs);
+        // Strict greater-than keeps the earliest file on a tie, so a rerun never
+        // flip-flops the keeper and every group still keeps exactly one file.
         if sc > best_score {
             best_score = sc;
             best = i;
         }
     }
-    Ok((best, reason_for(&group.files[best])))
+    Ok((
+        best,
+        reason_with_strategy(&group.files[best], config.strategy),
+    ))
+}
+
+/// Reason text that names the active strategy, so the badge explains the
+/// choice the user actually selected rather than the default weighting.
+pub fn reason_with_strategy(keeper: &FileEntry, strategy: KeeperStrategy) -> String {
+    let base = reason_for(keeper);
+    let why = match strategy {
+        KeeperStrategy::Weighted => return base,
+        KeeperStrategy::Oldest => "Dipilih karena paling lama (paling awal diubah)",
+        KeeperStrategy::Newest => "Dipilih karena paling baru diubah",
+        KeeperStrategy::ShortestPath => "Dipilih karena lokasinya paling pendek",
+        KeeperStrategy::PreferredFolder => "Dipilih karena berada di folder pilihan Anda",
+    };
+    format!("{why}; {base}")
 }
 
 /// Build the Indonesian explanation for why `keeper` was chosen.

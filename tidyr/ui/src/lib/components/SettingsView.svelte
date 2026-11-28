@@ -48,6 +48,29 @@
     saved = false;
   }
 
+  // F5: keeper strategy. Choosing "preferred folder" without a folder is
+  // refused by the core, so the note below tells the user why saving may fail.
+  const keeperStrategies = ["weighted", "oldest", "newest", "shortest_path", "preferred_folder"] as const;
+  function setKeeperStrategy(value: string) {
+    if (!$settings) return;
+    $settings.keeper = { ...$settings.keeper, strategy: value as (typeof keeperStrategies)[number] };
+    saved = false;
+  }
+
+  async function choosePreferredFolder() {
+    if (!$settings) return;
+    error = "";
+    try {
+      const picked = await api.pickFolder();
+      if (picked) {
+        $settings.keeper = { ...$settings.keeper, preferred_folder: picked };
+        saved = false;
+      }
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
   async function save() {
     error = "";
     saved = false;
@@ -131,6 +154,28 @@
             </li>
           {/each}
         </ul>
+      {/if}
+    </div>
+
+    <div class="card">
+      <h2>{id.settings.keeperStrategy}</h2>
+      <label for="keeper-strategy">{id.settings.keeperStrategy}</label>
+      <select
+        id="keeper-strategy"
+        value={$settings.keeper.strategy}
+        on:change={(e) => setKeeperStrategy(e.currentTarget.value)}
+      >
+        {#each keeperStrategies as strategy}
+          <option value={strategy}>{id.settings.keeperStrategies[strategy]}</option>
+        {/each}
+      </select>
+      {#if $settings.keeper.strategy === "preferred_folder"}
+        <p class="muted" style="margin-top: 6px; font-size: 0.9em;">
+          {$settings.keeper.preferred_folder ? $settings.keeper.preferred_folder : id.settings.preferredFolderNote}
+        </p>
+        <div class="row">
+          <button class="ghost" on:click={choosePreferredFolder}>{id.settings.choosePreferredFolder}</button>
+        </div>
       {/if}
     </div>
 
