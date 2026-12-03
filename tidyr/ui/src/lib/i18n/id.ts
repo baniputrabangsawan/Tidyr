@@ -2,6 +2,34 @@
 // added later by mirroring this module (design the i18n layer for that).
 
 export const id = {
+  diagnostics: {
+    title: "Diagnostik berkas",
+    scanning: "Memeriksa diagnostik berkas…",
+    optIn: "Aktifkan diagnostik berkas (nonaktif secara bawaan)",
+    settingsHint: "Memeriksa symlink, nama berkas, dan tanda tangan format yang dikenal hanya pada pemindaian desktop eksplisit berikutnya.",
+    reviewOnly: "Hanya untuk ditinjau. Temuan ini tidak memiliki tindakan; Terapkan tidak memperbaiki temuan. Tindakan perapian terpisah tetap dapat memengaruhi berkas yang sama.",
+    limitations: "Header yang tidak dikenal bukan berarti berkas rusak atau membuktikan berkas aman. Target symlink di luar cakupan pemindaian tidak diverifikasi.",
+    save: "Simpan pengaturan diagnostik",
+    saved: "Tersimpan. Berlaku pada pemindaian eksplisit berikutnya.",
+    checked: "Entri diperiksa", skipped: "Entri dilewati", findings: "Temuan",
+    truncated: "Hasil dibatasi. Tinjauan ini sebagian, bukan pemeriksaan kesehatan berkas menyeluruh.",
+    empty: "Tidak ada temuan diagnostik pada pemindaian ini.",
+    loading: "Memuat temuan diagnostik…",
+    error: "Tidak dapat memuat atau menyimpan diagnostik",
+    retry: "Coba lagi", cancel: "Batalkan pemuatan", cancelled: "Pemuatan dibatalkan. Tidak ada berkas yang diubah.",
+    previous: "Temuan sebelumnya", next: "Temuan berikutnya",
+    expected: "Format yang diharapkan", detected: "Format terdeteksi",
+    kinds: {
+      broken_symlink: "Target symlink tidak ditemukan",
+      unresolved_symlink: "Target symlink tidak dapat diverifikasi",
+      filename_control: "Nama berkas mengandung karakter kontrol",
+      filename_reserved: "Nama berkas dicadangkan pada sebagian platform",
+      filename_characters: "Nama berkas mengandung karakter yang tidak didukung sebagian platform",
+      filename_trailing: "Nama berkas diakhiri spasi atau titik",
+      filename_length: "Nama berkas mungkin melebihi batas panjang platform",
+      signature_mismatch: "Tanda tangan format yang dikenal berbeda dari ekstensi",
+    },
+  },
   similarity: {
     title: "Foto mirip",
     scanning: "Mencari foto mirip…",

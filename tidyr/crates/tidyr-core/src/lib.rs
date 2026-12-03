@@ -18,6 +18,7 @@ pub mod classify;
 pub mod dedupe;
 pub mod detect;
 pub mod device;
+pub mod diagnostics;
 pub mod error;
 pub mod journal;
 pub mod keeper;

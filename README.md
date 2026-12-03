@@ -77,6 +77,24 @@ candidate comparisons, 256 candidates for one image or 2,048 pairs. Results use
 Hamming distance at most 6/64; crops, rotations and different compositions can
 be missed. No transitive "duplicate group" is inferred from similar pairs.
 
+### File diagnostics (desktop, optional)
+
+Enable **File diagnostics** in Settings before a normal folder scan. It is off
+by default. The separate review lists broken or unresolved symlinks, filename
+portability/control-character warnings, and recognized file headers that differ
+from the extension. Findings never become rename, repair, quarantine or delete
+actions; ordinary plan actions remain independent.
+
+Diagnostics reuse the scan catalog, inspect at most 64 header bytes per file,
+and do not decode files or inspect symlink-target contents. Unknown signatures
+are not evidence of corruption or safety; container headers do not identify
+their exact embedded format. Targets outside reviewed folders, excluded targets,
+and unresolved links are not falsely labelled broken. The review reports skipped
+or partial coverage, with at most 20,000 entries and 2,048 findings. No malware
+scan, automatic repair, background diagnostic scan or Android worker is added.
+Normal scan exclusions and hidden-file rules still apply. Windows-specific
+symlink behavior has not been exercised on a native Windows system.
+
 ## Download / Unduh
 
 Get the latest official pre-built binaries and installers from [GitHub Releases](https://github.com/baniputrabangsawan/Tidyr/releases/latest).

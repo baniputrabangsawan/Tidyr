@@ -1,5 +1,33 @@
 // English counterpart of id.ts. Keep keys and interpolation signatures aligned.
 export const en = {
+  diagnostics: {
+    title: "File diagnostics",
+    scanning: "Checking file diagnostics…",
+    optIn: "Enable file diagnostics (off by default)",
+    settingsHint: "Checks symlinks, filenames and known file signatures on your next explicit desktop scan only.",
+    reviewOnly: "Review only. These findings have no actions; Apply does not fix them. Separate organization actions may still affect the same files.",
+    limitations: "Unknown headers do not imply damage or prove a file is safe. Symlink targets outside the scan scope are not verified.",
+    save: "Save diagnostics setting",
+    saved: "Saved. Takes effect on the next explicit scan.",
+    checked: "Entries checked", skipped: "Entries skipped", findings: "Findings",
+    truncated: "Results were limited. This is a partial review, not a complete file health check.",
+    empty: "No diagnostic findings in this scan.",
+    loading: "Loading diagnostic findings…",
+    error: "Could not load or save diagnostics",
+    retry: "Retry", cancel: "Cancel loading", cancelled: "Loading cancelled. No files were changed.",
+    previous: "Previous findings", next: "Next findings",
+    expected: "Expected format", detected: "Detected format",
+    kinds: {
+      broken_symlink: "Symlink target was not found",
+      unresolved_symlink: "Symlink target could not be verified",
+      filename_control: "Filename contains control characters",
+      filename_reserved: "Filename is reserved on some platforms",
+      filename_characters: "Filename contains characters unsupported on some platforms",
+      filename_trailing: "Filename ends with a space or period",
+      filename_length: "Filename may exceed platform length limits",
+      signature_mismatch: "Known file signature differs from the extension",
+    },
+  },
   similarity: {
     title: "Similar photos",
     scanning: "Looking for similar photos…",

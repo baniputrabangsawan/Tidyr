@@ -63,6 +63,7 @@ pub struct ScanOutcome {
     pub empty_count: usize,
     pub next: Option<i64>,
     pub similarity: tidyr_core::similarity::SimilaritySummary,
+    pub diagnostics: tidyr_core::diagnostics::DiagnosticsSummary,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -202,6 +203,7 @@ async fn scan_folder_cmd(
     let rule_set = settings.rules;
     let junk_policy = settings.junk;
     let similarity_policy = settings.similarity;
+    let diagnostics_policy = settings.diagnostics;
     let mut rules: Vec<tidyr_core::rules::ExclusionRule> = settings
         .excluded_folders
         .into_iter()
@@ -297,6 +299,25 @@ async fn scan_folder_cmd(
                     e.to_string()
                 }
             })?;
+        if diagnostics_policy.enabled {
+            let _ = app_for_events.emit(
+                "tidyr://scan-progress",
+                ProgressPayload {
+                    files: counts.files as u64,
+                    bytes: counts.bytes,
+                    phase: "memeriksa-diagnostik".into(),
+                },
+            );
+        }
+        let diagnostics = store
+            .diagnose(&FsBackend, &diagnostics_policy, &exclusions, &cancel)
+            .map_err(|e| {
+                if cancel.is_cancelled() {
+                    SCAN_CANCELLED.into()
+                } else {
+                    e.to_string()
+                }
+            })?;
         let page = store
             .page(0, catalog::PAGE_SIZE)
             .map_err(|e| e.to_string())?;
@@ -307,6 +328,7 @@ async fn scan_folder_cmd(
             symlink_count: counts.symlinks,
             empty_count: counts.empty,
             similarity,
+            diagnostics,
         };
         FsBackend::write(
             dir.join("last-plan.json"),
@@ -792,6 +814,50 @@ async fn save_similarity_settings(
     .map_err(|e| e.to_string())
 }
 
+/// Diagnostics are observations only, never selectable plan actions.
+#[tauri::command]
+async fn diagnostics_page(
+    app: AppHandle,
+    after: Option<i64>,
+    limit: Option<usize>,
+) -> Result<tidyr_core::diagnostics::DiagnosticsPage, String> {
+    let dir = app_data_dir(&app)?;
+    if !read_settings(&dir.join("settings.json"))?
+        .diagnostics
+        .enabled
+    {
+        return Ok(tidyr_core::diagnostics::DiagnosticsPage::default());
+    }
+    read_store(&dir)?
+        .diagnostics_page(after.unwrap_or(0), limit.unwrap_or(50))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_diagnostics_settings(
+    app: AppHandle,
+) -> Result<tidyr_core::diagnostics::DiagnosticsConfig, String> {
+    Ok(read_settings(&app_data_dir(&app)?.join("settings.json"))?.diagnostics)
+}
+
+/// Updating this opt-in does not scan files or replace unrelated settings.
+#[tauri::command]
+async fn save_diagnostics_settings(
+    app: AppHandle,
+    config: tidyr_core::diagnostics::DiagnosticsConfig,
+) -> Result<(), String> {
+    let dir = app_data_dir(&app)?;
+    let path = dir.join("settings.json");
+    let mut settings = read_settings(&path)?;
+    settings.diagnostics = config;
+    FsBackend::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    FsBackend::write(
+        path,
+        serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 async fn plan_page(
     app: AppHandle,
@@ -968,6 +1034,9 @@ pub struct Settings {
     /// F18: desktop-only, review-only perceptual matches; never actions.
     #[serde(default)]
     pub similarity: tidyr_core::similarity::SimilarityConfig,
+    /// F19: optional, review-only local file diagnostics.
+    #[serde(default)]
+    pub diagnostics: tidyr_core::diagnostics::DiagnosticsConfig,
 }
 
 impl Default for Settings {
@@ -991,6 +1060,7 @@ impl Default for Settings {
             watch: tidyr_core::watch::WatchConfig::default(),
             schedule: tidyr_core::watch::ScheduleConfig::default(),
             similarity: tidyr_core::similarity::SimilarityConfig::default(),
+            diagnostics: tidyr_core::diagnostics::DiagnosticsConfig::default(),
         }
     }
 }
@@ -1352,6 +1422,9 @@ pub fn run() {
             similar_images_page,
             get_similarity_settings,
             save_similarity_settings,
+            diagnostics_page,
+            get_diagnostics_settings,
+            save_diagnostics_settings,
             plan_needs_confirmation,
             preview_tree_cmd,
             apply_plan_cmd,

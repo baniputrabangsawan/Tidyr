@@ -234,6 +234,38 @@ Tauri shell and the CLI inherit them automatically.
   truncated coverage remain visible in the scan summary.
 
 
+## File diagnostics (F19, desktop only)
+
+- `Settings.diagnostics.enabled` defaults to false, including older settings.
+  Enabling it only affects the next explicit normal desktop scan; it does not
+  start work, run on watcher/schedule events, or authorize a mutation.
+- Existing catalog file rows and recorded symlink observations feed the review.
+  There is no second directory walk. Filesystem I/O remains in `FileBackend`;
+  unsupported providers return an unknown/skipped observation, never fake success.
+- Symlink checks inspect bounded metadata/link text inside reviewed roots and
+  exclusions, not target contents. Only confirmed missing/not-a-directory targets
+  are called broken. Permission errors, loops/chain limits, outside-scope targets
+  and changed sources remain unresolved or skipped. No link is followed for
+  scanning, planning cleanup, or executing a diagnostic fix.
+  Resolution is bounded to 40 link hops and 4,096 steps per component walk.
+  Windows drive-prefix normalization is lexical; native Windows behavior is
+  not yet runtime-verified. Metadata rechecks are not atomic snapshots and
+  cannot detect every same-inode/same-size edit within one timestamp interval.
+- Filename findings are portability/control-character warnings, not automatic
+  normalization or rename instructions. Names remain escaped text in the UI.
+- Signature checks consume at most 64 header bytes per file and never decode or
+  execute content. A recognized header/extension mismatch is a review heuristic:
+  unknown/short headers do not prove corruption, and container families do not
+  prove an exact Office/media subtype or absence of malicious content.
+- Findings live separately from actions and duplicate groups, with no selection,
+  mutation route or reclaimable-byte claim. Applying an ordinary plan does not
+  apply a diagnostic finding, even if that plan independently moves the same file.
+- At most 20,000 observations and 2,048 findings are processed per review; pages
+  are capped at `PAGE_SIZE`. Cancellation discards partial/old diagnostic results;
+  a new scan invalidates findings through the existing scan identity.
+- Focused regressions: `tests/diagnostics.rs`; UI API persistence and detached
+  read-only rendering: `ui/tests/diagnostics-view.test.mjs`.
+
 ## Watching and schedules (F16/F17)
 
 Optional, off by default, and never a background daemon: the OS watcher is

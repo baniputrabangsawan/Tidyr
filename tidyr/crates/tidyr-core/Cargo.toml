@@ -45,3 +45,7 @@ harness = false
 name = "similarity"
 harness = false
 required-features = ["similar-images"]
+
+[[bench]]
+name = "diagnostics"
+harness = false

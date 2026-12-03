@@ -14,6 +14,34 @@
   let similaritySaving = false;
   let similaritySaved = false;
   let similarityError = "";
+  let diagnosticsEnabled = false;
+  let diagnosticsReady = false;
+  let diagnosticsSaving = false;
+  let diagnosticsSaved = false;
+  let diagnosticsError = "";
+
+  onMount(async () => {
+    try {
+      const config = await api.getDiagnosticsSettings();
+      diagnosticsEnabled = config.enabled;
+      settings.update((value) => value ? { ...value, diagnostics: config } : value);
+      diagnosticsReady = true;
+    } catch (e) { diagnosticsError = String(e); }
+  });
+
+  async function saveDiagnostics() {
+    diagnosticsSaving = true;
+    diagnosticsSaved = false;
+    diagnosticsError = "";
+    try {
+      const config = { enabled: diagnosticsEnabled };
+      await api.saveDiagnosticsSettings(config);
+      settings.update((value) => value ? { ...value, diagnostics: config } : value);
+      diagnosticsSaved = true;
+    } catch (e) { diagnosticsError = String(e); }
+    finally { diagnosticsSaving = false; }
+  }
+
 
   onMount(async () => {
     try {
@@ -212,6 +240,22 @@
       {#if similaritySaved}<p role="status">{$t.similarity.saved}</p>{/if}
       {#if similarityError}<p class="error" role="alert">{$t.similarity.error}: {similarityError}</p>{/if}
     </div>
+    <div class="card">
+      <h3>{$t.diagnostics.title}</h3>
+      <label>
+        <input type="checkbox" bind:checked={diagnosticsEnabled}
+          disabled={!diagnosticsReady || diagnosticsSaving}
+          aria-describedby="diagnostics-settings-hint"
+          on:change={() => { diagnosticsSaved = false; }} />
+        {$t.diagnostics.optIn}
+      </label>
+      <p id="diagnostics-settings-hint" class="muted">{$t.diagnostics.settingsHint}</p>
+      <p class="muted">{$t.diagnostics.reviewOnly}</p>
+      <button on:click={saveDiagnostics} disabled={!diagnosticsReady || diagnosticsSaving}>{$t.diagnostics.save}</button>
+      {#if diagnosticsSaved}<p role="status">{$t.diagnostics.saved}</p>{/if}
+      {#if diagnosticsError}<p class="error" role="alert">{$t.diagnostics.error}: {diagnosticsError}</p>{/if}
+    </div>
+
 
     <div class="row" style="flex-direction: column; align-items: flex-start; gap: 4px; margin-bottom: 16px;">
       <strong>{$t.settings.quarantineDir}</strong>

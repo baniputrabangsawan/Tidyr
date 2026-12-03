@@ -48,6 +48,9 @@
         } else if (e.payload.phase === "mencari-foto-mirip") {
           hashing = false;
           phase = $t.similarity.scanning;
+        } else if (e.payload.phase === "memeriksa-diagnostik") {
+          hashing = false;
+          phase = $t.diagnostics.scanning;
         } else {
           phase = $t.scan.phase_scan;
         }

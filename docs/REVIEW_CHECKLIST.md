@@ -387,3 +387,73 @@ size was measured for F18.
 Browser evidence is the web preview, not real-photo Tauri IPC. The desktop shell
 was genuinely compiled/linked; the detector was exercised through the real
 filesystem-backed catalog tests, not fabricated browser photo matches.
+
+# F19: optional desktop file diagnostics
+
+Default-off `Settings.diagnostics` enables only the next explicit normal desktop
+scan. Broken/unresolved symlinks, filename portability/control-character warnings
+and recognized header/extension mismatches appear in a separate read-only panel.
+There is no automatic fix, rename, quarantine, new action, or Android worker.
+Existing organization actions remain independent, even for the same file.
+
+Reuse: existing catalog file rows and symlink observations, `FileBackend` and
+content readers, Settings and ID/EN dictionaries. No new dependency or parallel
+scanner, classifier policy, keeper, journal or executor. The only backend addition
+is a read-only `read_link` primitive; unsupported adapters return Unsupported.
+
+## Bounds and interpretation
+
+- At most 20,000 observations, 2,048 findings, 128 findings per page and 64 header
+  bytes per regular file. Links allow at most 40 hops; component walks are
+  limited to 4,096 steps.
+- Missing/not-a-directory targets are broken; permission errors, loops/limits,
+  excluded/out-of-scope targets and stale observations are unresolved/skipped.
+  Target contents are never opened by link diagnostics.
+- Filenames warn about control/bidi characters, Windows device basenames and
+  forbidden characters, trailing dots/spaces and names over 255 UTF-16 units.
+  Control/bidi characters are visibly escaped in review text.
+- Recognized headers: JPEG, PNG, GIF, WebP, PDF, ZIP, GZIP, 7z, RAR, MZ, ELF, OLE,
+  TIFF, WAV, AVI, FLAC, Ogg and ID3. Container aliases, including Office/APK ZIP
+  files, are accepted as families. No ISO BMFF detection was added.
+- Unknown/short headers do not establish corruption, validity or malware safety.
+  Existing normal-scan exclusions/hidden-file policy still apply.
+
+## Focused verification
+
+| Command / surface | Observed result |
+|---|---|
+| `cargo fmt --all -- --check` | Passed |
+| `cargo test -p tidyr-core --offline --test diagnostics --test backend_contract --test catalog` | 29 passed: 14 diagnostics + 15 backend/catalog regressions |
+| `cargo test -p tidyr-core --offline --lib diagnostics::` | 2 passed |
+| `cargo test -p tidyr-core --offline --lib scan::tests` | 6 passed |
+| `cargo test -p tidyr-core --offline --features similar-images --test similarity` | 13 passed |
+| `cargo clippy -p tidyr-core --offline --lib --test diagnostics --test backend_contract --test catalog --bench diagnostics -- -D warnings` | Passed |
+| `ui: npm run check` | 0 errors; 2 existing tsconfig warnings |
+| `ui: node --test tests/diagnostics-view.test.mjs tests/similarity-view.test.mjs tests/i18n.test.mjs` | 10 passed |
+| `ui: npm run build` | Passed |
+| `./scripts/check_desktop.sh` | Desktop checked, linted and linked in Debian; existing lint allowances unchanged |
+| `python3 scripts/check_audit.py` with cargo-audit 0.23.0 | `blocking: 0, excused: 9, stale: 0` |
+| Isolated browser preview | Default unchecked; dedicated opt-in survives reload and normal settings save; localized ID/EN panel has no mutation controls; next disabled scan removes it |
+
+Regressions cover real relative/absolute/missing/valid symlinks, permission and
+unsupported operations, scope/ancestor escapes, excluded targets and exclusion
+aliases, loop/hop limits, filename cases, signature aliases/mismatches/unknown
+inputs, bounded reads, stale identity, cancellation/storage rollback, paging and
+scan invalidation. Actions, selection, groups and reviewed manifest stay intact.
+
+## Focused measurements
+
+| Measurement | Before | After | Interpretation |
+|---|---|---|---|
+| Linux stripped release core probe | 1,397,104 B | 1,497,808 B | +100,704 B (~98 KiB), not an installer delta |
+| 24 generated 128-byte files, debug microbenchmark | Not available | 1.846–1.921 ms | Header review with 12 mismatches; 10 samples, no symlink workload |
+
+Both release probes use the same dependency lock and size/LTO/strip settings.
+The baseline reaches catalog summary; the new probe additionally reaches enabled
+diagnostics. No Windows installer or new Android APK size was measured.
+
+Native Windows symlink behavior was not run; drive-prefix normalization was
+implemented lexically. Metadata rechecks are not atomic and cannot detect every
+same-inode/same-size edit within one timestamp interval. UI evidence is the web
+preview, not real-file Tauri IPC; the real filesystem-backed core and actual
+desktop compilation/link were verified separately.

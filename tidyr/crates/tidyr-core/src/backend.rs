@@ -108,6 +108,14 @@ pub trait FileBackend: ContentReader {
     ) -> io::Result<Self::Entries<'a>>;
 
     fn metadata(&self, source: &SourceId) -> io::Result<BackendEntry>;
+
+    /// Read the link itself, never its target. Unsupported providers fail closed.
+    fn read_link(&self, _source: &SourceId) -> io::Result<PathBuf> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "backend cannot read symlinks",
+        ))
+    }
     fn capabilities(&self, entry: &BackendEntry) -> BackendCapabilities;
 
     fn create_dir(&self, destination: &BackendDestination) -> io::Result<SourceId>;
@@ -464,6 +472,10 @@ impl FileBackend for FsBackend {
             path.to_path_buf(),
             fs::symlink_metadata(path)?,
         ))
+    }
+
+    fn read_link(&self, source: &SourceId) -> io::Result<PathBuf> {
+        fs::read_link(path_of(source)?)
     }
 
     fn capabilities(&self, entry: &BackendEntry) -> BackendCapabilities {

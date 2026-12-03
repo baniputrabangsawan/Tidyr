@@ -4,6 +4,7 @@
   import type { CatalogMember, Category, CategoryUsage, PlanDupGroup, PreviewTree } from "../api";
   import { t } from "../i18n";
   import SimilarPhotos from "./SimilarPhotos.svelte";
+  import FileDiagnostics from "./FileDiagnostics.svelte";
   import { screen, plan, largeBatchApproved, scanOutcome } from "../store";
 
   let tab: Category | "semua" = "semua";
@@ -338,6 +339,12 @@
     }
   }
 </script>
+
+{#if $scanOutcome?.diagnostics?.enabled}
+  {#key $scanOutcome}
+    <FileDiagnostics summary={$scanOutcome.diagnostics} />
+  {/key}
+{/if}
 
 {#if $scanOutcome?.similarity?.enabled}
   {#key $scanOutcome}

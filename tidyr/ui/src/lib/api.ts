@@ -26,6 +26,12 @@ export interface FileEntry {
   file_id: string | null;
 }
 
+export interface DiagnosticsConfig { enabled: boolean }
+export interface DiagnosticsSummary { enabled: boolean; checked: number; skipped: number; findings: number; truncated: boolean }
+export type DiagnosticKind = "broken_symlink" | "unresolved_symlink" | "filename_control" | "filename_reserved" | "filename_characters" | "filename_trailing" | "filename_length" | "signature_mismatch";
+export interface DiagnosticFinding { id: number; path: string; kind: DiagnosticKind; expected: string | null; detected: string | null }
+export interface DiagnosticsPage { items: DiagnosticFinding[]; next: number | null; total: number }
+
 export interface SimilarityConfig { enabled: boolean }
 export interface SimilaritySummary {
   enabled: boolean;
@@ -134,6 +140,7 @@ export interface ScanOutcome {
   symlink_count: number;
   empty_count: number;
   similarity?: SimilaritySummary;
+  diagnostics?: DiagnosticsSummary;
 }
 export interface CatalogPage<T> { items: T[]; next: number | null }
 export interface CatalogMember {
@@ -232,6 +239,7 @@ export interface Settings {
   /** Opt-in scheduled review (F17). Off by default. */
   schedule?: ScheduleSettings;
   similarity?: SimilarityConfig;
+  diagnostics?: DiagnosticsConfig;
 }
 
 export interface WatchRootSettings {
@@ -487,6 +495,19 @@ function createSamplePlan(root: string): Plan {
 }
 
 export const api = {
+  getDiagnosticsSettings: async (): Promise<DiagnosticsConfig> => {
+    if (isTauri()) return invoke<DiagnosticsConfig>("get_diagnostics_settings");
+    return { enabled: mockSettings.diagnostics?.enabled ?? false };
+  },
+  saveDiagnosticsSettings: async (config: DiagnosticsConfig): Promise<void> => {
+    if (isTauri()) return invoke<void>("save_diagnostics_settings", { config });
+    mockSettings = { ...mockSettings, diagnostics: { ...config } };
+    try { localStorage.setItem("tidyr-mock-settings", JSON.stringify(mockSettings)); } catch { /* private mode */ }
+  },
+  diagnosticsPage: async (after = 0, limit = 50): Promise<DiagnosticsPage> => {
+    if (isTauri()) return invoke<DiagnosticsPage>("diagnostics_page", { after, limit });
+    return { items: [], next: null, total: 0 };
+  },
   getSimilaritySettings: async (): Promise<SimilarityConfig> => {
     if (isTauri()) return invoke<SimilarityConfig>("get_similarity_settings");
     return { enabled: mockSettings.similarity?.enabled ?? false };
@@ -556,6 +577,7 @@ export const api = {
       symlink_count: 0,
       empty_count: 0,
       similarity: { enabled: mockSettings.similarity?.enabled ?? false, processed: 0, skipped: 0, pairs: 0, truncated: false },
+      diagnostics: { enabled: mockSettings.diagnostics?.enabled ?? false, checked: 0, skipped: 0, findings: 0, truncated: false },
     };
   },
   cancelScan: async (): Promise<void> => {
@@ -819,9 +841,9 @@ export const api = {
   },
   saveSettings: async (settings: Settings): Promise<void> => {
     if (isTauri()) return invoke<void>("save_settings", { settings });
-    mockSettings = settings;
+    mockSettings = { ...settings, similarity: mockSettings.similarity, diagnostics: mockSettings.diagnostics };
     try {
-      localStorage.setItem("tidyr-mock-settings", JSON.stringify(settings));
+      localStorage.setItem("tidyr-mock-settings", JSON.stringify(mockSettings));
     } catch {
       /* ignore */
     }
