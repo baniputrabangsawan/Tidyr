@@ -53,6 +53,30 @@ scan → duplicates-review flow shape.
 
 See [`tidyr/docs/SAFETY.md`](tidyr/docs/SAFETY.md) for the invariant → test mapping.
 
+### Similar-photo review (desktop, optional)
+
+Enable **Similar photos** in Settings, then run a normal folder scan. It is off
+by default. JPEG, PNG and WebP photos are compared locally using a 64-bit dHash;
+the plan screen lists visually similar pairs separately from exact BLAKE3
+duplicates. A short Hamming distance is a heuristic, not proof of equality.
+This list has no action checkboxes and cannot move, quarantine or delete photos,
+including through "select all" or Apply. Existing exact-duplicate and organization
+actions remain separate.
+
+Unsupported, damaged, changed or over-limit images are skipped and counted.
+If a processing limit is reached, the review explicitly reports partial results.
+No model downloads, network requests, background photo scans or Android worker
+are added.
+
+The detector accepts at most 12 megapixels, 8,192 pixels per side and 32 MiB of
+encoded input per image, with a 96 MiB decoded-buffer admission budget. Codec
+working memory is additional; this is not a 96 MiB process-memory guarantee.
+Flat, low-information images and unsupported JPEG pixel formats are skipped.
+Matching stops with a partial-results notice at 20,000 scan entries, 50,000
+candidate comparisons, 256 candidates for one image or 2,048 pairs. Results use
+Hamming distance at most 6/64; crops, rotations and different compositions can
+be missed. No transitive "duplicate group" is inferred from similar pairs.
+
 ## Download / Unduh
 
 Get the latest official pre-built binaries and installers from [GitHub Releases](https://github.com/baniputrabangsawan/Tidyr/releases/latest).
@@ -209,11 +233,10 @@ action uploads artifacts.
 
 ## Known limitations
 
-- Similar-photo (perceptual hash), OCR, background watching, treemap,
-  cloud, and AI features are out of scope by design. WhatsApp organization and
-  photo grouping are presets over the shared rule engine, not a separate code
-  path. Extension points: add a `Detector` producing `plan::Action`s into
-  `Plan`.
+- OCR, treemap, cloud, and AI features remain out of scope. WhatsApp organization
+  and photo grouping use the shared rule engine. Similar-photo review is the
+  separate, optional read-only detector described above, not an equality claim
+  or a new execution path.
 - Hardlink detection uses inode ids (Unix); on Windows hardlinked copies are
   treated as normal duplicates (still safe: keeper invariant holds).
 - macOS/Linux builds are best-effort (`continue-on-error` in release.yml).

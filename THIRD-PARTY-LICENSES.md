@@ -4,6 +4,24 @@ This document lists the open-source libraries and dependencies used by **Tidyr**
 
 Dokumen ini mencantumkan pustaka dan dependensi sumber terbuka yang digunakan oleh **Tidyr**, beserta lisensinya masing-masing.
 
+## Optional photo-review codecs (F18)
+
+These dependencies are enabled by the desktop `similar-images` feature.
+The `image` production build enables PNG/WebP only; JPEG decoding uses
+`jpeg-decoder` to avoid buffering the entire encoded original.
+
+| Crate | Version | License | Scope |
+|---|---|---|---|
+| `image` | 0.25.10 | MIT OR Apache-2.0 | Optional desktop decoder/conversion |
+| `image-webp` | 0.2.5 | MIT OR Apache-2.0 | WebP decoder |
+| `jpeg-decoder` | 0.3.2 | MIT OR Apache-2.0 | Streaming JPEG decoder |
+| `moxcms` | 0.8.1 | BSD-3-Clause OR Apache-2.0 | Image conversion dependency |
+| `pxfm` | 0.1.30 | BSD-3-Clause OR Apache-2.0 | Image conversion dependency |
+| `byteorder-lite` | 0.1.0 | Unlicense OR MIT | Codec byte-order helper |
+| `quick-error` | 2.0.1 | MIT OR Apache-2.0 | Codec error helper |
+| `zune-core` | 0.5.4 | MIT OR Apache-2.0 OR Zlib | Test-only JPEG fixture encoding |
+| `zune-jpeg` | 0.5.15 | MIT OR Apache-2.0 OR Zlib | Test-only JPEG fixture encoding |
+
 ## Rust Dependencies (Crates)
 
 | Crate | Version | License | Repository |

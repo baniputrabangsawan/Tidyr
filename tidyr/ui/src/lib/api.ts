@@ -26,6 +26,26 @@ export interface FileEntry {
   file_id: string | null;
 }
 
+export interface SimilarityConfig { enabled: boolean }
+export interface SimilaritySummary {
+  enabled: boolean;
+  processed: number;
+  skipped: number;
+  pairs: number;
+  truncated: boolean;
+}
+export interface SimilarityPair {
+  id: number;
+  left: FileEntry;
+  right: FileEntry;
+  distance: number;
+}
+export interface SimilarityPage {
+  items: SimilarityPair[];
+  next: number | null;
+  total: number;
+}
+
 export interface PlanAction {
   id: string;
   action: Action;
@@ -113,6 +133,7 @@ export interface ScanOutcome {
   unreadable_count: number;
   symlink_count: number;
   empty_count: number;
+  similarity?: SimilaritySummary;
 }
 export interface CatalogPage<T> { items: T[]; next: number | null }
 export interface CatalogMember {
@@ -210,6 +231,7 @@ export interface Settings {
   watch?: WatchSettings;
   /** Opt-in scheduled review (F17). Off by default. */
   schedule?: ScheduleSettings;
+  similarity?: SimilarityConfig;
 }
 
 export interface WatchRootSettings {
@@ -465,6 +487,19 @@ function createSamplePlan(root: string): Plan {
 }
 
 export const api = {
+  getSimilaritySettings: async (): Promise<SimilarityConfig> => {
+    if (isTauri()) return invoke<SimilarityConfig>("get_similarity_settings");
+    return { enabled: mockSettings.similarity?.enabled ?? false };
+  },
+  saveSimilaritySettings: async (config: SimilarityConfig): Promise<void> => {
+    if (isTauri()) return invoke<void>("save_similarity_settings", { config });
+    mockSettings = { ...mockSettings, similarity: { ...config } };
+    try { localStorage.setItem("tidyr-mock-settings", JSON.stringify(mockSettings)); } catch { /* private mode */ }
+  },
+  similarImagesPage: async (after = 0, limit = 50): Promise<SimilarityPage> => {
+    if (isTauri()) return invoke<SimilarityPage>("similar_images_page", { after, limit });
+    return { items: [], next: null, total: 0 };
+  },
   detectFolders: async (): Promise<DetectedFolder[]> => {
     if (isTauri()) return invoke<DetectedFolder[]>("detect_folders");
     // Web preview: mirror what a typical machine detects, so the flow and the
@@ -520,6 +555,7 @@ export const api = {
       unreadable_count: 0,
       symlink_count: 0,
       empty_count: 0,
+      similarity: { enabled: mockSettings.similarity?.enabled ?? false, processed: 0, skipped: 0, pairs: 0, truncated: false },
     };
   },
   cancelScan: async (): Promise<void> => {

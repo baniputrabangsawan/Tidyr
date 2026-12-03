@@ -8,6 +8,10 @@ repository.workspace = true
 homepage.workspace = true
 description = "Logika inti Tidyr: pemindaian, deduplikasi, perencanaan, karantina, dan pemulihan (undo)"
 
+[features]
+default = []
+similar-images = ["dep:image", "dep:jpeg-decoder"]
+
 [dependencies]
 rayon = "1"
 blake3 = "1"
@@ -19,11 +23,15 @@ serde_json = "1"
 thiserror = "2"
 filetime = "0.2"
 notify = "9.0.0"
+image = { version = "0.25.10", optional = true, default-features = false, features = ["png", "webp"] }
+jpeg-decoder = { version = "0.3.2", optional = true, default-features = false }
 
 [dev-dependencies]
 tempfile = "3"
 proptest = "1"
 criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+# Test/bench fixture encoding only; production has no image JPEG adapter.
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 
 [[bench]]
 name = "catalog"
@@ -32,3 +40,8 @@ harness = false
 [[bench]]
 name = "watch"
 harness = false
+
+[[bench]]
+name = "similarity"
+harness = false
+required-features = ["similar-images"]

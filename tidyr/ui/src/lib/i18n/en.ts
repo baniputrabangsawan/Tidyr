@@ -1,5 +1,28 @@
 // English counterpart of id.ts. Keep keys and interpolation signatures aligned.
 export const en = {
+  similarity: {
+    title: "Similar photos",
+    scanning: "Looking for similar photos…",
+    optIn: "Enable similar-photo review (off by default)",
+    settingsHint: "Checks JPEG, PNG and WebP on your next normal desktop scan.",
+    reviewOnly: "Review only. False positives are possible. Photos are never selected, moved or removed automatically; Apply does not affect these pairs.",
+    save: "Save similar-photo setting",
+    saved: "Saved. Takes effect on the next normal scan.",
+    processed: "Images checked",
+    skipped: "Files skipped",
+    pairs: "Candidate pairs",
+    truncated: "Results were limited. This is not a complete list of similar photos.",
+    empty: "No similar-photo pairs found in this scan.",
+    loading: "Loading similar-photo pairs…",
+    error: "Could not load or save similar-photo review",
+    retry: "Retry",
+    distance: "Hamming distance",
+    distanceHint: "Differing bits out of 64, not confidence. Lower distances suggest greater visual similarity.",
+    previous: "Previous pairs",
+    next: "Next pairs",
+    cancelled: "Review loading cancelled. No photos were changed.",
+    cancel: "Cancel loading",
+  },
   android: {
     tagline: "Organize your media. Stay in control.",
     local: "Processed locally · no uploads",

@@ -3,7 +3,8 @@
   import { api, formatBytes, isTauri } from "../api";
   import type { CatalogMember, Category, CategoryUsage, PlanDupGroup, PreviewTree } from "../api";
   import { t } from "../i18n";
-  import { screen, plan, largeBatchApproved } from "../store";
+  import SimilarPhotos from "./SimilarPhotos.svelte";
+  import { screen, plan, largeBatchApproved, scanOutcome } from "../store";
 
   let tab: Category | "semua" = "semua";
   let confirming = false;
@@ -337,6 +338,12 @@
     }
   }
 </script>
+
+{#if $scanOutcome?.similarity?.enabled}
+  {#key $scanOutcome}
+    <SimilarPhotos summary={$scanOutcome.similarity} />
+  {/key}
+{/if}
 
 {#if $plan}
   <div class="card">

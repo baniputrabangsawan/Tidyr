@@ -2,6 +2,29 @@
 // added later by mirroring this module (design the i18n layer for that).
 
 export const id = {
+  similarity: {
+    title: "Foto mirip",
+    scanning: "Mencari foto mirip…",
+    optIn: "Aktifkan tinjauan foto mirip (nonaktif secara bawaan)",
+    settingsHint: "Memeriksa JPEG, PNG, dan WebP pada pemindaian desktop normal berikutnya.",
+    reviewOnly: "Hanya untuk ditinjau. Hasil bisa keliru. Foto tidak pernah dipilih, dipindahkan, atau dihapus otomatis; Terapkan tidak memengaruhi pasangan ini.",
+    save: "Simpan pengaturan foto mirip",
+    saved: "Tersimpan. Berlaku pada pemindaian normal berikutnya.",
+    processed: "Gambar diperiksa",
+    skipped: "Berkas dilewati",
+    pairs: "Pasangan kandidat",
+    truncated: "Hasil dibatasi. Ini bukan daftar lengkap foto mirip.",
+    empty: "Tidak ditemukan pasangan foto mirip pada pemindaian ini.",
+    loading: "Memuat pasangan foto mirip…",
+    error: "Tidak dapat memuat atau menyimpan tinjauan foto mirip",
+    retry: "Coba lagi",
+    distance: "Jarak Hamming",
+    distanceHint: "Jumlah bit berbeda dari 64, bukan tingkat keyakinan. Jarak lebih kecil mengindikasikan kemiripan visual lebih tinggi.",
+    previous: "Pasangan sebelumnya",
+    next: "Pasangan berikutnya",
+    cancelled: "Pemuatan tinjauan dibatalkan. Tidak ada foto yang diubah.",
+    cancel: "Batalkan pemuatan",
+  },
   android: {
     tagline: "Rapikan media, tetap pegang kendali",
     local: "Pemrosesan lokal · tanpa unggah",

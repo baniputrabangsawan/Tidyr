@@ -62,6 +62,7 @@ pub struct ScanOutcome {
     pub symlink_count: usize,
     pub empty_count: usize,
     pub next: Option<i64>,
+    pub similarity: tidyr_core::similarity::SimilaritySummary,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -200,6 +201,7 @@ async fn scan_folder_cmd(
     let keeper_policy = settings.keeper;
     let rule_set = settings.rules;
     let junk_policy = settings.junk;
+    let similarity_policy = settings.similarity;
     let mut rules: Vec<tidyr_core::rules::ExclusionRule> = settings
         .excluded_folders
         .into_iter()
@@ -276,6 +278,25 @@ async fn scan_folder_cmd(
                     e.to_string()
                 }
             })?;
+        if similarity_policy.enabled {
+            let _ = app_for_events.emit(
+                "tidyr://scan-progress",
+                ProgressPayload {
+                    files: counts.files as u64,
+                    bytes: counts.bytes,
+                    phase: "mencari-foto-mirip".into(),
+                },
+            );
+        }
+        let similarity = store
+            .detect_similar_images(&FsBackend, &similarity_policy, &cancel)
+            .map_err(|e| {
+                if cancel.is_cancelled() {
+                    SCAN_CANCELLED.into()
+                } else {
+                    e.to_string()
+                }
+            })?;
         let page = store
             .page(0, catalog::PAGE_SIZE)
             .map_err(|e| e.to_string())?;
@@ -285,6 +306,7 @@ async fn scan_folder_cmd(
             unreadable_count: counts.unreadable,
             symlink_count: counts.symlinks,
             empty_count: counts.empty,
+            similarity,
         };
         FsBackend::write(
             dir.join("last-plan.json"),
@@ -722,6 +744,54 @@ fn read_store(dir: &std::path::Path) -> Result<catalog::PlanStore, String> {
     catalog::PlanStore::open(&dir.join("cache.db")).map_err(|e| e.to_string())
 }
 
+/// Read-only findings live outside scan_actions and cannot be selected/applied.
+#[tauri::command]
+async fn similar_images_page(
+    app: AppHandle,
+    after: Option<i64>,
+    limit: Option<usize>,
+) -> Result<tidyr_core::similarity::SimilarityPage, String> {
+    let dir = app_data_dir(&app)?;
+    if !read_settings(&dir.join("settings.json"))?
+        .similarity
+        .enabled
+    {
+        return Ok(tidyr_core::similarity::SimilarityPage {
+            items: Vec::new(),
+            next: None,
+            total: 0,
+        });
+    }
+    read_store(&dir)?
+        .similar_images_page(after.unwrap_or(0), limit.unwrap_or(50))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_similarity_settings(
+    app: AppHandle,
+) -> Result<tidyr_core::similarity::SimilarityConfig, String> {
+    Ok(read_settings(&app_data_dir(&app)?.join("settings.json"))?.similarity)
+}
+
+/// Save just this opt-in without replacing unrelated settings or starting work.
+#[tauri::command]
+async fn save_similarity_settings(
+    app: AppHandle,
+    config: tidyr_core::similarity::SimilarityConfig,
+) -> Result<(), String> {
+    let dir = app_data_dir(&app)?;
+    let path = dir.join("settings.json");
+    let mut settings = read_settings(&path)?;
+    settings.similarity = config;
+    FsBackend::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    FsBackend::write(
+        path,
+        serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 async fn plan_page(
     app: AppHandle,
@@ -895,6 +965,9 @@ pub struct Settings {
     /// Opt-in scheduled review (F17). Off by default. Prepares a plan only.
     #[serde(default)]
     pub schedule: tidyr_core::watch::ScheduleConfig,
+    /// F18: desktop-only, review-only perceptual matches; never actions.
+    #[serde(default)]
+    pub similarity: tidyr_core::similarity::SimilarityConfig,
 }
 
 impl Default for Settings {
@@ -917,6 +990,7 @@ impl Default for Settings {
             junk: tidyr_core::rules::JunkPolicy::default(),
             watch: tidyr_core::watch::WatchConfig::default(),
             schedule: tidyr_core::watch::ScheduleConfig::default(),
+            similarity: tidyr_core::similarity::SimilarityConfig::default(),
         }
     }
 }
@@ -1275,6 +1349,9 @@ pub fn run() {
             activate_preset,
             category_usage,
             review_suggestions_page,
+            similar_images_page,
+            get_similarity_settings,
+            save_similarity_settings,
             plan_needs_confirmation,
             preview_tree_cmd,
             apply_plan_cmd,

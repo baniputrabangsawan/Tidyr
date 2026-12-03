@@ -30,6 +30,7 @@ pub mod saf;
 pub mod saf_catalog;
 pub mod safety;
 pub mod scan;
+pub mod similarity;
 pub mod source;
 pub mod watch;
 pub mod watch_source;

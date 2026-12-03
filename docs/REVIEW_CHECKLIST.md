@@ -333,3 +333,57 @@ image cannot silently change the result.
   lints that only a *newer* clippy flags (`scan.rs` redundant guard,
   `Ok(outcome??)`), both from earlier commits, not from this work.
 
+
+# F18: optional desktop similar-photo review
+
+- Off by default, including older settings. A dedicated settings save preserves
+  unrelated settings; the normal settings save preserves the photo-review opt-in.
+- Explicit normal desktop scans only. Existing catalog entries/content streams,
+  Settings and Indonesian/English dictionaries are reused. There is no new
+  scanner, action kind, keeper, journal, apply route or Android worker.
+- JPEG/PNG/WebP produce bounded, paged 64-bit dHash pairs in separate SQLite
+  tables. They cannot be selected or applied and do not affect exact duplicate
+  groups or reclaimable-byte claims.
+- Unsupported, corrupt, changed, oversized and low-information inputs are
+  skipped. Partial coverage is visible. Limits and codec-memory caveats are
+  documented in `tidyr/docs/SAFETY.md`; 96 MiB is a decoded-buffer admission
+  budget, not a process-memory guarantee.
+
+## Focused verification
+
+| Command / surface | Observed result |
+|---|---|
+| `cargo fmt --all -- --check` | Passed |
+| `cargo test -p tidyr-core --offline --test similarity` | 1 default-off regression passed |
+| `cargo test -p tidyr-core --offline --features similar-images --test similarity` | 13 regressions passed |
+| `cargo test -p tidyr-core --offline --features similar-images --lib similarity::` | 2 golden-hash/admission tests passed |
+| `cargo clippy -p tidyr-core --offline --features similar-images --lib --test similarity --bench similarity -- -D warnings` | Passed |
+| `ui: npm run check` | 0 errors; 2 existing tsconfig warnings |
+| `ui: node --test tests/similarity-view.test.mjs tests/i18n.test.mjs` | 7 passed |
+| `ui: npm run build` | Passed |
+| `./scripts/check_desktop.sh` | Real Linux desktop shell checked, linted and linked in Debian container; existing lint allowances unchanged |
+| `python3 scripts/check_audit.py` with cargo-audit 0.23.0 | `blocking: 0, excused: 9, stale: 0` |
+| `cargo tree -p tidyr -e normal --offline` | Production image PNG/WebP + streaming JPEG; no zune JPEG decoder |
+| Isolated browser preview | Default unchecked; opt-in survives reload and normal settings save; ID/EN labels; enabled scan shows read-only empty panel without fabricated pairs; next disabled scan hides it |
+
+The image regressions cover cross-format patterned images, dissimilar/flat
+images, exact duplicates and identity aliases, stale input and scan invalidation,
+cancellation during reads, bounds, pair paging, candidate caps and the 6/7-bit
+threshold. Backend instrumentation rejects any detector mutation.
+
+## Focused measurements
+
+| Measurement | Before | After | Delta / interpretation |
+|---|---|---|---|
+| Linux stripped release core probe | 1,396,976 B | 1,909,240 B | +512,264 B (~500 KiB); not an installer measurement |
+| 24 generated 90x80 JPEG/PNG/WebP images, debug microbenchmark | Not available | 92.154–93.785 ms | Decode + index + review, 10 samples |
+
+The probe uses the same pinned baseline dependency lock: before calls catalog
+summary; after additionally reaches enabled detection. Its release profile uses
+size optimization, LTO and stripping. The optional codec is excluded from the
+Android/default core feature set. No Windows installer or updated Android APK
+size was measured for F18.
+
+Browser evidence is the web preview, not real-photo Tauri IPC. The desktop shell
+was genuinely compiled/linked; the detector was exercised through the real
+filesystem-backed catalog tests, not fabricated browser photo matches.

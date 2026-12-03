@@ -45,6 +45,9 @@
         if (e.payload.phase === "mencari-duplikat") {
           hashing = true;
           phase = $t.scan.phase_hash;
+        } else if (e.payload.phase === "mencari-foto-mirip") {
+          hashing = false;
+          phase = $t.similarity.scanning;
         } else {
           phase = $t.scan.phase_scan;
         }

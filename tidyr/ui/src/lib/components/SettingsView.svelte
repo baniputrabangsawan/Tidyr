@@ -9,6 +9,39 @@
   let saved = false;
   let quarantineInfo: QuarantineInfo | null = null;
   let newExcluded = "";
+  let similarityEnabled = false;
+  let similarityReady = false;
+  let similaritySaving = false;
+  let similaritySaved = false;
+  let similarityError = "";
+
+  onMount(async () => {
+    try {
+      const config = await api.getSimilaritySettings();
+      similarityEnabled = config.enabled;
+      settings.update((value) => value ? { ...value, similarity: config } : value);
+      similarityReady = true;
+    } catch (e) { similarityError = String(e); }
+  });
+
+  async function saveSimilarity() {
+    similaritySaving = true;
+    similaritySaved = false;
+    similarityError = "";
+    try {
+      const config = { enabled: similarityEnabled };
+      await api.saveSimilaritySettings(config);
+      settings.update((value) => value ? { ...value, similarity: config } : value);
+      similaritySaved = true;
+    } catch (e) { similarityError = String(e); }
+    finally { similaritySaving = false; }
+  }
+
+  // Normalize legacy optional sections before their bound inputs render.
+  $: if ($settings) {
+    watchOf();
+    scheduleOf();
+  }
 
   onMount(async () => {
     try {
@@ -163,6 +196,22 @@
 {#if $settings}
   <div class="card">
     <h2>{$t.settings.title}</h2>
+
+    <div class="card">
+      <h3>{$t.similarity.title}</h3>
+      <label>
+        <input type="checkbox" bind:checked={similarityEnabled}
+          disabled={!similarityReady || similaritySaving}
+          aria-describedby="similarity-settings-hint"
+          on:change={() => { similaritySaved = false; }} />
+        {$t.similarity.optIn}
+      </label>
+      <p id="similarity-settings-hint" class="muted">{$t.similarity.settingsHint}</p>
+      <p class="muted">{$t.similarity.reviewOnly}</p>
+      <button on:click={saveSimilarity} disabled={!similarityReady || similaritySaving}>{$t.similarity.save}</button>
+      {#if similaritySaved}<p role="status">{$t.similarity.saved}</p>{/if}
+      {#if similarityError}<p class="error" role="alert">{$t.similarity.error}: {similarityError}</p>{/if}
+    </div>
 
     <div class="row" style="flex-direction: column; align-items: flex-start; gap: 4px; margin-bottom: 16px;">
       <strong>{$t.settings.quarantineDir}</strong>

@@ -23,6 +23,7 @@ tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 anyhow = "1"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
+tidyr-core = { path = "../crates/tidyr-core", features = ["similar-images"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-updater = "2"
 

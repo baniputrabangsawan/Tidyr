@@ -198,6 +198,42 @@ Tauri shell and the CLI inherit them automatically.
   `a_group_whose_bytes_disagree_is_refused_not_planned`,
   `verification_can_be_cancelled_mid_comparison`.
 
+## Similar-photo review (F18, desktop only)
+
+- The persisted opt-in defaults to false, including when older settings omit it.
+  A disabled detector performs no image reads. Image decoding is an optional
+  core Cargo feature, enabled for the desktop shell but not for Android.
+- It consumes existing scan-catalog entries through `FileBackend` /
+  `ContentReader`; it does not walk directories or create another exact hasher.
+- JPEG/PNG/WebP decoding is sequential and resource-limited. Changed sources,
+  malformed data and unsupported images are skipped rather than trusted.
+  Cancellation discards incomplete review output.
+- 64-bit dHash/Hamming matches are suggestions only. They are stored separately
+  from `scan_actions` and exact duplicate groups, with no keeper, reclaimed-byte
+  claim, selection flag, mutation command or automatic-application route.
+  Enabling all actions and applying a normal plan cannot apply a similarity pair.
+- Results are bounded and paged; reaching a result or candidate limit is reported
+  as partial coverage, never silently presented as an exhaustive photo review.
+- Regressions live in `tests/similarity.rs` (feature `similar-images`): opt-out
+  does no reads, similarity never changes actions/groups, exact duplicates and
+  aliases stay distinct from perceptual matches, decoding/cancellation limits,
+  paging and stale-scan invalidation.
+- Matching uses 9x8 luminance samples and 64 adjacent-pixel comparisons, with
+  Hamming distance at most 6. Eight indexed byte bands limit candidate lookup;
+  pairs are not transitively merged. A luminance range below 16 is treated as
+  low-information and skipped, not proof of similarity.
+- Per-image hard admission limits: 8,192 pixels/side, 12 megapixels, 32 MiB
+  encoded input and 96 MiB for decoded output plus luminance. Available codec
+  allocation limits are also configured, but are best-effort: WebP can allocate
+  additional working memory, so 96 MiB is not a total decoder/process cap.
+  JPEG uses `jpeg-decoder` directly to avoid `image`'s full-original JPEG
+  buffering; CMYK/16-bit JPEG is skipped. Production `image` features are PNG/WebP
+  only; JPEG encoding via `image` is a test-fixture dependency.
+- Work/result limits: 20,000 catalog entries, 256 candidates per image, 50,000
+  comparisons overall and 2,048 review pairs. Unsupported/skipped inputs and
+  truncated coverage remain visible in the scan summary.
+
+
 ## Watching and schedules (F16/F17)
 
 Optional, off by default, and never a background daemon: the OS watcher is
