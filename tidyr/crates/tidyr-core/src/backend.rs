@@ -397,8 +397,32 @@ fn entry_from_metadata(path: PathBuf, metadata: fs::Metadata) -> BackendEntry {
         relative_path: String::new(),
         favorite: None,
         generation: None,
-        provider_version: None,
+        provider_version: if kind == EntryKind::Directory {
+            directory_version(&metadata)
+        } else {
+            None
+        },
     }
+}
+
+// Preserve subsecond directory changes from the metadata already obtained by
+// listing/metadata. Seconds-only file timestamps cannot prove a full listing
+// remained unchanged when children are added or removed in the same second.
+fn directory_version(metadata: &fs::Metadata) -> Option<String> {
+    let modified = metadata.modified().ok()?;
+    let version = match modified.duration_since(UNIX_EPOCH) {
+        Ok(value) => format!("dir-v1:{}:{}", value.as_secs(), value.subsec_nanos()),
+        Err(error) => {
+            let value = error.duration();
+            format!("dir-v1:-{}:{}", value.as_secs(), value.subsec_nanos())
+        }
+    };
+    #[cfg(unix)]
+    let version = {
+        use std::os::unix::fs::MetadataExt;
+        format!("{version}:{}:{}", metadata.ctime(), metadata.ctime_nsec())
+    };
+    Some(version)
 }
 
 fn seconds_since_epoch(time: SystemTime) -> Option<i64> {

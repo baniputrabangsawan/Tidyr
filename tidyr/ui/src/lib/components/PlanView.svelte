@@ -5,6 +5,7 @@
   import { t } from "../i18n";
   import SimilarPhotos from "./SimilarPhotos.svelte";
   import FileDiagnostics from "./FileDiagnostics.svelte";
+  import DuplicateFolders from "./DuplicateFolders.svelte";
   import { screen, plan, largeBatchApproved, scanOutcome } from "../store";
 
   let tab: Category | "semua" = "semua";
@@ -349,6 +350,12 @@
 {#if $scanOutcome?.similarity?.enabled}
   {#key $scanOutcome}
     <SimilarPhotos summary={$scanOutcome.similarity} />
+  {/key}
+{/if}
+
+{#if $scanOutcome?.folder_duplicates?.enabled}
+  {#key $scanOutcome}
+    <DuplicateFolders summary={$scanOutcome.folder_duplicates} />
   {/key}
 {/if}
 

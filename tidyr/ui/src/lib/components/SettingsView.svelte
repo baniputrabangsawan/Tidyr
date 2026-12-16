@@ -19,6 +19,33 @@
   let diagnosticsSaving = false;
   let diagnosticsSaved = false;
   let diagnosticsError = "";
+  let folderDuplicatesEnabled = false;
+  let folderDuplicatesReady = false;
+  let folderDuplicatesSaving = false;
+  let folderDuplicatesSaved = false;
+  let folderDuplicatesError = "";
+
+  onMount(async () => {
+    try {
+      const config = await api.getFolderDuplicatesSettings();
+      folderDuplicatesEnabled = config.enabled;
+      settings.update((value) => value ? { ...value, folder_duplicates: config } : value);
+      folderDuplicatesReady = true;
+    } catch (e) { folderDuplicatesError = String(e); }
+  });
+
+  async function saveFolderDuplicates() {
+    folderDuplicatesSaving = true;
+    folderDuplicatesSaved = false;
+    folderDuplicatesError = "";
+    try {
+      const config = { enabled: folderDuplicatesEnabled };
+      await api.saveFolderDuplicatesSettings(config);
+      settings.update((value) => value ? { ...value, folder_duplicates: config } : value);
+      folderDuplicatesSaved = true;
+    } catch (e) { folderDuplicatesError = String(e); }
+    finally { folderDuplicatesSaving = false; }
+  }
 
   onMount(async () => {
     try {
@@ -224,6 +251,22 @@
 {#if $settings}
   <div class="card">
     <h2>{$t.settings.title}</h2>
+
+    <div class="card">
+      <h3>{$t.folderDuplicates.title}</h3>
+      <label>
+        <input type="checkbox" bind:checked={folderDuplicatesEnabled}
+          disabled={!folderDuplicatesReady || folderDuplicatesSaving}
+          aria-describedby="folder-duplicates-settings-hint"
+          on:change={() => { folderDuplicatesSaved = false; }} />
+        {$t.folderDuplicates.optIn}
+      </label>
+      <p id="folder-duplicates-settings-hint" class="muted">{$t.folderDuplicates.settingsHint}</p>
+      <p class="muted">{$t.folderDuplicates.reviewOnly}</p>
+      <button on:click={saveFolderDuplicates} disabled={!folderDuplicatesReady || folderDuplicatesSaving}>{$t.folderDuplicates.save}</button>
+      {#if folderDuplicatesSaved}<p role="status">{$t.folderDuplicates.saved}</p>{/if}
+      {#if folderDuplicatesError}<p class="error" role="alert">{$t.folderDuplicates.error}: {folderDuplicatesError}</p>{/if}
+    </div>
 
     <div class="card">
       <h3>{$t.similarity.title}</h3>

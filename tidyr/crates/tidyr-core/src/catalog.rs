@@ -106,6 +106,7 @@ struct ScanFilter<'a> {
     folders: &'a [PathBuf],
     exclusions: &'a crate::rules::Exclusions,
     root: Option<&'a Path>,
+    listing: Option<&'a SourceId>,
 }
 
 impl ScanFilter<'_> {
@@ -299,6 +300,8 @@ impl PlanStore {
             ("scan_dirs", "identity", "TEXT"),
             ("scan_entries", "parent", "TEXT"),
             ("scan_dirs", "parent", "TEXT"),
+            ("scan_dirs", "complete", "INTEGER NOT NULL DEFAULT 0"),
+            ("scan_dirs", "backend", "TEXT"),
             // INTEGER affinity: review paging orders by this column, so its
             // numeric type must survive migration of an existing catalog.
             ("scan_actions", "mtime", "INTEGER"),
@@ -315,6 +318,10 @@ impl PlanStore {
         }
         conn.execute(
             "CREATE INDEX IF NOT EXISTS scan_dirs_parent ON scan_dirs(parent,id)",
+            [],
+        )?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS scan_dirs_path ON scan_dirs(path)",
             [],
         )?;
         conn.execute(
@@ -421,6 +428,7 @@ impl PlanStore {
                 folders: &excluded_folders,
                 exclusions,
                 root: Some(&root_path),
+                listing: Some(root),
             };
             let entries = backend.list(ListingRoot::Directory(root), cancel)?;
             self.consume_listing(entries, true, &filter, progress, cancel, &|_| true)?;
@@ -451,6 +459,7 @@ impl PlanStore {
                         folders: &excluded_folders,
                         exclusions,
                         root: owner.as_deref(),
+                        listing: Some(&source),
                     };
                     self.consume_listing(entries, true, &filter, progress, cancel, &|_| true)?;
                 }
@@ -877,6 +886,7 @@ impl PlanStore {
                     folders: &excluded_folders,
                     exclusions,
                     root: scan_root.as_deref(),
+                    listing: None,
                 };
                 self.consume_listing(entries, strict, &filter, progress, cancel, predicate)?;
             }
@@ -901,6 +911,7 @@ impl PlanStore {
                         folders: &excluded_folders,
                         exclusions,
                         root: scan_root.as_deref(),
+                        listing: Some(&source),
                     };
                     self.consume_listing(entries, strict, &filter, progress, cancel, predicate)?
                 }
@@ -927,7 +938,7 @@ impl PlanStore {
         };
         self.conn
             .prepare_cached(
-                "INSERT OR IGNORE INTO scan_dirs(source_key,source,path,depth,identity,parent) VALUES(?1,?2,?3,?4,?5,?6)",
+                "INSERT OR IGNORE INTO scan_dirs(source_key,source,path,depth,identity,parent,backend) VALUES(?1,?2,?3,?4,?5,?6,?7)",
             )?
             .execute(params![
                 entry.source.key(),
@@ -935,7 +946,8 @@ impl PlanStore {
                 entry.file.path.to_string_lossy(),
                 entry.file.path.components().count() as i64,
                 identity,
-                entry.file.path.parent().map(|p| p.to_string_lossy().into_owned())
+                entry.file.path.parent().map(|p| p.to_string_lossy().into_owned()),
+                serde_json::to_string(entry)?
             ])?;
         Ok(())
     }
@@ -949,6 +961,12 @@ impl PlanStore {
         cancel: &CancelFlag,
         predicate: &dyn Fn(&BackendEntry) -> bool,
     ) -> Result<()> {
+        if let Some(source) = filter.listing {
+            self.conn.execute(
+                "UPDATE scan_dirs SET complete=1 WHERE source_key=?1",
+                [source.key()],
+            )?;
+        }
         let mut batch = Vec::with_capacity(self.batch_size);
         for entry in entries {
             interrupted(cancel)?;
@@ -956,8 +974,9 @@ impl PlanStore {
                 Ok(entry) if entry.kind == EntryKind::Directory || predicate(&entry) => {
                     batch.push(entry)
                 }
-                Ok(_) => {}
+                Ok(_) => self.incomplete_listing(filter)?,
                 Err(error) => {
+                    self.incomplete_listing(filter)?;
                     self.issue("unreadable", Path::new(""), &error.to_string())?;
                     if strict {
                         return Err(error.into());
@@ -969,7 +988,18 @@ impl PlanStore {
                 batch.clear();
             }
         }
-        self.insert_batch(&batch, filter, progress, cancel)
+        self.insert_batch(&batch, filter, progress, cancel)?;
+        interrupted(cancel)
+    }
+
+    fn incomplete_listing(&self, filter: &ScanFilter<'_>) -> Result<()> {
+        if let Some(source) = filter.listing {
+            self.conn.execute(
+                "UPDATE scan_dirs SET complete=0 WHERE source_key=?1",
+                [source.key()],
+            )?;
+        }
+        Ok(())
     }
 
     fn insert_batch(
@@ -983,6 +1013,7 @@ impl PlanStore {
         for entry in batch {
             interrupted(cancel)?;
             if entry.hidden && entry.kind != EntryKind::Symlink {
+                self.incomplete_listing(filter)?;
                 continue;
             }
             if let SourceId::Path { path } = &entry.source {
@@ -993,12 +1024,16 @@ impl PlanStore {
                     .map(|tail| tail.to_string_lossy().replace('\\', "/"))
                     .unwrap_or_default();
                 if filter.excludes(&relative, &canonical) {
+                    self.incomplete_listing(filter)?;
                     continue;
                 }
             }
             match entry.kind {
                 EntryKind::Directory => self.insert_directory(entry)?,
-                EntryKind::Symlink => self.issue("symlink", &entry.file.path, "never followed")?,
+                EntryKind::Symlink => {
+                    self.incomplete_listing(filter)?;
+                    self.issue("symlink", &entry.file.path, "never followed")?;
+                }
                 EntryKind::File => {
                     // Only filesystem inode IDs identify aliases; provider IDs
                     // from different authorities must never collide.
@@ -1022,7 +1057,7 @@ impl PlanStore {
                             .fetch_add(entry.file.size, Ordering::Relaxed);
                     }
                 }
-                EntryKind::Other => {}
+                EntryKind::Other => self.incomplete_listing(filter)?,
             }
         }
         tx.commit()?;

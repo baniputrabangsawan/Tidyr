@@ -95,6 +95,26 @@ scan, automatic repair, background diagnostic scan or Android worker is added.
 Normal scan exclusions and hidden-file rules still apply. Windows-specific
 symlink behavior has not been exercised on a native Windows system.
 
+### Duplicate folders (desktop, optional)
+
+Enable **Duplicate folders** in Settings before a normal folder scan. It is off
+by default. The review groups folders whose relative child names, entry types,
+subdirectory structure and file sizes/full BLAKE3 hashes match. A folder's own
+name is ignored; empty files and empty subdirectories still count as contents.
+Names are compared exactly, without case folding or Unicode normalization.
+
+Only complete observed trees qualify. Hidden/excluded children, symlinks,
+unsupported entries, unreadable or changed contents invalidate the containing
+tree rather than disappearing from its comparison. Existing file hashes are
+reused; any additional hashing uses the same streaming BLAKE3 implementation.
+Folder matches never become plan actions, choose a keeper, or claim reclaimable
+space. Displayed bytes are logical bytes per folder, including hardlinked files.
+Ordinary independent plan actions can still affect those files.
+
+No background detection, automatic cleanup, or Android worker is added. Results
+are bounded and paged; skipped or partial coverage is visible. This is a
+scan-time observation, not an atomic filesystem snapshot or permission to delete.
+
 ## Download / Unduh
 
 Get the latest official pre-built binaries and installers from [GitHub Releases](https://github.com/baniputrabangsawan/Tidyr/releases/latest).

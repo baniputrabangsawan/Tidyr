@@ -266,6 +266,38 @@ Tauri shell and the CLI inherit them automatically.
 - Focused regressions: `tests/diagnostics.rs`; UI API persistence and detached
   read-only rendering: `ui/tests/diagnostics-view.test.mjs`.
 
+## Duplicate folder review (F20, desktop only)
+
+- `Settings.folder_duplicates.enabled` defaults to false, including older
+  settings. Only an explicit normal desktop scan invokes detection; changing
+  settings does not start work. No watcher/scheduler or Android worker invokes it.
+- The existing scanner records direct-listing completeness and directory metadata
+  from observations it already makes. Hidden/excluded/predicate-filtered children,
+  symlinks, unsupported entries and listing errors make that directory incomplete.
+  Older catalogs without completeness evidence require a new scan.
+- The detector consumes catalog rows, not another directory traversal. Complete
+  subtrees are folded bottom-up with typed, length-delimited, sorted child
+  manifests. Relative names/types/structure and file sizes/full BLAKE3 hashes
+  must match; empty files and empty directories are represented distinctly.
+  Root basenames, timestamps and permissions are not equality criteria.
+- Existing scanned full hashes are reused only when metadata still matches;
+  missing hashes use the shared streaming hasher. New hashes/manifests/results
+  stay in private review tables, never modifying action snapshots, selections,
+  exact duplicate groups, keeper policy or the reviewed plan manifest.
+- Stale, unreadable, incomplete, over-limit or unsupported children invalidate
+  their ancestors. Source ancestor checks refuse symlink replacements before
+  file reads. Cancellation/errors discard partial and old results.
+- Folder matches have no apply/rename/quarantine/delete route, keeper or
+  reclaimable-byte claim. Files/bytes describe one tree's logical contents,
+  not physical savings; hardlink sharing and nested matches can overlap.
+- Results and members are separately paged and bound to the current scan identity.
+  A new scan or disabled setting cannot revive a previous review.
+- Metadata rechecks and cached hashes are not atomic snapshots. Same-identity,
+  same-size edits within the timestamp resolution may evade those checks.
+  Native Windows behavior is not established by Linux tests.
+- Regressions: `tests/folder_duplicates.rs` and
+  `ui/tests/folder-duplicates-view.test.mjs`.
+
 ## Watching and schedules (F16/F17)
 
 Optional, off by default, and never a background daemon: the OS watcher is

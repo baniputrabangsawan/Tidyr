@@ -52,6 +52,14 @@ export interface SimilarityPage {
   total: number;
 }
 
+export interface FolderDuplicatesConfig { enabled: boolean }
+export interface FolderDuplicatesSummary { enabled: boolean; checked: number; skipped: number; groups: number; truncated: boolean }
+/** Files and logical bytes are per tree, not reclaimable space. */
+export interface FolderDuplicateGroup { id: number; folders: number; files: number; bytes: number }
+export interface FolderDuplicateMember { id: number; path: string }
+export interface FolderDuplicateGroupsPage { items: FolderDuplicateGroup[]; next: number | null; total: number }
+export interface FolderDuplicateMembersPage { items: FolderDuplicateMember[]; next: number | null; total: number }
+
 export interface PlanAction {
   id: string;
   action: Action;
@@ -141,6 +149,7 @@ export interface ScanOutcome {
   empty_count: number;
   similarity?: SimilaritySummary;
   diagnostics?: DiagnosticsSummary;
+  folder_duplicates?: FolderDuplicatesSummary;
 }
 export interface CatalogPage<T> { items: T[]; next: number | null }
 export interface CatalogMember {
@@ -240,6 +249,7 @@ export interface Settings {
   schedule?: ScheduleSettings;
   similarity?: SimilarityConfig;
   diagnostics?: DiagnosticsConfig;
+  folder_duplicates?: FolderDuplicatesConfig;
 }
 
 export interface WatchRootSettings {
@@ -495,6 +505,23 @@ function createSamplePlan(root: string): Plan {
 }
 
 export const api = {
+  getFolderDuplicatesSettings: async (): Promise<FolderDuplicatesConfig> => {
+    if (isTauri()) return invoke<FolderDuplicatesConfig>("get_folder_duplicates_settings");
+    return { enabled: mockSettings.folder_duplicates?.enabled ?? false };
+  },
+  saveFolderDuplicatesSettings: async (config: FolderDuplicatesConfig): Promise<void> => {
+    if (isTauri()) return invoke<void>("save_folder_duplicates_settings", { config });
+    mockSettings = { ...mockSettings, folder_duplicates: { ...config } };
+    try { localStorage.setItem("tidyr-mock-settings", JSON.stringify(mockSettings)); } catch { /* private mode */ }
+  },
+  folderDuplicateGroupsPage: async (after = 0, limit = 8): Promise<FolderDuplicateGroupsPage> => {
+    if (isTauri()) return invoke<FolderDuplicateGroupsPage>("folder_duplicate_groups_page", { after, limit });
+    return { items: [], next: null, total: 0 };
+  },
+  folderDuplicateMembersPage: async (groupId: number, after = 0, limit = 20): Promise<FolderDuplicateMembersPage> => {
+    if (isTauri()) return invoke<FolderDuplicateMembersPage>("folder_duplicate_members_page", { groupId, after, limit });
+    return { items: [], next: null, total: 0 };
+  },
   getDiagnosticsSettings: async (): Promise<DiagnosticsConfig> => {
     if (isTauri()) return invoke<DiagnosticsConfig>("get_diagnostics_settings");
     return { enabled: mockSettings.diagnostics?.enabled ?? false };
@@ -578,6 +605,7 @@ export const api = {
       empty_count: 0,
       similarity: { enabled: mockSettings.similarity?.enabled ?? false, processed: 0, skipped: 0, pairs: 0, truncated: false },
       diagnostics: { enabled: mockSettings.diagnostics?.enabled ?? false, checked: 0, skipped: 0, findings: 0, truncated: false },
+      folder_duplicates: { enabled: mockSettings.folder_duplicates?.enabled ?? false, checked: 0, skipped: 0, groups: 0, truncated: false },
     };
   },
   cancelScan: async (): Promise<void> => {
@@ -812,7 +840,7 @@ export const api = {
    */
   applyWatchSettings: async (settings: Settings): Promise<void> => {
     if (isTauri()) return invoke<void>("watch_apply_settings", { settings });
-    mockSettings = settings;
+    mockSettings = { ...settings, similarity: mockSettings.similarity, diagnostics: mockSettings.diagnostics, folder_duplicates: mockSettings.folder_duplicates };
   },
   /**
    * Ask the shell to prepare a scheduled plan if one is due. Call on launch and
@@ -841,7 +869,7 @@ export const api = {
   },
   saveSettings: async (settings: Settings): Promise<void> => {
     if (isTauri()) return invoke<void>("save_settings", { settings });
-    mockSettings = { ...settings, similarity: mockSettings.similarity, diagnostics: mockSettings.diagnostics };
+    mockSettings = { ...settings, similarity: mockSettings.similarity, diagnostics: mockSettings.diagnostics, folder_duplicates: mockSettings.folder_duplicates };
     try {
       localStorage.setItem("tidyr-mock-settings", JSON.stringify(mockSettings));
     } catch {

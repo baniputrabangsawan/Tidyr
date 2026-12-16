@@ -2,6 +2,31 @@
 // added later by mirroring this module (design the i18n layer for that).
 
 export const id = {
+  folderDuplicates: {
+    title: "Folder duplikat",
+    scanning: "Mencari folder duplikat…",
+    optIn: "Aktifkan tinjauan folder duplikat (nonaktif secara bawaan)",
+    settingsHint: "Hanya pada pemindaian desktop normal yang Anda mulai berikutnya, bukan pemantauan atau jadwal.",
+    reviewOnly: "Hanya pengamatan untuk ditinjau, tanpa tindakan atau pilihan salinan utama. Tindakan perapian terpisah tetap dapat memengaruhi berkas yang sama.",
+    matching: "Nama relatif anak, jenis, struktur, ukuran berkas, dan hash BLAKE3 seluruh isi harus sama persis. Nama folder teratas diabaikan; huruf besar/kecil dan Unicode tidak dinormalisasi. Berkas kosong dan subfolder kosong ikut dibandingkan. Folder kosong juga valid.",
+    limitations: "Subpohon yang dikecualikan, tersembunyi, tidak terbaca, atau berisi symlink tidak lengkap dan tidak dinyatakan cocok. Tinjauan ini bukan bukti kesamaan di luar cakupan pemindaian.",
+    logicalHint: "Jumlah berkas dan ukuran logis adalah per folder, bukan perkiraan penghematan ruang.",
+    save: "Simpan pengaturan folder duplikat",
+    saved: "Tersimpan. Berlaku pada pemindaian eksplisit berikutnya.",
+    checked: "Folder diperiksa", skipped: "Folder dilewati", groups: "Kelompok",
+    folders: "Folder dalam kelompok", files: "Berkas per folder", bytes: "Ukuran logis per folder",
+    truncated: "Cakupan sebagian. Hasil dibatasi; ini bukan daftar lengkap folder duplikat.",
+    partial: "Cakupan sebagian: folder yang dilewati tidak dapat dibandingkan secara lengkap.",
+    empty: "Tidak ditemukan kelompok folder duplikat pada pemindaian ini.",
+    loading: "Memuat kelompok folder…", loadingMembers: "Memuat folder dalam kelompok…",
+    error: "Tidak dapat memuat atau menyimpan tinjauan folder duplikat",
+    retry: "Coba lagi", cancel: "Batalkan pemuatan kelompok", cancelMembers: "Batalkan pemuatan folder",
+    cancelled: "Pemuatan dibatalkan. Tidak ada berkas yang diubah.",
+    previous: "Kelompok sebelumnya", next: "Kelompok berikutnya",
+    previousMembers: "Folder sebelumnya", nextMembers: "Folder berikutnya",
+    showFolders: "Tampilkan folder", memberTitle: "Folder dalam kelompok yang ditampilkan",
+    emptyMembers: "Tidak ada folder untuk ditampilkan. Hasil pemindaian mungkin telah berubah.",
+  },
   diagnostics: {
     title: "Diagnostik berkas",
     scanning: "Memeriksa diagnostik berkas…",

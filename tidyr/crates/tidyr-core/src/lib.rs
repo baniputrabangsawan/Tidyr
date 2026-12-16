@@ -20,6 +20,7 @@ pub mod detect;
 pub mod device;
 pub mod diagnostics;
 pub mod error;
+pub mod folder_duplicates;
 pub mod journal;
 pub mod keeper;
 pub mod mobile;

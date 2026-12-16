@@ -49,3 +49,7 @@ required-features = ["similar-images"]
 [[bench]]
 name = "diagnostics"
 harness = false
+
+[[bench]]
+name = "folder_duplicates"
+harness = false

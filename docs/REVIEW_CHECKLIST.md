@@ -457,3 +457,91 @@ implemented lexically. Metadata rechecks are not atomic and cannot detect every
 same-inode/same-size edit within one timestamp interval. UI evidence is the web
 preview, not real-file Tauri IPC; the real filesystem-backed core and actual
 desktop compilation/link were verified separately.
+
+# F20: optional desktop duplicate-folder review
+
+Default-off `Settings.folder_duplicates` affects the next explicit normal desktop
+scan only. Settings saves preserve the other review flags. The separate review
+pages groups and their members independently; no selection, keeper, move, delete,
+quarantine, auto-apply, watcher/scheduler integration or Android worker is added.
+
+## Reuse and completeness
+
+- `folder_duplicates.rs` aggregates the existing catalog bottom-up. It reuses
+  existing file hashes and `dedupe::hash_stream`; there is no second traversal
+  or file-content hasher. Length-delimited manifests include relative names,
+  entry types, file lengths/hashes and child-directory digests.
+- Empty files/directories count. Top-level folder names, permissions and
+  timestamps are not equality semantics. Case and Unicode names compare exactly.
+- Existing scan rows now retain direct-listing completeness, parent ownership
+  and directory metadata. Hidden/excluded children, symlinks, unsupported entries,
+  predicate rejection and listing errors invalidate the containing tree.
+  Unknown completeness in old catalogs fails closed.
+- The existing F19 scope/metadata guards moved into `safety.rs` for shared use;
+  diagnostics behavior is retained. Directory snapshots use high-resolution
+  modification timestamps and Unix change timestamps from already-read metadata.
+  A regression catches a new child appearing during file reads.
+- Detection performs no backend I/O when off, and creates no feature tables.
+  Ordinary scans retain the additional metadata bookkeeping even when off.
+- Results cannot alter ordinary actions, selection, duplicate groups or reviewed
+  manifests. Logical bytes describe one member tree, never physical savings.
+
+## Bounds
+
+At most 20,000 file rows, 10,000 directory rows, relative depth 128, 256 MiB of
+additional file reads, 2,048 groups and 128 records per API page. Existing
+deduplication reads are outside the additional-read budget. The UI requests
+8 groups and 20 members at a time. Over-limit or incomplete work is reported;
+invalid children cannot disappear and make a partial tree look complete.
+Cancellation/storage failure discards old and partial review output; results
+are tied to the existing scan identity.
+
+## Focused verification
+
+| Command / surface | Observed result |
+|---|---|
+| `cargo fmt --all -- --check` | Passed |
+| `cargo test -p tidyr-core --offline --test folder_duplicates --test diagnostics --test catalog --test backend_contract --test exclusions --test multi_root --test empty_cleanup` | 69 passed, including 22 F20 regressions |
+| `cargo test -p tidyr-core --offline --lib safety::tests` | 12 passed |
+| `cargo test -p tidyr-core --offline --lib scan::tests` | 6 passed |
+| `cargo test -p tidyr-core --offline --features similar-images --test similarity` | 13 passed |
+| `cargo clippy -p tidyr-core --offline --lib --test folder_duplicates --test diagnostics --test catalog --test backend_contract --test exclusions --test multi_root --test empty_cleanup --bench folder_duplicates -- -D warnings` | Passed |
+| `ui: npm run check` | 0 errors, 2 existing tsconfig warnings |
+| `ui: node --test tests/folder-duplicates-view.test.mjs tests/diagnostics-view.test.mjs tests/similarity-view.test.mjs tests/i18n.test.mjs` | 15 passed |
+| `ui: npm run build` | Passed |
+| `./scripts/check_desktop.sh` | Actual desktop check, clippy and link passed in Debian; existing lint allowances unchanged |
+| Isolated browser preview | Default unchecked, explicit opt-in survives reload and normal settings save; localized review has zero mutation controls; next disabled scan removes it; no page errors |
+| Current `python3 scripts/check_audit.py` with verified cargo-audit 0.23.0 | Failed: 3 newly reported advisories in existing `serde_json 1.0.152`: RUSTSEC-2026-0650, RUSTSEC-2026-0659, RUSTSEC-2026-0649 |
+
+No dependency or exception was added for F20. The current advisory failure is
+not overridden by earlier F18/F19 green reports.
+
+Regressions cover exact structure/content differences, empty children, case and
+Unicode distinctions, insertion order, multiple roots, hardlinks and cached
+hashes, excluded/hidden/unsupported/unreadable subtrees, replaced symlink and
+directory ancestors, same-second child changes, bounded reads/depth/node/group
+caps, cancellation/storage rollback, SQL wildcard filenames, non-UTF-8 rejection,
+stable paging and stale scan invalidation. Instrumented backends refuse traversal
+and mutation by the detector.
+
+## Focused measurements
+
+| Measurement | Before | After | Interpretation |
+|---|---|---|---|
+| Linux stripped release core probe | 1,397,104 B | 1,584,560 B | +187,456 B (183.06 KiB), not installer growth |
+| 24 small generated trees, debug microbenchmark | No pre-F20 implementation | 28.147–34.248 ms | 10 samples; bottom-up catalog review only, not whole-scan latency |
+
+Size probes use pinned F19 source `da7f6155dc` and the same dependency lock,
+size optimization, LTO and stripping; the after probe additionally reaches
+enabled F20. No Windows installer or Android APK was measured.
+An earlier benchmark taken during desktop compilation measured 60.352–69.299 ms;
+the final figure above was collected after compilation finished. Neither result
+establishes a whole-scanner performance delta against F19.
+
+Native Windows filesystem behavior and real-file Tauri IPC remain unverified;
+browser evidence uses the honest empty-result preview, while filesystem-backed
+core tests exercise actual matches. Metadata rechecks are not atomic snapshots.
+A pre-existing `keeper::has_trailing_number` Unicode-boundary panic on a basename
+ending in a combining character was reported during fixture development and is
+outside this F20 change; the Unicode equality fixture uses an ASCII suffix.
+F21/F22 remain untouched.

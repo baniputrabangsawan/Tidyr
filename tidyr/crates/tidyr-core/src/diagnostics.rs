@@ -1,7 +1,7 @@
 //! Opt-in, bounded review of catalog files and recorded symlinks. Never actions.
 use std::collections::VecDeque;
 use std::io::{self, Read};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::backend::{BackendEntry, EntryKind, FileBackend};
 use crate::catalog::{PlanStore, PAGE_SIZE};
 use crate::rules::Exclusions;
+use crate::safety::{same_entry, scope_owned, source_metadata, Scope};
 use crate::scan::{CancelFlag, FileEntry};
 use crate::source::SourceId;
 use crate::Result;
@@ -225,125 +226,6 @@ impl PlanStore {
 }
 
 type Finding = (DiagnosticKind, Option<String>, Option<String>);
-
-// Windows canonical scan roots may use verbatim drive/UNC prefixes while
-// read_link returns ordinary absolute paths. Compare equivalent prefixes
-// lexically without opening or canonicalizing a target.
-fn scope_owned(path: PathBuf) -> PathBuf {
-    #[cfg(windows)]
-    {
-        scope_path(&path).into_owned()
-    }
-    #[cfg(not(windows))]
-    {
-        path
-    }
-}
-
-fn scope_path(path: &Path) -> std::borrow::Cow<'_, Path> {
-    #[cfg(not(windows))]
-    {
-        std::borrow::Cow::Borrowed(path)
-    }
-    #[cfg(windows)]
-    {
-        use std::path::Prefix;
-        let mut out = PathBuf::new();
-        for part in path.components() {
-            match part {
-                Component::Prefix(prefix) => match prefix.kind() {
-                    Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
-                        out.push(format!("{}:", char::from(drive.to_ascii_uppercase())));
-                    }
-                    Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
-                        let mut unc = std::ffi::OsString::from("\\\\");
-                        unc.push(server);
-                        unc.push("\\");
-                        unc.push(share);
-                        out.push(unc);
-                    }
-                    _ => out.push(part),
-                },
-                _ => out.push(part),
-            }
-        }
-        std::borrow::Cow::Owned(out)
-    }
-}
-
-struct Scope<'a> {
-    roots: Vec<PathBuf>,
-    exclusions: &'a Exclusions,
-    folders: Vec<PathBuf>,
-}
-
-impl Scope<'_> {
-    fn allows(&self, path: &Path) -> bool {
-        let path = scope_path(path);
-        self.roots.iter().any(|root| {
-            path.strip_prefix(root).is_ok_and(|tail| {
-                !self.exclusions.excludes(
-                    &tail.to_string_lossy().replace('\\', "/"),
-                    &path,
-                    &self.folders,
-                )
-            })
-        })
-    }
-
-    fn ancestor(&self, path: &Path) -> bool {
-        let path = scope_path(path);
-        self.roots.iter().any(|root| root.starts_with(&path))
-    }
-}
-
-fn same_entry(left: &BackendEntry, right: &BackendEntry) -> bool {
-    left.kind == right.kind
-        && left.source == right.source
-        && left.file == right.file
-        && left.generation == right.generation
-        && left.provider_version == right.provider_version
-}
-
-// Check all ancestors before accessing a catalog source. A symlink replacing a
-// scanned directory is not permission to open/probe its descendants.
-fn source_metadata<B: FileBackend>(
-    backend: &B,
-    scope: &Scope<'_>,
-    path: &Path,
-    cancel: &CancelFlag,
-) -> Result<Option<BackendEntry>> {
-    if !path.is_absolute() || !scope.allows(path) {
-        return Ok(None);
-    }
-    let mut prefix = PathBuf::new();
-    let mut result = None;
-    for (index, component) in path.components().enumerate() {
-        check_cancel(cancel)?;
-        if index == MAX_COMPONENTS {
-            return Ok(None);
-        }
-        if matches!(component, Component::ParentDir) {
-            return Ok(None);
-        }
-        prefix.push(component);
-        // A Windows drive prefix alone refers to that drive's current directory.
-        if !prefix.is_absolute() {
-            continue;
-        }
-        if !scope.allows(&prefix) && !scope.ancestor(&prefix) {
-            return Ok(None);
-        }
-        let Ok(entry) = backend.metadata(&SourceId::from(prefix.clone())) else {
-            return Ok(None);
-        };
-        if prefix != path && entry.kind != EntryKind::Directory {
-            return Ok(None);
-        }
-        result = Some(entry);
-    }
-    Ok(result)
-}
 
 fn inspect_file<B: FileBackend>(
     backend: &B,

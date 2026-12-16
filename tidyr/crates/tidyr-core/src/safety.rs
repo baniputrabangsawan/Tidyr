@@ -6,6 +6,10 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use crate::backend::{BackendEntry, EntryKind, FileBackend};
+use crate::rules::Exclusions;
+use crate::scan::CancelFlag;
+use crate::source::SourceId;
 use crate::{Error, Result};
 
 /// Normalize a path lexically: resolve `.` and `..` without touching the
@@ -286,6 +290,141 @@ pub fn dirs_home() -> Option<PathBuf> {
     }
 }
 
+// Windows canonical scan roots may use verbatim drive/UNC prefixes while
+// read_link returns ordinary absolute paths. Compare equivalent prefixes
+// lexically without opening or canonicalizing a target.
+pub(crate) fn scope_owned(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        scope_path(&path).into_owned()
+    }
+    #[cfg(not(windows))]
+    {
+        path
+    }
+}
+
+pub(crate) fn scope_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+    #[cfg(not(windows))]
+    {
+        std::borrow::Cow::Borrowed(path)
+    }
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        let mut out = PathBuf::new();
+        for part in path.components() {
+            match part {
+                Component::Prefix(prefix) => match prefix.kind() {
+                    Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
+                        out.push(format!("{}:", char::from(drive.to_ascii_uppercase())));
+                    }
+                    Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                        let mut unc = std::ffi::OsString::from("\\\\");
+                        unc.push(server);
+                        unc.push("\\");
+                        unc.push(share);
+                        out.push(unc);
+                    }
+                    _ => out.push(part),
+                },
+                _ => out.push(part),
+            }
+        }
+        std::borrow::Cow::Owned(out)
+    }
+}
+
+pub(crate) struct Scope<'a> {
+    pub(crate) roots: Vec<PathBuf>,
+    pub(crate) exclusions: &'a Exclusions,
+    pub(crate) folders: Vec<PathBuf>,
+}
+
+impl Scope<'_> {
+    pub(crate) fn allows(&self, path: &Path) -> bool {
+        let path = scope_path(path);
+        self.roots.iter().any(|root| {
+            path.strip_prefix(root).is_ok_and(|tail| {
+                !self.exclusions.excludes(
+                    &tail.to_string_lossy().replace('\\', "/"),
+                    &path,
+                    &self.folders,
+                )
+            })
+        })
+    }
+
+    pub(crate) fn ancestor(&self, path: &Path) -> bool {
+        let path = scope_path(path);
+        self.roots.iter().any(|root| root.starts_with(&path))
+    }
+}
+
+pub(crate) fn same_entry(left: &BackendEntry, right: &BackendEntry) -> bool {
+    left.kind == right.kind
+        && left.source == right.source
+        && left.file == right.file
+        && left.generation == right.generation
+        && left.provider_version == right.provider_version
+}
+
+// Check all ancestors before accessing a catalog source. A symlink replacing a
+// scanned directory is not permission to open/probe its descendants.
+pub(crate) fn source_metadata<B: FileBackend>(
+    backend: &B,
+    scope: &Scope<'_>,
+    path: &Path,
+    cancel: &CancelFlag,
+) -> Result<Option<BackendEntry>> {
+    source_metadata_checked(backend, scope, path, cancel, &|_| Ok(true))
+}
+
+pub(crate) fn source_metadata_checked<B: FileBackend>(
+    backend: &B,
+    scope: &Scope<'_>,
+    path: &Path,
+    cancel: &CancelFlag,
+    accepts: &dyn Fn(&BackendEntry) -> Result<bool>,
+) -> Result<Option<BackendEntry>> {
+    if !path.is_absolute() || !scope.allows(path) {
+        return Ok(None);
+    }
+    let mut prefix = PathBuf::new();
+    let mut result = None;
+    for (index, component) in path.components().enumerate() {
+        if cancel.is_cancelled() {
+            return Err(
+                std::io::Error::new(std::io::ErrorKind::Interrupted, "review cancelled").into(),
+            );
+        }
+        if index == 4_096 {
+            return Ok(None);
+        }
+        if matches!(component, Component::ParentDir) {
+            return Ok(None);
+        }
+        prefix.push(component);
+        // A Windows drive prefix alone refers to that drive's current directory.
+        if !prefix.is_absolute() {
+            continue;
+        }
+        if !scope.allows(&prefix) && !scope.ancestor(&prefix) {
+            return Ok(None);
+        }
+        let Ok(entry) = backend.metadata(&SourceId::from(prefix.clone())) else {
+            return Ok(None);
+        };
+        if prefix != path && entry.kind != EntryKind::Directory {
+            return Ok(None);
+        }
+        if !accepts(&entry)? {
+            return Ok(None);
+        }
+        result = Some(entry);
+    }
+    Ok(result)
+}
 #[cfg(test)]
 mod tests {
     use super::*;

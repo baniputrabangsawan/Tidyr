@@ -64,6 +64,7 @@ pub struct ScanOutcome {
     pub next: Option<i64>,
     pub similarity: tidyr_core::similarity::SimilaritySummary,
     pub diagnostics: tidyr_core::diagnostics::DiagnosticsSummary,
+    pub folder_duplicates: tidyr_core::folder_duplicates::FolderDuplicatesSummary,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -204,6 +205,7 @@ async fn scan_folder_cmd(
     let junk_policy = settings.junk;
     let similarity_policy = settings.similarity;
     let diagnostics_policy = settings.diagnostics;
+    let folder_duplicates_policy = settings.folder_duplicates;
     let mut rules: Vec<tidyr_core::rules::ExclusionRule> = settings
         .excluded_folders
         .into_iter()
@@ -318,6 +320,25 @@ async fn scan_folder_cmd(
                     e.to_string()
                 }
             })?;
+        if folder_duplicates_policy.enabled {
+            let _ = app_for_events.emit(
+                "tidyr://scan-progress",
+                ProgressPayload {
+                    files: counts.files as u64,
+                    bytes: counts.bytes,
+                    phase: "mencari-folder-duplikat".into(),
+                },
+            );
+        }
+        let folder_duplicates = store
+            .detect_duplicate_folders(&FsBackend, &folder_duplicates_policy, &cancel)
+            .map_err(|e| {
+                if cancel.is_cancelled() {
+                    SCAN_CANCELLED.into()
+                } else {
+                    e.to_string()
+                }
+            })?;
         let page = store
             .page(0, catalog::PAGE_SIZE)
             .map_err(|e| e.to_string())?;
@@ -329,6 +350,7 @@ async fn scan_folder_cmd(
             empty_count: counts.empty,
             similarity,
             diagnostics,
+            folder_duplicates,
         };
         FsBackend::write(
             dir.join("last-plan.json"),
@@ -858,6 +880,69 @@ async fn save_diagnostics_settings(
     .map_err(|e| e.to_string())
 }
 
+/// Tree matches remain outside plan actions and have no keeper or savings claim.
+#[tauri::command]
+async fn folder_duplicate_groups_page(
+    app: AppHandle,
+    after: Option<i64>,
+    limit: Option<usize>,
+) -> Result<tidyr_core::folder_duplicates::FolderDuplicateGroupsPage, String> {
+    let dir = app_data_dir(&app)?;
+    if !read_settings(&dir.join("settings.json"))?
+        .folder_duplicates
+        .enabled
+    {
+        return Ok(tidyr_core::folder_duplicates::FolderDuplicateGroupsPage::default());
+    }
+    read_store(&dir)?
+        .folder_duplicate_groups_page(after.unwrap_or(0), limit.unwrap_or(50))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn folder_duplicate_members_page(
+    app: AppHandle,
+    group_id: i64,
+    after: Option<i64>,
+    limit: Option<usize>,
+) -> Result<tidyr_core::folder_duplicates::FolderDuplicateMembersPage, String> {
+    let dir = app_data_dir(&app)?;
+    if !read_settings(&dir.join("settings.json"))?
+        .folder_duplicates
+        .enabled
+    {
+        return Ok(tidyr_core::folder_duplicates::FolderDuplicateMembersPage::default());
+    }
+    read_store(&dir)?
+        .folder_duplicate_members_page(group_id, after.unwrap_or(0), limit.unwrap_or(50))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_folder_duplicates_settings(
+    app: AppHandle,
+) -> Result<tidyr_core::folder_duplicates::FolderDuplicatesConfig, String> {
+    Ok(read_settings(&app_data_dir(&app)?.join("settings.json"))?.folder_duplicates)
+}
+
+/// Save only the opt-in; no detection or mutation starts from a settings change.
+#[tauri::command]
+async fn save_folder_duplicates_settings(
+    app: AppHandle,
+    config: tidyr_core::folder_duplicates::FolderDuplicatesConfig,
+) -> Result<(), String> {
+    let dir = app_data_dir(&app)?;
+    let path = dir.join("settings.json");
+    let mut settings = read_settings(&path)?;
+    settings.folder_duplicates = config;
+    FsBackend::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    FsBackend::write(
+        path,
+        serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 async fn plan_page(
     app: AppHandle,
@@ -1037,6 +1122,9 @@ pub struct Settings {
     /// F19: optional, review-only local file diagnostics.
     #[serde(default)]
     pub diagnostics: tidyr_core::diagnostics::DiagnosticsConfig,
+    /// F20: optional, read-only folder content-tree matches.
+    #[serde(default)]
+    pub folder_duplicates: tidyr_core::folder_duplicates::FolderDuplicatesConfig,
 }
 
 impl Default for Settings {
@@ -1061,6 +1149,7 @@ impl Default for Settings {
             schedule: tidyr_core::watch::ScheduleConfig::default(),
             similarity: tidyr_core::similarity::SimilarityConfig::default(),
             diagnostics: tidyr_core::diagnostics::DiagnosticsConfig::default(),
+            folder_duplicates: tidyr_core::folder_duplicates::FolderDuplicatesConfig::default(),
         }
     }
 }
@@ -1425,6 +1514,10 @@ pub fn run() {
             diagnostics_page,
             get_diagnostics_settings,
             save_diagnostics_settings,
+            folder_duplicate_groups_page,
+            folder_duplicate_members_page,
+            get_folder_duplicates_settings,
+            save_folder_duplicates_settings,
             plan_needs_confirmation,
             preview_tree_cmd,
             apply_plan_cmd,
