@@ -426,9 +426,21 @@ fn directory_version(metadata: &fs::Metadata) -> Option<String> {
 }
 
 fn seconds_since_epoch(time: SystemTime) -> Option<i64> {
-    time.duration_since(UNIX_EPOCH)
-        .ok()
-        .map(|duration| duration.as_secs() as i64)
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => i64::try_from(duration.as_secs()).ok(),
+        Err(error) => {
+            // Pre-1970 timestamps are real mtimes. Returning 0 would mark them
+            // "unknown", which every age-based rule skips. Floor so a fraction
+            // of a second before the epoch never rounds to 0.
+            let duration = error.duration();
+            let seconds = i64::try_from(duration.as_secs()).ok()?;
+            Some(if duration.subsec_nanos() == 0 {
+                -seconds
+            } else {
+                -seconds - 1
+            })
+        }
+    }
 }
 
 fn hidden_from_metadata(path: &Path, metadata: &fs::Metadata) -> bool {
@@ -874,6 +886,42 @@ fn windows_identity(path: &Path) -> io::Result<String> {
 }
 
 impl FsBackend {
+    /// Capture ownership from the exclusively created handle, not a second
+    /// path lookup that could stamp a replacement as our partial output.
+    #[cfg(feature = "zip-archive")]
+    pub(crate) fn create_owned_file(
+        destination: &BackendDestination,
+    ) -> io::Result<(Box<dyn Write + Send>, String)> {
+        let path = destination_path(destination)?;
+        #[cfg(not(any(unix, windows)))]
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "file identity unavailable",
+        ));
+        #[cfg(any(unix, windows))]
+        {
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)?;
+            #[cfg(unix)]
+            let identity = file_id(&file.metadata()?)
+                .ok_or_else(|| io::Error::other("file identity unavailable"))?;
+            #[cfg(windows)]
+            let identity = {
+                use std::os::windows::fs::MetadataExt;
+                let metadata = file.metadata()?;
+                match (metadata.volume_serial_number(), metadata.file_index()) {
+                    (Some(volume), Some(index)) => {
+                        format!("{}:{}:{}", volume, index >> 32, index as u32)
+                    }
+                    _ => return Err(io::Error::other("file identity unavailable")),
+                }
+            };
+            Ok((Box::new(file), identity))
+        }
+    }
+
     pub(crate) fn stable_identity(path: &Path) -> io::Result<Option<String>> {
         #[cfg(unix)]
         {

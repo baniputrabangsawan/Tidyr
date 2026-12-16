@@ -31,6 +31,8 @@ pub enum Category {
     /// suggestion into an executable removal, and the UI can show review as
     /// its own tab.
     Tinjauan,
+    /// Opt-in ZIP proposals; originals remain under quarantine retention.
+    Archive,
 }
 
 impl Category {
@@ -44,6 +46,7 @@ impl Category {
             Category::Rename => "Ganti nama",
             Category::Junk => "Sampah",
             Category::Tinjauan => "Tinjauan besar/lama",
+            Category::Archive => "Arsip ZIP",
         }
     }
 }
@@ -57,6 +60,10 @@ pub const REVIEW_FOLDER: &str = "Tinjauan";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Action {
+    Archive {
+        from: PathBuf,
+        to: PathBuf,
+    },
     Move {
         from: PathBuf,
         to: PathBuf,
@@ -93,7 +100,9 @@ impl Action {
     /// A media identity must never masquerade as an empty filesystem path.
     pub fn target_path(&self) -> Option<&Path> {
         match self {
-            Action::Move { from, .. } | Action::Rename { from, .. } => Some(from),
+            Action::Move { from, .. }
+            | Action::Rename { from, .. }
+            | Action::Archive { from, .. } => Some(from),
             Action::Quarantine { path, .. }
             | Action::QuarantineEmptyDir { path, .. }
             | Action::DeleteEmptyDir { path } => Some(path),
@@ -104,7 +113,9 @@ impl Action {
     /// Display identity for UI and journaling (path when there is one).
     pub fn display_target(&self) -> String {
         match self {
-            Action::Move { from, .. } | Action::Rename { from, .. } => from.display().to_string(),
+            Action::Move { from, .. }
+            | Action::Rename { from, .. }
+            | Action::Archive { from, .. } => from.display().to_string(),
             Action::Quarantine { path, .. }
             | Action::QuarantineEmptyDir { path, .. }
             | Action::DeleteEmptyDir { path } => path.display().to_string(),
@@ -168,18 +179,25 @@ pub struct PlanSummary {
     /// Total bytes covered by those suggestions.
     #[serde(default)]
     pub suggestions_bytes: u64,
+    /// Eligible source files, not an estimate of compression savings.
+    #[serde(default)]
+    pub zip_archives: usize,
+    #[serde(default)]
+    pub archive_bytes: u64,
 }
 
 impl PlanSummary {
     /// Plain-Indonesian one-liner for the summary card.
     pub fn sentence_id(&self) -> String {
         format!(
-            "{} file ditemukan. {} duplikat (hemat {}), {} foto dipindah ke folder per bulan, {} installer lama diarsipkan.",
+            "{} file ditemukan. {} duplikat (hemat {}), {} foto dipindah ke folder per bulan, {} installer lama diarsipkan. {} usulan ZIP ({} sumber, bukan estimasi penghematan).",
             self.files_found,
             self.duplicate_files,
             format_bytes_id(self.bytes_reclaimable),
             self.photos_to_move,
             self.installers_archived,
+            self.zip_archives,
+            format_bytes_id(self.archive_bytes),
         )
     }
 }
@@ -258,8 +276,12 @@ impl Plan {
         g.keeper = keeper;
         g.reason = keeper::reason_for(&g.files[keeper]);
         // Drop old quarantine actions for this group, add fresh ones.
-        self.actions
-            .retain(|a| a.group_id.as_deref() != Some(group_id));
+        self.actions.retain(|a| {
+            a.group_id.as_deref() != Some(group_id)
+                && !g.files.iter().enumerate().any(|(index, file)| {
+                    index != keeper && a.action.target_path() == Some(file.path.as_path())
+                })
+        });
         let mut n = 0usize;
         for (i, f) in g.files.iter().enumerate() {
             if i == keeper {
@@ -276,6 +298,16 @@ impl Plan {
     fn refresh_summary_counts(&mut self) {
         self.summary.enabled_actions = self.actions.iter().filter(|a| a.enabled).count();
         self.summary.total_actions = self.actions.len();
+        self.summary.zip_archives = self
+            .actions
+            .iter()
+            .filter(|a| matches!(a.action, Action::Archive { .. }))
+            .count();
+        self.summary.archive_bytes = self
+            .actions
+            .iter()
+            .filter(|a| matches!(a.action, Action::Archive { .. }))
+            .fold(0u64, |bytes, a| bytes.saturating_add(a.bytes_affected));
     }
 }
 
@@ -475,7 +507,9 @@ pub fn build_plan_with_review(
     let moved_or_quarantined: BTreeSet<&Path> = plan
         .enabled_actions()
         .filter_map(|a| match &a.action {
-            Action::Move { from, .. } => Some(from.as_path()),
+            Action::Move { from, .. }
+            | Action::Rename { from, .. }
+            | Action::Archive { from, .. } => Some(from.as_path()),
             Action::Quarantine { path, .. } => Some(path.as_path()),
             _ => None,
         })
@@ -497,7 +531,9 @@ pub fn build_plan_with_review(
 
     let mut dest_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     for a in &plan.actions {
-        if let Action::Move { to, .. } = &a.action {
+        if let Action::Move { to, .. } | Action::Rename { to, .. } | Action::Archive { to, .. } =
+            &a.action
+        {
             let mut p = to.as_path();
             while let Some(parent) = p.parent() {
                 if parent == root || !parent.starts_with(root) {
@@ -608,6 +644,8 @@ pub fn build_plan_with_review(
         enabled_actions: plan.actions.iter().filter(|a| a.enabled).count(),
         suggestions: suggested,
         suggestions_bytes: suggested_bytes,
+        zip_archives: 0,
+        archive_bytes: 0,
     };
     Ok(plan)
 }
@@ -743,7 +781,9 @@ pub fn preview_tree(root: &Path, files: &[FileEntry], plan: &Plan) -> PreviewTre
     let mut after = counts.clone();
     for a in plan.enabled_actions() {
         match &a.action {
-            Action::Move { from, to } | Action::Rename { from, to } => {
+            Action::Move { from, to }
+            | Action::Rename { from, to }
+            | Action::Archive { from, to } => {
                 if let Some(p) = from.parent() {
                     if let Some(c) = after.get_mut(p) {
                         *c = c.saturating_sub(1);
@@ -802,7 +842,9 @@ pub fn preview_tree(root: &Path, files: &[FileEntry], plan: &Plan) -> PreviewTre
     }
 
     // Keep the map scoped to the plan root (plus the root itself).
-    dirs.retain(|d, _| d == root || d.starts_with(root));
+    dirs.retain(|d, _| {
+        d == root || d.starts_with(root) || plan.roots.iter().any(|scope| d.starts_with(scope))
+    });
 
     PreviewTree {
         root: root.to_path_buf(),
@@ -818,7 +860,7 @@ pub fn needs_confirmation(plan: &Plan) -> bool {
     for action in plan.enabled_actions() {
         if matches!(
             action.action,
-            Action::Quarantine { .. } | Action::QuarantineEmptyDir { .. }
+            Action::Quarantine { .. } | Action::QuarantineEmptyDir { .. } | Action::Archive { .. }
         ) {
             quarantines += 1;
         }

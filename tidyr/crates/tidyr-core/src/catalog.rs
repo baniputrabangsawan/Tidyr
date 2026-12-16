@@ -531,6 +531,7 @@ impl PlanStore {
                     Action::Move { from, to } | Action::Rename { from, to } => {
                         ("move", from, Some(to))
                     }
+                    Action::Archive { from, to } => ("archive", from, Some(to)),
                     Action::Quarantine { path, .. } => ("quarantine", path, None),
                     Action::QuarantineEmptyDir { path, .. } => ("quarantine_empty_dir", path, None),
                     Action::DeleteEmptyDir { path } => ("legacy_delete_empty_dir", path, None),
@@ -1545,6 +1546,95 @@ impl PlanStore {
         Ok(())
     }
 
+    /// Add opt-in ZIP proposals after ordinary desktop planning. Work solely
+    /// from reviewed catalog rows; toggles and keeper changes never rerun this.
+    pub fn apply_archive_policy(
+        &self,
+        config: &crate::archive::ArchiveConfig,
+        now: i64,
+        cancel: &CancelFlag,
+    ) -> Result<()> {
+        if !config.enabled {
+            return Ok(());
+        }
+        config.validate()?;
+        interrupted(cancel)?;
+        self.require_phase("ready")?;
+        let roots = self.roots()?;
+        let tx = self.conn.unchecked_transaction()?;
+        let mut after = 0;
+        let mut changed = false;
+        loop {
+            interrupted(cancel)?;
+            let ids: Vec<i64> = tx
+                .prepare_cached(
+                    "SELECT e.id FROM scan_entries e WHERE e.id>?1 AND e.size>0
+                       AND e.mtime<>0 AND e.group_id IS NULL
+                       AND NOT EXISTS(SELECT 1 FROM scan_actions a WHERE a.source_path=e.path
+                         AND NOT (json_extract(a.action,'$.action.kind')='move'
+                           AND (a.category IN ('\"rapikan\"','\"installer\"')
+                             OR (a.category='\"tinjauan\"' AND a.enabled=0))))
+                     ORDER BY e.id LIMIT 128",
+                )?
+                .query_map([after], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            if ids.is_empty() {
+                break;
+            }
+            for id in ids {
+                interrupted(cancel)?;
+                after = id;
+                let member = self.member(id)?;
+                // Filesystem archives are deliberately unavailable to MediaStore.
+                if !matches!(member.source, SourceId::Path { .. }) {
+                    continue;
+                }
+                let Some(root) = Self::owning_root(&roots, &member.file.path) else {
+                    continue;
+                };
+                let Some(action) = config.proposal(root, &member.file, now, id) else {
+                    continue;
+                };
+                tx.execute(
+                    "DELETE FROM scan_actions WHERE source_path=?1",
+                    [member.file.path.to_string_lossy()],
+                )?;
+                self.insert_action(&action)?;
+                // The disabled proposal retains its original for now. Neither
+                // its source ancestors nor its future ZIP ancestors may be
+                // quarantined by an earlier cosmetic-move cleanup proposal.
+                let Action::Archive { from, to } = &action.action else {
+                    unreachable!();
+                };
+                for target in [from, to] {
+                    let mut parent = target.parent();
+                    while let Some(path) = parent {
+                        if path == root || !path.starts_with(root) {
+                            break;
+                        }
+                        tx.execute(
+                            "DELETE FROM scan_actions WHERE source_path=?1
+                               AND json_extract(action,'$.action.kind')='quarantine_empty_dir'",
+                            [path.to_string_lossy()],
+                        )?;
+                        tx.execute(
+                            "DELETE FROM scan_dir_snapshots WHERE path=?1",
+                            [path.to_string_lossy()],
+                        )?;
+                        parent = path.parent();
+                    }
+                }
+                changed = true;
+            }
+        }
+        interrupted(cancel)?;
+        if changed {
+            tx.execute("UPDATE scan_state SET revision=revision+1 WHERE id=1", [])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Zero-byte files are already indexed; give each one a quarantine action
     /// and the exact BLAKE3 of empty bytes so the executor can verify it.
     fn build_empty_files(&self, cancel: &CancelFlag) -> Result<()> {
@@ -1590,7 +1680,7 @@ impl PlanStore {
 
     fn insert_action(&self, action: &PlanAction) -> Result<()> {
         let destination = match &action.action {
-            Action::Move { to, .. } | Action::Rename { to, .. } => {
+            Action::Move { to, .. } | Action::Rename { to, .. } | Action::Archive { to, .. } => {
                 Some(to.to_string_lossy().into_owned())
             }
             _ => None,
@@ -1646,7 +1736,7 @@ impl PlanStore {
         let mut after = 0;
         loop {
             interrupted(cancel)?;
-            let rows:Vec<(i64,String,Option<String>)>=self.conn.prepare_cached("SELECT e.id,e.path,(SELECT destination FROM scan_actions a WHERE a.source_path=e.path LIMIT 1) FROM scan_entries e WHERE e.id>?1 AND (NOT EXISTS(SELECT 1 FROM scan_actions a WHERE a.source_path=e.path) OR EXISTS(SELECT 1 FROM scan_actions a WHERE a.source_path=e.path AND a.destination IS NOT NULL)) ORDER BY e.id LIMIT 128")?.query_map([after],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+            let rows:Vec<(i64,String,Option<String>)>=self.conn.prepare_cached("SELECT e.id,e.path,(SELECT destination FROM scan_actions a WHERE a.source_path=e.path AND a.enabled=1 LIMIT 1) FROM scan_entries e WHERE e.id>?1 AND (NOT EXISTS(SELECT 1 FROM scan_actions a WHERE a.source_path=e.path AND a.enabled=1) OR EXISTS(SELECT 1 FROM scan_actions a WHERE a.source_path=e.path AND a.destination IS NOT NULL)) ORDER BY e.id LIMIT 128")?.query_map([after],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
             if rows.is_empty() {
                 break;
             }
@@ -1656,6 +1746,38 @@ impl PlanStore {
                 after = id;
                 let target = PathBuf::from(destination.unwrap_or(path));
                 let mut parent = target.parent();
+                while let Some(path) = parent {
+                    if self.is_reviewed_root(path)? || !self.owns(path)? {
+                        break;
+                    }
+                    tx.prepare_cached("UPDATE scan_dirs SET blocked=1 WHERE path=?1")?
+                        .execute([path.to_string_lossy()])?;
+                    parent = path.parent();
+                }
+            }
+            tx.commit()?;
+        }
+        // Even disabled destinations must survive a later review toggle.
+        let mut destination_cursor = 0;
+        loop {
+            interrupted(cancel)?;
+            let rows: Vec<(i64, String)> = self
+                .conn
+                .prepare_cached(
+                    "SELECT seq,destination FROM scan_actions
+                 WHERE seq>?1 AND destination IS NOT NULL ORDER BY seq LIMIT 128",
+                )?
+                .query_map([destination_cursor], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            if rows.is_empty() {
+                break;
+            }
+            let tx = self.conn.unchecked_transaction()?;
+            for (seq, destination) in rows {
+                interrupted(cancel)?;
+                destination_cursor = seq;
+                let destination = PathBuf::from(destination);
+                let mut parent = destination.parent();
                 while let Some(path) = parent {
                     if self.is_reviewed_root(path)? || !self.owns(path)? {
                         break;
@@ -1804,6 +1926,7 @@ impl PlanStore {
                 Category::Rename => summary.renamed = count,
                 Category::Junk => summary.junk = count,
                 Category::Tinjauan => summary.suggestions = count,
+                Category::Archive => summary.zip_archives = count,
             }
         }
         summary.empty_dirs = self.conn.query_row(
@@ -1826,6 +1949,11 @@ impl PlanStore {
         summary.suggestions_bytes = self.conn.query_row(
             "SELECT coalesce(sum(bytes),0) FROM scan_actions WHERE category=?1",
             [serde_json::to_string(&Category::Tinjauan)?],
+            |r| r.get(0),
+        )?;
+        summary.archive_bytes = self.conn.query_row(
+            "SELECT coalesce(sum(bytes),0) FROM scan_actions WHERE category=?1",
+            [serde_json::to_string(&Category::Archive)?],
             |r| r.get(0),
         )?;
         Ok(summary)
@@ -2350,15 +2478,22 @@ impl PlanStore {
                 // silently suppressing it; organization runs afterwards and
                 // skips anything already claimed here.
                 let removed: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM scan_actions WHERE source_path=?1
-                       AND json_extract(action,'$.action.kind')
-                           IN ('quarantine','quarantine_empty_dir'))",
+                    r#"SELECT EXISTS(SELECT 1 FROM scan_actions WHERE source_path=?1
+                       AND (json_extract(action,'$.action.kind')
+                           IN ('quarantine','quarantine_empty_dir','archive')
+                         OR category IN ('"rules"','"rename"')))"#,
                     [member.file.path.to_string_lossy()],
                     |r| r.get(0),
                 )?;
                 if removed {
                     continue;
                 }
+                tx.execute(
+                    r#"DELETE FROM scan_actions WHERE source_path=?1
+                       AND category IN ('"rapikan"','"installer"')
+                       AND json_extract(action,'$.action.kind')='move'"#,
+                    [member.file.path.to_string_lossy()],
+                )?;
                 tx.prepare_cached(
                     "INSERT OR IGNORE INTO scan_actions
                        (id,action,enabled,category,group_id,source_path,destination,bytes,mtime)
@@ -2547,7 +2682,7 @@ impl PlanStore {
 
     pub fn needs_confirmation(&self) -> Result<bool> {
         self.require_phase("ready")?;
-        let (quarantines,bytes):(usize,u64)=self.conn.query_row("SELECT count(CASE WHEN json_extract(action,'$.action.kind') IN ('quarantine','quarantine_empty_dir') THEN 1 END),coalesce(sum(bytes),0) FROM scan_actions WHERE enabled=1",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        let (quarantines,bytes):(usize,u64)=self.conn.query_row("SELECT count(CASE WHEN json_extract(action,'$.action.kind') IN ('quarantine','quarantine_empty_dir','archive') THEN 1 END),coalesce(sum(bytes),0) FROM scan_actions WHERE enabled=1",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
         Ok(plan::batch_needs_confirmation(quarantines, bytes))
     }
 
@@ -2572,10 +2707,16 @@ impl PlanStore {
                 let member = self.member(id)?;
                 plan.fingerprints
                     .insert(path.to_path_buf(), member.snapshot.clone());
-                if matches!(action.action, Action::Quarantine { .. }) {
+                if let Some(identity) = &member.file.file_id {
+                    plan.file_ids.insert(path.to_path_buf(), identity.clone());
+                }
+                if matches!(
+                    action.action,
+                    Action::Quarantine { .. } | Action::Archive { .. }
+                ) {
                     let mut after = 0;
                     loop {
-                        let rows:Vec<(i64,String,String)>=self.conn.prepare_cached("SELECT e.id,e.path,coalesce(e.current_path,e.path) FROM scan_entries e WHERE e.id>?1 AND e.size=?2 AND e.full_hash=?3 AND NOT EXISTS(SELECT 1 FROM scan_actions a WHERE a.source_path=e.path AND a.enabled=1 AND json_extract(a.action,'$.action.kind')='quarantine') ORDER BY e.id LIMIT 128")?.query_map(params![after,member.file.size as i64,member.snapshot.hash],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+                        let rows:Vec<(i64,String,String)>=self.conn.prepare_cached("SELECT e.id,e.path,coalesce(e.current_path,e.path) FROM scan_entries e WHERE e.id>?1 AND e.size=?2 AND e.full_hash=?3 AND NOT EXISTS(SELECT 1 FROM scan_actions a WHERE a.source_path=e.path AND a.enabled=1 AND json_extract(a.action,'$.action.kind') IN ('quarantine','archive')) ORDER BY e.id LIMIT 128")?.query_map(params![after,member.file.size as i64,member.snapshot.hash],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
                         if rows.is_empty() {
                             break;
                         }
@@ -2791,6 +2932,7 @@ impl PlanStore {
     pub fn preview_page(&self, after: i64, limit: usize) -> Result<PreviewPage> {
         self.require_phase("ready")?;
         let root = self.root()?;
+        let roots = self.roots()?;
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM scan_preview", [])?;
         let mut cursor = 0;
@@ -2802,7 +2944,7 @@ impl PlanStore {
             for member in page.items {
                 cursor = member.id;
                 if let Some(parent) = member.file.path.parent() {
-                    if parent == root || parent.starts_with(&root) {
+                    if parent == root || Self::owning_root(&roots, parent).is_some() {
                         tx.prepare_cached("INSERT INTO scan_preview(path,before_count,after_count) VALUES(?1,1,1) ON CONFLICT(path) DO UPDATE SET before_count=before_count+1,after_count=after_count+1")?.execute([parent.to_string_lossy()])?;
                     }
                 }
@@ -2817,9 +2959,9 @@ impl PlanStore {
             for (id, action) in page {
                 cursor = id;
                 let (source, dest) = match action.action {
-                    Action::Move { from, to } | Action::Rename { from, to } => {
-                        (Some(from), Some(to))
-                    }
+                    Action::Move { from, to }
+                    | Action::Rename { from, to }
+                    | Action::Archive { from, to } => (Some(from), Some(to)),
                     Action::Quarantine { path, .. } => (Some(path), None),
                     Action::QuarantineEmptyDir { .. } => (None, None),
                     Action::DeleteEmptyDir { .. } | Action::TrashMedia { .. } => (None, None),
@@ -2831,7 +2973,7 @@ impl PlanStore {
                     .execute([parent.to_string_lossy()])?;
                 }
                 if let Some(parent) = dest.as_deref().and_then(Path::parent) {
-                    if parent == root || parent.starts_with(&root) {
+                    if parent == root || Self::owning_root(&roots, parent).is_some() {
                         tx.prepare_cached("INSERT INTO scan_preview(path,after_count) VALUES(?1,1) ON CONFLICT(path) DO UPDATE SET after_count=after_count+1")?.execute([parent.to_string_lossy()])?;
                     }
                 }

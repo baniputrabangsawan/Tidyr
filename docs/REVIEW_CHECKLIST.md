@@ -590,3 +590,62 @@ survivor protection. The nine previously documented advisory exceptions remain;
 zero blocking advisories does not mean the dependency graph has no advisories.
 No new UI behavior or F21 work was introduced. Native Windows and Android runtime
 verification was not repeated for these changes.
+
+# F21: optional desktop ZIP archival
+
+Approved by explicit request: the existing `zip` 4.6.1 advisory exceptions
+belong to the updater, not to a new archival engine, so F21 adds a separate
+patched `zip` 9.9.0 optional dependency (`default-features = false`,
+Deflate-only `deflate-flate2-zlib-rs` feature). Runtime default off; the
+desktop shell enables the `zip-archive` core feature, Android does not.
+
+## Reuse and execution path
+
+- `archive.rs` proposes one unchecked `Action::Archive` per eligible catalog
+  file after ordinary planning: `apply_archive_policy` runs once per explicit
+  desktop scan, only for existing catalog entries. Duplicate-group members
+  (including keepers), ZIP outputs, `Arsip ZIP/` descendants, unknown mtimes
+  and empty files are excluded.
+- `codec.rs` streams Deflate with `ZipWriter::new_stream` and verifies with
+  `ZipArchive::validate_header_consistency()` (the RUSTSEC-2026-0548 fix is
+  opt-in) plus a bounded decompressed hash/size comparison against the source.
+- `apply.rs` executes through the existing journal/quarantine executor:
+  destination ownership is stamped before writing, the original enters the
+  existing quarantine only after full decompressed verification, and undo
+  restores the original and retires the generated ZIP into quarantine.
+  Archive actions count toward large-batch confirmation.
+- The streaming hasher became a shared `dedupe::hash_reader` so ZIP entry
+  hashing reuses the sole BLAKE3 loop; no second hasher and no full-file
+  buffering were added.
+
+## Focused verification
+
+| Check | Result |
+|---|---|
+| `cargo test --features zip-archive --test archive_planning` | 8 passed |
+| `cargo test --features zip-archive --test archive_execution` | 5 passed |
+| `cargo test --features zip-archive --lib archive::codec::tests` | 2 passed |
+| Full suite, default features (`tidyr-core` + `tidyr-cli`) | 29 targets, 0 failures |
+| Full suite, `--features zip-archive` | 29 targets, 0 failures |
+| `cargo clippy --features zip-archive --all-targets -- -D warnings` | clean |
+| UI `tests/archive-view.test.mjs` + regressions | 20 passed |
+| `./scripts/check_desktop.sh` | check, clippy and actual link passed |
+| `python3 scripts/check_audit.py` (unmodified) | `{"blocking":0,"excused":9,"stale":0}` |
+| Browser preview | default off, 1–3650 validation, persistence, empty-tab review, no mutation controls |
+
+A deliberate test proved the overwrite boundary: a partial, unowned ZIP next
+to the destination is never overwritten or adopted; the retry lands on the
+suffixed name and the stale bytes survive. Undo after the original is purged
+fails without fabricating data.
+
+## Focused measurements
+
+| Case | Value |
+|---|---|
+| `cargo bench --bench archive` (single 150 KB file, apply + undo round trip) | **5.8–7.1 ms** |
+| Release probe (same lock before/after, size/LTO/strip) | 1,812,408 -> 2,097,656 B = **+285,248 B (~278.6 KiB)** |
+
+The probe delta includes the `zip`/`flate2`/`zlib-rs` codec; it is not a
+Windows installer or Android APK measurement. Compression is not a
+space-saving promise: originals stay in quarantine and can grow under ZIP.
+F22 remains untouched.

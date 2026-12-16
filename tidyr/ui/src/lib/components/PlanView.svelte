@@ -168,6 +168,7 @@
     { id: "rapikan" as Category, label: $t.plan.tabs.rapikan },
     { id: "installer" as Category, label: $t.plan.tabs.installer },
     { id: "folder_kosong" as Category, label: $t.plan.tabs.folder_kosong },
+    { id: "archive" as Category, label: $t.plan.tabs.archive },
   ];
 
   $: visibleActions = ($plan?.actions ?? []).filter(
@@ -230,6 +231,8 @@
       case "move":
       case "rename":
         return `${$t.plan.from} ${act.from} → ${$t.plan.to} ${act.to}`;
+      case "archive":
+        return `${$t.archive.createZip}: ${$t.plan.from} ${act.from} → ${$t.archive.destination} ${act.to}`;
       case "quarantine":
       case "quarantine_empty_dir":
       case "delete_empty_dir":
@@ -367,6 +370,10 @@
         $plan.summary.bytes_reclaimable,
       )}), {$plan.summary.photos_to_move} foto dipindah, {$plan.summary
         .installers_archived} installer diarsipkan.
+      {#if ($plan.summary.zip_archives ?? 0) > 0}
+        {$plan.summary.zip_archives} {$t.archive.summaryFiles},
+        {formatBytes($plan.summary.archive_bytes ?? 0)} {$t.archive.logicalBytes}.
+      {/if}
       {#if ($plan.summary.empty_files ?? 0) + $plan.summary.empty_dirs > 0}
         {$plan.summary.empty_files ?? 0} {$t.plan.summaryEmptyFiles},
         {$plan.summary.empty_dirs} {$t.plan.summaryEmptyDirs}.
@@ -575,7 +582,9 @@
                 </td>
                 <td style="vertical-align: middle;">
                   <div>{describeTarget(a)}</div>
-                  <div class="muted" style="font-size: 0.85em;">{a.reason}</div>
+                  <div class="muted" style="font-size: 0.85em;">
+                    {#if a.action.kind === "archive"}{$t.archive.retentionHint}{:else}{a.reason}{/if}
+                  </div>
                 </td>
               </tr>
             {/each}

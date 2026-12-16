@@ -22,6 +22,25 @@ The `image` production build enables PNG/WebP only; JPEG decoding uses
 | `zune-core` | 0.5.4 | MIT OR Apache-2.0 OR Zlib | Test-only JPEG fixture encoding |
 | `zune-jpeg` | 0.5.15 | MIT OR Apache-2.0 OR Zlib | Test-only JPEG fixture encoding |
 
+## Optional ZIP archival (F21)
+
+Enabled only with the core `zip-archive` feature (desktop shell). ZIP defaults
+are disabled; only the Deflate zlib-rs backend is enabled. No general extraction
+or encrypted-archive feature is exposed. The updater's existing ZIP 4.x
+dependency remains separate from the patched archival codec.
+
+| Crate | Version | License | Source |
+|---|---|---|---|
+| `zip` | 9.9.0 | MIT | https://github.com/zip-rs/zip2 |
+| `constant_time_eq` | 0.6.2 | CC0-1.0 OR MIT-0 OR Apache-2.0 | https://codeberg.org/cesarb/constant_time_eq |
+| `typed-path` | 0.13.0 | MIT OR Apache-2.0 | https://github.com/chipsenkbeil/typed-path |
+| `nix` | 0.32.0 | MIT | https://github.com/nix-rust/nix |
+| `zeroize_derive` | 1.5.0 | Apache-2.0 OR MIT | https://github.com/RustCrypto/utils |
+
+Dependencies already listed below, including `flate2` and `zlib-rs`, are reused.
+Lockfile inventories may include target-specific or disabled-feature packages;
+that does not imply those features ship in the desktop codec.
+
 ## Rust Dependencies (Crates)
 
 | Crate | Version | License | Repository |

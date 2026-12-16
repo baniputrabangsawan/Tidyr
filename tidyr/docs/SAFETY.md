@@ -513,6 +513,47 @@ registered while Tidyr runs and is unregistered when it exits.
   `old_file_review_ignores_unknown_mtime_and_keeps_fresh_files`,
   `sorting_pages_are_stable_and_cover_every_row`.
 
+## ZIP archival (F21, optional desktop feature)
+
+- Core ZIP support requires the default-off `zip-archive` feature. Desktop
+  settings default to disabled and a 365-day minimum modification age.
+  Settings changes perform no scan or mutation. Only explicit normal scans
+  prepare unchecked `Action::Archive` proposals for existing plan review.
+- The existing catalog is the only scan source. Unknown modification times,
+  empty files, all duplicate-group members (including keepers), ZIP outputs and
+  `Arsip ZIP/` descendants are excluded. Explicit user-rule/junk/rename
+  intentions are not silently replaced.
+- Each source has one ZIP destination under its owning reviewed root, preserving
+  its relative path. Existing files are never overwritten; actual suffixed
+  destinations are recorded before mutation. Unsafe/protected paths and changed
+  source snapshots are refused by the same executor that handles other actions.
+- Writing uses bounded streaming Deflate only. Finalized archives are verified
+  through bounded decompression, full source-size/hash comparison and ZIP
+  local-header/central-directory consistency before an original may move.
+  The application never extracts arbitrary archive paths.
+- The original is moved into the existing retention-controlled quarantine,
+  not deleted. Archive actions count toward large-quarantine confirmation and
+  total affected bytes. Duplicate-survivor protection also covers custom archive
+  actions; the automatic planner never archives a reviewed duplicate member.
+- All mutation checkpoints belong to the existing write-ahead journal.
+  Cancellation, failed ZIP writes and interrupted forward/inverse operations
+  must leave the original untouched or recoverable, never report a partial
+  ZIP as a completed archive. Unknown occupants are retained for review.
+- Undo restores the original from its recorded quarantine mapping and retires
+  the generated ZIP into quarantine too. No successful undo permanently deletes
+  generated data. Original-path conflicts use existing suffix rules; edited
+  outputs cannot be silently discarded.
+- Undo is guaranteed only while the original still exists in quarantine within
+  its retention period. Compression is not a space-saving promise: originals
+  remain retained and incompressible files can make larger ZIPs. Temporary
+  storage use includes both the original and generated archive.
+- No watcher/schedule auto-archival, Android implementation, encryption or
+  general extraction path is added.
+- Regression mapping: `tests/archive_planning.rs` (selection, bounds, conflicts,
+  confirmation and non-mutation), `tests/archive_execution.rs` (verified ZIP,
+  original preservation, journal recovery and undo identity), and
+  `ui/tests/archive-view.test.mjs` (default-off persistence and review disclosure).
+
 ## Bounded catalog review
 
 - Catalog pages use stable row IDs; a displayed index is never a provider or

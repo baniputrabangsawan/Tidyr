@@ -523,11 +523,18 @@ pub(crate) fn hash_stream(
 ) -> io::Result<(String, u64)> {
     check_cancel(cancel)?;
     let mut stream = reader.open_read(id)?;
+    hash_reader(&mut *stream, cancel)
+}
+
+/// Hash a borrowed stream too, including a bounded ZIP entry, without a
+/// second content-hashing implementation.
+pub(crate) fn hash_reader(stream: &mut dyn Read, cancel: &CancelFlag) -> io::Result<(String, u64)> {
+    check_cancel(cancel)?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = [0; BUFFER_LEN];
     let mut length = 0;
     loop {
-        let count = read_chunk(&mut *stream, &mut buf, cancel)?;
+        let count = read_chunk(stream, &mut buf, cancel)?;
         if count == 0 {
             break;
         }

@@ -206,6 +206,7 @@ async fn scan_folder_cmd(
     let similarity_policy = settings.similarity;
     let diagnostics_policy = settings.diagnostics;
     let folder_duplicates_policy = settings.folder_duplicates;
+    let archive_policy = settings.archive;
     let mut rules: Vec<tidyr_core::rules::ExclusionRule> = settings
         .excluded_folders
         .into_iter()
@@ -263,6 +264,7 @@ async fn scan_folder_cmd(
                     e.to_string()
                 }
             })?;
+        let plan_time = quarantine::now_secs();
         store
             .build_plan_with_junk(
                 &root,
@@ -272,7 +274,7 @@ async fn scan_folder_cmd(
                 &review_policy,
                 &rule_set,
                 &junk_policy,
-                quarantine::now_secs(),
+                plan_time,
                 &cancel,
             )
             .map_err(|e| {
@@ -280,6 +282,15 @@ async fn scan_folder_cmd(
                     SCAN_CANCELLED.into()
                 } else {
                     e.to_string()
+                }
+            })?;
+        store
+            .apply_archive_policy(&archive_policy, plan_time, &cancel)
+            .map_err(|error| {
+                if cancel.is_cancelled() {
+                    SCAN_CANCELLED.into()
+                } else {
+                    error.to_string()
                 }
             })?;
         if similarity_policy.enabled {
@@ -640,6 +651,7 @@ fn read_settings(path: &std::path::Path) -> Result<Settings, String> {
             settings.review.validate().map_err(|e| e.to_string())?;
             settings.watch.validate().map_err(|e| e.to_string())?;
             settings.schedule.validate().map_err(|e| e.to_string())?;
+            settings.archive.validate().map_err(|e| e.to_string())?;
             Ok(settings)
         }
         Err(_) => Ok(Settings::default()),
@@ -943,6 +955,32 @@ async fn save_folder_duplicates_settings(
     .map_err(|e| e.to_string())
 }
 
+/// Only explicit desktop scans prepare archival proposals.
+#[tauri::command]
+async fn get_archive_settings(
+    app: AppHandle,
+) -> Result<tidyr_core::archive::ArchiveConfig, String> {
+    Ok(read_settings(&app_data_dir(&app)?.join("settings.json"))?.archive)
+}
+
+#[tauri::command]
+async fn save_archive_settings(
+    app: AppHandle,
+    config: tidyr_core::archive::ArchiveConfig,
+) -> Result<(), String> {
+    config.validate().map_err(|error| error.to_string())?;
+    let dir = app_data_dir(&app)?;
+    let path = dir.join("settings.json");
+    let mut settings = read_settings(&path)?;
+    settings.archive = config;
+    FsBackend::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    FsBackend::write(
+        path,
+        serde_json::to_string_pretty(&settings).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 async fn plan_page(
     app: AppHandle,
@@ -1125,6 +1163,9 @@ pub struct Settings {
     /// F20: optional, read-only folder content-tree matches.
     #[serde(default)]
     pub folder_duplicates: tidyr_core::folder_duplicates::FolderDuplicatesConfig,
+    /// F21: explicit, default-off archival proposals; never automation.
+    #[serde(default)]
+    pub archive: tidyr_core::archive::ArchiveConfig,
 }
 
 impl Default for Settings {
@@ -1150,6 +1191,7 @@ impl Default for Settings {
             similarity: tidyr_core::similarity::SimilarityConfig::default(),
             diagnostics: tidyr_core::diagnostics::DiagnosticsConfig::default(),
             folder_duplicates: tidyr_core::folder_duplicates::FolderDuplicatesConfig::default(),
+            archive: tidyr_core::archive::ArchiveConfig::default(),
         }
     }
 }
@@ -1164,6 +1206,7 @@ async fn get_settings(app: AppHandle) -> Result<Settings, String> {
 async fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
     quarantine::validate_retention_days(settings.retention_days).map_err(|e| e.to_string())?;
     settings.review.validate().map_err(|e| e.to_string())?;
+    settings.archive.validate().map_err(|e| e.to_string())?;
     let dir = app_data_dir(&app)?;
     FsBackend::create_dir_all(&dir).map_err(|e| e.to_string())?;
     FsBackend::write(
@@ -1518,6 +1561,8 @@ pub fn run() {
             folder_duplicate_members_page,
             get_folder_duplicates_settings,
             save_folder_duplicates_settings,
+            get_archive_settings,
+            save_archive_settings,
             plan_needs_confirmation,
             preview_tree_cmd,
             apply_plan_cmd,

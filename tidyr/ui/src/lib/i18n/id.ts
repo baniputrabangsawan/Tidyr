@@ -2,6 +2,25 @@
 // added later by mirroring this module (design the i18n layer for that).
 
 export const id = {
+  archive: {
+    title: "Arsip ZIP berkas lama",
+    optIn: "Aktifkan usulan arsip ZIP (nonaktif secara bawaan)",
+    settingsHint: "Menyimpan tidak memindai atau menerapkan. Usulan hanya muncul pada pemindaian desktop normal manual berikutnya, bukan pemantauan, jadwal, atau Android. Setiap usulan belum dipilih; tinjau dan pilih sebelum Terapkan.",
+    minAge: "Usia minimum sejak perubahan terakhir (hari, 1–3650)",
+    formatHint: "Satu ZIP per berkas biasa yang tidak kosong, hanya memakai DEFLATE. Folder Arsip ZIP mempertahankan jalur relatif dan nama berkas lengkap, termasuk ekstensinya.",
+    safetyHint: "Berkas asli masuk karantina hanya setelah isi ZIP diverifikasi. Urungkan tersedia selama masa retensi karantina yang berlaku dan berkas asli masih tersedia; setelah purge, Urungkan dapat gagal dengan aman. Urungkan juga menyimpan ZIP yang dibuat ke karantina.",
+    spaceHint: "Kompresi tidak menjamin penghematan. Pembuatan ZIP dan penyimpanan berkas asli memerlukan ruang disk tambahan.",
+    save: "Simpan pengaturan arsip ZIP",
+    saved: "Tersimpan. Tidak ada berkas berubah; berlaku pada pemindaian normal manual berikutnya.",
+    loadError: "Tidak dapat memuat pengaturan arsip ZIP",
+    saveError: "Tidak dapat menyimpan pengaturan arsip ZIP",
+    invalidAge: "Masukkan bilangan bulat hari dari 1 sampai 3650.",
+    createZip: "Buat ZIP",
+    destination: "tujuan ZIP baru",
+    retentionHint: "Berkas asli disimpan di karantina selama retensi yang berlaku; Urungkan bergantung pada ketersediaannya.",
+    summaryFiles: "usulan ZIP",
+    logicalBytes: "ukuran logis berkas sumber, bukan perkiraan penghematan",
+  },
   folderDuplicates: {
     title: "Folder duplikat",
     scanning: "Mencari folder duplikat…",
@@ -267,6 +286,7 @@ export const id = {
       rapikan: "Rapikan",
       installer: "Installer lama",
       folder_kosong: "Berkas & folder kosong",
+      archive: "Arsip",
     },
     selectAll: "Pilih semua",
     deselectAll: "Batal pilih semua",

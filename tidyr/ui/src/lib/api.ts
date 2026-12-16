@@ -3,7 +3,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 
-export type Category = "duplikat" | "rapikan" | "installer" | "folder_kosong";
+export type Category = "duplikat" | "rapikan" | "installer" | "folder_kosong" | "archive";
 
 export type SourceId =
   | { kind: "path"; path: string }
@@ -12,6 +12,7 @@ export type SourceId =
 
 export type Action =
   | { kind: "move"; from: string; to: string }
+  | { kind: "archive"; from: string; to: string }
   | { kind: "quarantine"; path: string; reason: string }
   | { kind: "quarantine_empty_dir"; path: string; reason: string }
   | { kind: "delete_empty_dir"; path: string }
@@ -26,6 +27,7 @@ export interface FileEntry {
   file_id: string | null;
 }
 
+export interface ArchiveConfig { enabled: boolean; min_age_days: number }
 export interface DiagnosticsConfig { enabled: boolean }
 export interface DiagnosticsSummary { enabled: boolean; checked: number; skipped: number; findings: number; truncated: boolean }
 export type DiagnosticKind = "broken_symlink" | "unresolved_symlink" | "filename_control" | "filename_reserved" | "filename_characters" | "filename_trailing" | "filename_length" | "signature_mismatch";
@@ -94,6 +96,9 @@ export interface PlanSummary {
   bytes_reclaimable: number;
   photos_to_move: number;
   installers_archived: number;
+  zip_archives?: number;
+  /** Logical source bytes eligible for ZIP creation, not estimated savings. */
+  archive_bytes?: number;
   empty_dirs: number;
   total_actions: number;
   enabled_actions: number;
@@ -250,6 +255,7 @@ export interface Settings {
   similarity?: SimilarityConfig;
   diagnostics?: DiagnosticsConfig;
   folder_duplicates?: FolderDuplicatesConfig;
+  archive?: ArchiveConfig;
 }
 
 export interface WatchRootSettings {
@@ -303,6 +309,7 @@ function actionTarget(a: Action): string {
   switch (a.kind) {
     case "move":
     case "rename":
+    case "archive":
       return a.from;
     case "quarantine":
     case "quarantine_empty_dir":
@@ -331,6 +338,7 @@ function delay(ms: number): Promise<void> {
 
 let mockPlan: Plan | null = null;
 let mockSettings: Settings = {
+  archive: { enabled: false, min_age_days: 365 },
   retention_days: 30,
   excluded_folders: [],
   excluded_globs: [],
@@ -505,6 +513,15 @@ function createSamplePlan(root: string): Plan {
 }
 
 export const api = {
+  getArchiveSettings: async (): Promise<ArchiveConfig> => {
+    if (isTauri()) return invoke<ArchiveConfig>("get_archive_settings");
+    return { enabled: mockSettings.archive?.enabled ?? false, min_age_days: mockSettings.archive?.min_age_days ?? 365 };
+  },
+  saveArchiveSettings: async (config: ArchiveConfig): Promise<void> => {
+    if (isTauri()) return invoke<void>("save_archive_settings", { config });
+    mockSettings = { ...mockSettings, archive: { ...config } };
+    try { localStorage.setItem("tidyr-mock-settings", JSON.stringify(mockSettings)); } catch { /* private mode */ }
+  },
   getFolderDuplicatesSettings: async (): Promise<FolderDuplicatesConfig> => {
     if (isTauri()) return invoke<FolderDuplicatesConfig>("get_folder_duplicates_settings");
     return { enabled: mockSettings.folder_duplicates?.enabled ?? false };
@@ -711,7 +728,7 @@ export const api = {
     }
     for (const a of p.actions) {
       const act = a.action;
-      if ((act.kind === "move" || act.kind === "rename") && !seen.has(act.from)) {
+      if ((act.kind === "move" || act.kind === "rename" || act.kind === "archive") && !seen.has(act.from)) {
         seen.add(act.from);
         bump(dirOf(act.from), 1);
       }
@@ -725,7 +742,7 @@ export const api = {
     for (const a of p.actions) {
       if (!a.enabled) continue;
       const act = a.action;
-      if (act.kind === "move" || act.kind === "rename") {
+      if (act.kind === "move" || act.kind === "rename" || act.kind === "archive") {
         bump(dirOf(act.from), -1);
         bump(dirOf(act.to), 1);
       } else if (act.kind === "quarantine") {
@@ -840,7 +857,7 @@ export const api = {
    */
   applyWatchSettings: async (settings: Settings): Promise<void> => {
     if (isTauri()) return invoke<void>("watch_apply_settings", { settings });
-    mockSettings = { ...settings, similarity: mockSettings.similarity, diagnostics: mockSettings.diagnostics, folder_duplicates: mockSettings.folder_duplicates };
+    mockSettings = { ...settings, similarity: mockSettings.similarity, diagnostics: mockSettings.diagnostics, folder_duplicates: mockSettings.folder_duplicates, archive: mockSettings.archive };
   },
   /**
    * Ask the shell to prepare a scheduled plan if one is due. Call on launch and
@@ -869,7 +886,7 @@ export const api = {
   },
   saveSettings: async (settings: Settings): Promise<void> => {
     if (isTauri()) return invoke<void>("save_settings", { settings });
-    mockSettings = { ...settings, similarity: mockSettings.similarity, diagnostics: mockSettings.diagnostics, folder_duplicates: mockSettings.folder_duplicates };
+    mockSettings = { ...settings, similarity: mockSettings.similarity, diagnostics: mockSettings.diagnostics, folder_duplicates: mockSettings.folder_duplicates, archive: mockSettings.archive };
     try {
       localStorage.setItem("tidyr-mock-settings", JSON.stringify(mockSettings));
     } catch {

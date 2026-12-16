@@ -1,5 +1,24 @@
 // English counterpart of id.ts. Keep keys and interpolation signatures aligned.
 export const en = {
+  archive: {
+    title: "Old-file ZIP archives",
+    optIn: "Enable ZIP archive proposals (off by default)",
+    settingsHint: "Saving does not scan or apply. Proposals appear on the next normal manual desktop scan only, never in watcher or scheduled scans or on Android. Each proposal starts unselected; review and select it before Apply.",
+    minAge: "Minimum age since last modification (days, 1–3650)",
+    formatHint: "One ZIP per nonempty regular file, using DEFLATE only. The Arsip ZIP folder keeps the relative source path and full filename, including its extension.",
+    safetyHint: "The original goes to quarantine only after the ZIP contents are verified. Undo is available during the existing quarantine retention period while the original remains available; after purge, Undo may fail safely. Undo also keeps the generated ZIP in quarantine.",
+    spaceHint: "Compression does not guarantee savings. ZIP creation and retaining the original require extra disk space.",
+    save: "Save ZIP archive settings",
+    saved: "Saved. No files changed; takes effect on the next normal manual scan.",
+    loadError: "Could not load ZIP archive settings",
+    saveError: "Could not save ZIP archive settings",
+    invalidAge: "Enter a whole number of days from 1 to 3650.",
+    createZip: "Create ZIP",
+    destination: "new ZIP destination",
+    retentionHint: "Original kept in quarantine during existing retention; Undo depends on its availability.",
+    summaryFiles: "ZIP proposals",
+    logicalBytes: "logical source bytes, not estimated savings",
+  },
   folderDuplicates: {
     title: "Duplicate folders",
     scanning: "Finding duplicate folders…",
@@ -245,6 +264,7 @@ export const en = {
     summaryEmptyDirs: "empty folders",
     tabs: {
       duplikat: "Duplicates", rapikan: "Organize", installer: "Old installers", folder_kosong: "Empty files & folders",
+      archive: "Archive",
     },
     selectAll: "Select all",
     deselectAll: "Clear selection",

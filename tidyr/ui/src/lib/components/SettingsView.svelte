@@ -24,6 +24,42 @@
   let folderDuplicatesSaving = false;
   let folderDuplicatesSaved = false;
   let folderDuplicatesError = "";
+  let archiveEnabled = false;
+  let archiveMinAge: number | undefined = 365;
+  let archiveReady = false;
+  let archiveSaving = false;
+  let archiveSaved = false;
+  let archiveError = "";
+  let archiveAgeInvalid = false;
+
+  onMount(async () => {
+    try {
+      const config = await api.getArchiveSettings();
+      archiveEnabled = config.enabled;
+      archiveMinAge = config.min_age_days;
+      settings.update((value) => value ? { ...value, archive: config } : value);
+      archiveReady = true;
+    } catch (e) { archiveError = `${$t.archive.loadError}: ${String(e)}`; }
+  });
+
+  async function saveArchive() {
+    archiveSaved = false;
+    archiveError = "";
+    archiveAgeInvalid = archiveMinAge === undefined || !Number.isInteger(archiveMinAge)
+      || archiveMinAge < 1 || archiveMinAge > 3650;
+    if (archiveAgeInvalid) {
+      archiveError = $t.archive.invalidAge;
+      return;
+    }
+    archiveSaving = true;
+    try {
+      const config = { enabled: archiveEnabled, min_age_days: archiveMinAge! };
+      await api.saveArchiveSettings(config);
+      settings.update((value) => value ? { ...value, archive: config } : value);
+      archiveSaved = true;
+    } catch (e) { archiveError = `${$t.archive.saveError}: ${String(e)}`; }
+    finally { archiveSaving = false; }
+  }
 
   onMount(async () => {
     try {
@@ -251,6 +287,30 @@
 {#if $settings}
   <div class="card">
     <h2>{$t.settings.title}</h2>
+
+    <div class="card">
+      <h3>{$t.archive.title}</h3>
+      <label>
+        <input type="checkbox" bind:checked={archiveEnabled}
+          disabled={!archiveReady || archiveSaving}
+          aria-describedby="archive-settings-hint"
+          on:change={() => { archiveSaved = false; }} />
+        {$t.archive.optIn}
+      </label>
+      <p id="archive-settings-hint" class="muted">{$t.archive.settingsHint}</p>
+      <label for="archive-min-age">{$t.archive.minAge}</label>
+      <input id="archive-min-age" type="number" min="1" max="3650" step="1"
+        bind:value={archiveMinAge} disabled={!archiveReady || archiveSaving}
+        aria-invalid={archiveAgeInvalid}
+        aria-describedby={archiveAgeInvalid ? "archive-settings-error" : undefined}
+        on:input={() => { archiveSaved = false; archiveAgeInvalid = false; archiveError = ""; }} />
+      <p class="muted">{$t.archive.formatHint}</p>
+      <p class="muted">{$t.archive.safetyHint}</p>
+      <p class="muted">{$t.archive.spaceHint}</p>
+      <button on:click={saveArchive} disabled={!archiveReady || archiveSaving}>{$t.archive.save}</button>
+      {#if archiveSaved}<p role="status">{$t.archive.saved}</p>{/if}
+      {#if archiveError}<p id="archive-settings-error" class="error" role="alert">{archiveError}</p>{/if}
+    </div>
 
     <div class="card">
       <h3>{$t.folderDuplicates.title}</h3>

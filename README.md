@@ -115,6 +115,32 @@ No background detection, automatic cleanup, or Android worker is added. Results
 are bounded and paged; skipped or partial coverage is visible. This is a
 scan-time observation, not an atomic filesystem snapshot or permission to delete.
 
+### Archive old files to ZIP (desktop, optional)
+
+**ZIP archival** is off by default. Enable it in Settings and choose a minimum
+age in days (365 by default, based on last modification time), then start a
+normal desktop scan. Each eligible file gets a separate Deflate ZIP proposal
+under `Arsip ZIP/`, preserving its relative path. Proposals are unchecked:
+review and select them before pressing Apply. Watchers and schedules never
+prepare or apply ZIP archival.
+
+The archive must finish and its decompressed contents must match the source
+before the original enters the existing quarantine. No file is overwritten.
+Duplicate-group members, unknown timestamps, empty files, existing ZIPs, and
+files already in `Arsip ZIP/` are not archival candidates.
+
+Undo uses the existing journal: it restores the original and moves the generated
+ZIP into quarantine rather than permanently deleting it. Undo depends on the
+original remaining in quarantine within the configured retention period (30 days
+by default). Compression may not reduce size, and retaining the original means
+additional disk space is needed until retention purge. Editing the ZIP can
+prevent a complete undo; conflicting files are never overwritten.
+
+Core ZIP support is behind the default-off `zip-archive` Cargo feature. The
+desktop shell includes it, but the runtime setting remains off; Android/lite
+core builds do not enable it. Only Deflate is enabled; there is no general ZIP
+extraction, encryption, or automatic archiving.
+
 ## Download / Unduh
 
 Get the latest official pre-built binaries and installers from [GitHub Releases](https://github.com/baniputrabangsawan/Tidyr/releases/latest).
