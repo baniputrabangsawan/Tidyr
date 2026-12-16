@@ -183,18 +183,14 @@ fn has_trailing_number(name: &str) -> bool {
     } else {
         None
     };
-    if let Some(idx) = t.rfind(|c: char| !c.is_ascii_digit()) {
-        let tail = &t[idx + 1..];
-        if tail.is_empty() {
-            return false;
-        }
-        if let Some(opener) = has_closing {
-            t[..=idx].ends_with(opener)
-        } else {
-            t[..=idx].ends_with([' ', '-', '_', '.'])
-        }
+    let prefix = t.trim_end_matches(|c: char| c.is_ascii_digit());
+    if prefix.len() == t.len() {
+        return false;
+    }
+    if let Some(opener) = has_closing {
+        prefix.ends_with(opener)
     } else {
-        false
+        prefix.ends_with([' ', '-', '_', '.'])
     }
 }
 
@@ -348,6 +344,39 @@ mod tests {
         let e = fixture_entry(PathBuf::from("/home/u/Dokumen/Kuliah/tugas.pdf"), 10);
         let r = reason_for(&e);
         assert!(r.starts_with("Dipertahankan karena berada di folder Kuliah"));
+    }
+
+    #[test]
+    fn unicode_names_preserve_numbered_copy_scoring() {
+        let config = KeeperConfig::default();
+        for stem in ["café", "e\u{301}", "照片", "📷"] {
+            let original = format!("/d/{stem}.txt");
+            let copy = format!("/d/{stem} 12.txt");
+            let g = group(&[&copy, &original]);
+            let (keeper, _) = recommend(&g, &config, 1_000_000).unwrap();
+            assert_eq!(keeper, 1, "{stem}");
+            assert_eq!(
+                score(&g.files[1], &config, 1_000_000) - score(&g.files[0], &config, 1_000_000),
+                config.messy_name_penalty / 2,
+                "{stem}"
+            );
+            for (name, expected) in [
+                (stem.to_string(), false),
+                (format!("{stem}.txt"), false),
+                (format!("{stem}1.txt"), false),
+                (format!("{stem} 12.txt"), true),
+                (format!("{stem} (12).txt"), true),
+                (format!("{stem} [12].txt"), true),
+                (format!("{stem}-12.txt"), true),
+                (format!("{stem}_12.txt"), true),
+                (format!("{stem}.12.txt"), true),
+                (format!("{stem}１２.txt"), false),
+                (format!("{stem} 12.txt \u{2003}"), true),
+                (format!("{stem} 12\u{2003}.txt"), true),
+            ] {
+                assert_eq!(has_trailing_number(&name), expected, "{name:?}");
+            }
+        }
     }
 
     #[test]

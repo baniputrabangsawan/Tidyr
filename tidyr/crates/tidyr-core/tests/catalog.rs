@@ -85,6 +85,28 @@ impl Fixture {
 }
 
 #[test]
+fn unicode_keeper_survives_catalog_planning_and_apply() {
+    for stem in ["café", "e\u{301}", "照片", "📷"] {
+        let fixture = Fixture::new();
+        let original = fixture.root.join(format!("{stem}.txt"));
+        let copy = fixture.root.join(format!("{stem} 12.txt"));
+        fixture.write(
+            original.file_name().unwrap().to_str().unwrap(),
+            b"identical",
+        );
+        fixture.write(copy.file_name().unwrap().to_str().unwrap(), b"identical");
+        fixture.scan();
+        let group = fixture.store.groups_page(0, 1).unwrap().items.remove(0);
+        assert_eq!(group.keeper_member.file.path, original);
+        fixture.duplicates_only();
+        let result = fixture.apply();
+        assert_eq!(result.files_quarantined, 1, "{:?}", result.outcomes);
+        assert_eq!(FsBackend::read_to_string(&original).unwrap(), "identical");
+        assert!(!copy.exists());
+    }
+}
+
+#[test]
 fn incremental_same_size_bucket_and_keeper_beyond_one_page() {
     let fixture = Fixture::new();
     for i in 0..PAGE_SIZE + 3 {

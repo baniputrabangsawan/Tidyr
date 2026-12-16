@@ -541,7 +541,52 @@ establishes a whole-scanner performance delta against F19.
 Native Windows filesystem behavior and real-file Tauri IPC remain unverified;
 browser evidence uses the honest empty-result preview, while filesystem-backed
 core tests exercise actual matches. Metadata rechecks are not atomic snapshots.
-A pre-existing `keeper::has_trailing_number` Unicode-boundary panic on a basename
-ending in a combining character was reported during fixture development and is
-outside this F20 change; the Unicode equality fixture uses an ASCII suffix.
-F21/F22 remain untouched.
+At this checkpoint a pre-existing keeper Unicode-boundary panic and three
+`serde_json` advisories were unresolved. The following hardening update addresses
+both before F21. F21/F22 remain untouched.
+
+# Post-F20 hardening: JSON advisories and Unicode keeper
+
+- Direct JSON dependencies in core, CLI and Tauri require `serde_json >=1.0.157`;
+  the workspace lockfile is updated from 1.0.152 to exactly 1.0.157 without
+  unrelated package updates. Existing advisory exceptions are unchanged.
+- Patched upstream advisories:
+  [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html)
+  (nested Value stack overflow),
+  [RUSTSEC-2026-0659](https://rustsec.org/advisories/RUSTSEC-2026-0659.html)
+  (non-ASCII boolean map-key error undefined behavior), and
+  [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html)
+  (RawValue map-deserialization validation bypass).
+  The highest minimum patched version across all three is 1.0.157.
+- Keeper suffix detection strips ASCII digits using UTF-8-safe string operations,
+  rather than assuming the preceding character occupies one byte. Existing
+  separator/bracket rules and ASCII scoring are preserved; no allocation or
+  Unicode normalization is added.
+- Regression coverage in `keeper.rs` checks accented Latin, decomposed combining
+  marks, CJK and emoji stems, digits adjacent to multibyte characters, bracketed
+  and separated suffixes, full-width digits and Unicode trailing whitespace.
+  It asserts both suffix classification and the original's scoring advantage.
+- `tests/catalog.rs::unicode_keeper_survives_catalog_planning_and_apply` scans
+  real tempdir duplicate pairs and verifies that planning selects the unnumbered
+  Unicode original, quarantines only the numbered copy, and preserves its bytes.
+
+Verification after the final code changes:
+
+| Check | Observed result |
+|---|---|
+| `cargo fmt --all -- --check` | Passed |
+| `cargo test -p tidyr-core --locked --offline --lib keeper::tests` | 7 passed |
+| `cargo test -p tidyr-core --locked --offline --lib plan::tests` | 8 passed |
+| `cargo test -p tidyr-core --locked --offline --test keeper_strategies --test catalog --test folder_duplicates --test hardening` | 50 passed |
+| `cargo test -p tidyr-core --locked --offline --test acceptance keeper` | 1 passed |
+| `cargo test -p tidyr-cli --locked --offline` | CLI compiled; no CLI unit tests exist |
+| `cargo clippy -p tidyr-core -p tidyr-cli --locked --offline --lib --bins --test keeper_strategies --test catalog --test folder_duplicates --test hardening -- -D warnings` | Passed |
+| Unmodified `python3 scripts/check_audit.py` | `{"blocking":0,"excused":9,"stale":0}` |
+| `cargo tree --locked --offline -i serde_json` | Runtime and build consumers resolve to patched 1.0.157 |
+| `./scripts/check_desktop.sh` | Desktop check, clippy and actual binary link passed; existing script lint allowances unchanged |
+
+All 66 focused Rust cases passed, including existing apply/undo and keeper
+survivor protection. The nine previously documented advisory exceptions remain;
+zero blocking advisories does not mean the dependency graph has no advisories.
+No new UI behavior or F21 work was introduced. Native Windows and Android runtime
+verification was not repeated for these changes.

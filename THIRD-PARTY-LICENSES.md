@@ -348,7 +348,7 @@ The `image` production build enables PNG/WebP only; JPEG decoding uses
 | `serde_core` | 1.0.229 | MIT OR Apache-2.0 | [https://github.com/serde-rs/serde](https://github.com/serde-rs/serde) |
 | `serde_derive` | 1.0.229 | MIT OR Apache-2.0 | [https://github.com/serde-rs/serde](https://github.com/serde-rs/serde) |
 | `serde_derive_internals` | 0.29.1 | MIT OR Apache-2.0 | [https://github.com/serde-rs/serde](https://github.com/serde-rs/serde) |
-| `serde_json` | 1.0.152 | MIT OR Apache-2.0 | [https://github.com/serde-rs/json](https://github.com/serde-rs/json) |
+| `serde_json` | 1.0.157 | MIT OR Apache-2.0 | [https://github.com/serde-rs/json](https://github.com/serde-rs/json) |
 | `serde_repr` | 0.1.21 | MIT OR Apache-2.0 | [https://github.com/dtolnay/serde-repr](https://github.com/dtolnay/serde-repr) |
 | `serde_spanned` | 0.6.9 | MIT OR Apache-2.0 | [https://github.com/toml-rs/toml](https://github.com/toml-rs/toml) |
 | `serde_spanned` | 1.1.2 | MIT OR Apache-2.0 | [https://github.com/toml-rs/toml](https://github.com/toml-rs/toml) |
